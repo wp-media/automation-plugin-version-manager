@@ -126,21 +126,38 @@ async fn one_maker() {
     println!("{image} after {:?}", started.elapsed());
 }
 
-/// What an image says about itself, its history, and the lines of its files with a text.
+/// The places where an image has a text: what it says about itself, its
+/// history, its files, and all that `save` writes, which has more than the
+/// engine shows (Docker's older store: how its container was started).
 ///
 /// # Arguments
 ///
-/// * `secret` - The text
-async fn all_about(engine: &Engine, image: &str, secret: &str) -> String {
+/// * `text` - The text
+async fn places_with(engine: &Engine, image: &str, text: &str) -> Vec<&'static str> {
     let inspect = run(engine, &["image", "inspect", image]).await;
     let history = ["history", "--no-trunc", "--format", "{{.CreatedBy}}", image];
     let history = run(engine, &history).await;
     // Not what the engine mounts when it starts a container
     let script = "find / -xdev -type f -exec grep -hF \"$0\" {} +; true";
     let bare = ["run", "--rm", "--network", "none", image, "sh", "-c"];
-    let files = run(engine, &[&bare[..], &[script, secret]].concat()).await;
-    let parts = [inspect, history, files];
-    parts.map(|part| part.expect("an answer")).join("\n")
+    let files = run(engine, &[&bare[..], &[script, text]].concat()).await;
+    let script = "\"$0\" save \"$1\" | grep -aoF \"$2\" | head -1";
+    let saved = Command::new("sh")
+        .args(["-c", script, engine.kind().name(), image, text])
+        .output()
+        .expect("a shell");
+    assert!(saved.stderr.is_empty(), "{saved:?}");
+    let saved = Ok(String::from_utf8_lossy(&saved.stdout).into_owned());
+    [
+        ("inspect", inspect),
+        ("history", history),
+        ("files", files),
+        ("save", saved),
+    ]
+    .into_iter()
+    .filter(|(_, said)| said.as_ref().expect("an answer").contains(text))
+    .map(|(place, _)| place)
+    .collect()
 }
 
 /// Three makings, one after the other: 7.4 with the base, 8.4 on that base,
@@ -172,7 +189,7 @@ async fn images_are_made_once_and_nothing_else_stays() {
     let new: Vec<_> = after.difference(&before).collect();
     assert_eq!(new.len(), 3, "{new:?}");
     assert!(
-        new.iter()
+        new.into_iter()
             .all(|name| name.starts_with("localhost/apvm-build:"))
     );
     assert_eq!(before.difference(&after).count(), 0, "{before:?} {after:?}");
@@ -220,13 +237,26 @@ async fn works(engine: &Engine, image: &str, php: &str) {
     assert!(printed.starts_with(&format!("{php}\nv24.")), "{printed}");
     assert!(!printed.contains("\nno "), "{printed}");
 
+    // A step can write where it must, and nowhere else
+    let script = "find / -xdev ! -type l -exec sh -c 'for f; do [ -w \"$f\" ] && echo \"$f\"; done' _ {} +; true";
+    let writable = [&user[..], &[image, "sh", "-c", script]].concat();
+    let writable = run(engine, &writable).await.expect("a list");
+    let writable: BTreeSet<&str> = writable
+        .lines()
+        .filter(|path| !path.starts_with("/dev/"))
+        .collect();
+    assert_eq!(writable, BTreeSet::from(["/tmp", "/var/tmp", "/work"]));
+
     // What the engine gives a container is in its environment, but not in
     // the image
     if let Ok(secret) = std::env::var("APVM_E2E_SECRET") {
         let env = run(engine, &["run", "--rm", image, "env"]).await;
         assert!(env.expect("it").contains(&secret), "nothing was tested");
-        let about = all_about(engine, image, &secret).await;
-        assert!(!about.contains(&secret), "{about}");
+        let places = places_with(engine, image, &secret).await;
+        assert_eq!(places, Vec::<&str>::new());
+        // `save` does find what is there
+        let own = places_with(engine, image, "dev.apvm.image").await;
+        assert!(own.contains(&"save"), "{own:?}");
     }
 }
 
@@ -242,7 +272,12 @@ async fn two_makers_at_once_leave_one_image() {
     }
     let after = images(&engine).await;
     let new: Vec<_> = after.difference(&before).collect();
-    assert_eq!(new.len(), 3, "{new:?}");
+    // One that lost its name goes 10 minutes later, not at once
+    let (nameless, named): (Vec<_>, Vec<_>) = new
+        .into_iter()
+        .partition(|name| name.starts_with("<none>:<none>"));
+    println!("{} without a name", nameless.len());
+    assert_eq!(named.len(), 3, "{named:?}");
     assert_eq!(before.difference(&after).count(), 0);
     assert_eq!(containers(&engine).await, BTreeSet::new());
     assert_eq!(engine.missing(Php::V7_4).await, Ok(None));

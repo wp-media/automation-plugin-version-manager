@@ -2,6 +2,8 @@
 # loader, so that an old PHP runs on a newer Alpine. A tar on stdout; what the
 # programs say goes to stderr.
 set -eu
+# Docker's exec has none: files would be open to everybody
+umask 022
 exec 3>&1 1>&2
 apk add --no-cache patchelf
 mkdir -p /opt/php/bin /opt/php/lib /opt/php/ext

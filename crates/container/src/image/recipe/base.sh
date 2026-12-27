@@ -1,6 +1,8 @@
 # The base of every build image: what the builds use besides PHP. Runs as root
 # in a container of the pinned Alpine image.
 set -eu
+# Docker's exec has none: files would be open to everybody
+umask 022
 apk upgrade --no-cache
 apk add --no-cache bash ca-certificates curl git nodejs npm patch rsync tar unzip zip
 curl -fsSL -o /usr/local/bin/composer https://getcomposer.org/download/2.11.4/composer.phar

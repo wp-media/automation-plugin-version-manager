@@ -5,6 +5,10 @@
 //! goes the next time. No image is ever removed by force, so none that a
 //! container uses; and none that is the user's: only what has apvm's label,
 //! or is one of the pinned images and has no tag.
+//!
+//! One exception: an image somebody built `FROM` one of apvm's inherits the
+//! label, as it does everything else that both engines tell. When such a one
+//! has lost its name and no container uses it, it goes too.
 
 use std::time::Duration;
 
@@ -24,18 +28,38 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// images once a day at most.
 const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How old an image without a name is when it is removed. One that is just
+/// being committed has none for a moment, and would be gone when it gets it.
+const NAMELESS_AGE: Duration = Duration::from_secs(10 * 60);
+
 /// The tags of an image, one per line.
 const TAGS: &str = "{{range .RepoTags}}{{println .}}{{end}}";
 
 impl Engine {
     /// Removes the images that other versions of apvm made more than 24 hours
-    /// ago, but for those in use. To be called after a build, so that an
-    /// update keeps the space of the old images only until then.
+    /// ago, but for those in use, and what is left of two that made the same
+    /// image at once. To be called after a build, so that an update keeps the
+    /// space of the old images only until then.
     ///
     /// Never fails, and takes at most a minute: what cannot be removed stays.
     pub async fn remove_old_images(&self) {
-        let _ = timeout(LIMIT, remove_older(self, OLD)).await;
+        let work = async {
+            remove_nameless(self).await;
+            remove_older(self, OLD).await;
+        };
+        let _ = timeout(LIMIT, work).await;
     }
+}
+
+/// Removes all that apvm does not need any more, when the disk is too full
+/// for an image.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+pub(super) async fn make_room(engine: &Engine) {
+    tidy(engine, &[]).await;
+    engine.remove_old_images().await;
 }
 
 /// Cleans up after images were made, or could not be.
@@ -43,18 +67,25 @@ impl Engine {
 /// # Arguments
 ///
 /// * `engine` - The engine
-pub(super) async fn tidy(engine: &Engine) {
+/// * `commits` - The ids of the images this apvm made just now, the first one
+///   first. One whose name another apvm took is not needed. The last one
+///   goes first, as it stands on the one before
+pub(super) async fn tidy(engine: &Engine, commits: &[String]) {
     let work = async {
+        for id in commits.iter().rev().filter(|id| !id.is_empty()) {
+            remove_untagged(engine, id).await;
+        }
         remove_nameless(engine).await;
         for source in recipe::sources() {
-            remove_source(engine, &source).await;
+            remove_untagged(engine, &source).await;
         }
     };
     let _ = timeout(LIMIT, work).await;
 }
 
 /// Removes apvm's images that have no name: two apvm made the same one at
-/// once, and the later one took the name.
+/// once, the later one took the name, and the other one ended before that.
+/// Only when they are 10 minutes old.
 ///
 /// Never `image prune`: in Docker 29 it makes every download fail that is in
 /// progress, the user's own and that of another apvm.
@@ -64,8 +95,19 @@ pub(super) async fn tidy(engine: &Engine) {
 /// * `engine` - The engine
 async fn remove_nameless(engine: &Engine) {
     let label = format!("label={LABEL}");
-    let list = ["image", "ls", "-q", "--no-trunc", "--filter", &label];
-    let list = [&list[..], &["--filter", "dangling=true"]].concat();
+    let until = format!("until={}s", NAMELESS_AGE.as_secs());
+    let list = [
+        "image",
+        "ls",
+        "-q",
+        "--no-trunc",
+        "--filter",
+        &label,
+        "--filter",
+        &until,
+        "--filter",
+        "dangling=true",
+    ];
     match answer(engine, &list).await {
         Ok(ids) => {
             for id in ids.lines().map(str::trim).filter(|id| !id.is_empty()) {
@@ -76,19 +118,19 @@ async fn remove_nameless(engine: &Engine) {
     }
 }
 
-/// Removes a pinned image, unless it has a tag: then it is the user's. In
-/// Docker removing it by its digest would take the tag along.
+/// Removes an image, unless it has a tag. A pinned one with a tag is the
+/// user's: in Docker removing it by its digest would take the tag along.
 ///
 /// # Arguments
 ///
 /// * `engine` - The engine
-/// * `source` - Its name with its digest
-pub(super) async fn remove_source(engine: &Engine, source: &str) {
+/// * `image` - Its name with its digest, or its id
+pub(super) async fn remove_untagged(engine: &Engine, image: &str) {
     // It fails for an image that is not there
-    if let Ok(tags) = answer(engine, &["image", "inspect", "--format", TAGS, source]).await
+    if let Ok(tags) = answer(engine, &["image", "inspect", "--format", TAGS, image]).await
         && !has_tag(&tags)
     {
-        remove(engine, &["image", "rm", source]).await;
+        remove(engine, &["image", "rm", image]).await;
     }
 }
 

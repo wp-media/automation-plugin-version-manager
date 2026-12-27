@@ -12,7 +12,7 @@ const MB: u64 = 1_000_000;
 const STEP: u64 = 10;
 
 /// What making the missing images costs, in bytes. Shown, it is the middle of
-/// a sentence, rounded up to 10 MB: `about 90 MB to download, 470 MB of disk
+/// a sentence, rounded up to 10 MB: `about 90 MB to download, 370 MB of disk
 /// while it is made, 210 MB kept`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cost {

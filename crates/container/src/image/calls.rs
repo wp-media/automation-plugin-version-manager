@@ -62,7 +62,8 @@ pub(super) async fn answer(engine: &Engine, args: &[&str]) -> Result<String, Sho
 /// So neither a Ctrl-C nor a [`ProcessScope`](apvm_process::ProcessScope)
 /// reaches it, and it outlives an apvm that is killed. When the future is
 /// dropped, it has a minute more in the background; then it is killed, as its
-/// engine or the network hangs.
+/// engine or the network hangs. Once apvm was killed nobody does that: it ends
+/// with the engine's own limits (a stalled download ran for over 400 s).
 ///
 /// # Arguments
 ///

@@ -25,13 +25,14 @@ use std::fmt;
 use std::fs::File;
 use std::io::Seek;
 use std::process::Output;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use self::calls::{KEPT, answer, to_its_end};
 pub use self::cost::Cost;
-use self::recipe::{BASE, LABEL, PHP_IN, PHP_OUT, Part, READY};
+use self::recipe::{BASE, LABEL, PHP_IN, PHP_OUT, Part, Proxy, READY};
 use crate::engine::message;
 use crate::error::ImageCause;
 use crate::held::Held;
@@ -92,6 +93,8 @@ impl Engine {
     /// Drop it, and the container it works in ends. A download or a commit
     /// that has begun goes on, a minute at most: engines do not clean up after
     /// half of one. The next time an image is made it is used or removed.
+    /// Nothing limits it when apvm itself was killed: then it ends with the
+    /// engine's own limits, and a download that stalls may take many minutes.
     ///
     /// # Arguments
     ///
@@ -107,10 +110,14 @@ impl Engine {
         let image = Image(Part::Php(php).name());
         let missing = missing_parts(self, php).await?;
         if let Some(cost) = Cost::of_all(&missing) {
-            space::check(self, cost).await?;
-            let making = Making { engine: self, php };
+            if space::check(self, cost).await.is_err() {
+                // What earlier ones left may be all that is in the way
+                tidy::make_room(self).await;
+                space::check(self, cost).await?;
+            }
+            let making = Making::new(self, php);
             let made = making.all(&missing).await;
-            tidy::tidy(self).await;
+            tidy::tidy(self, &making.commits()).await;
             made?;
         }
         Ok(image)
@@ -163,9 +170,31 @@ struct Making<'a> {
     engine: &'a Engine,
     /// The PHP, for the errors about any of the images.
     php: Php,
+    /// The ids of the images it made. Another apvm may take their names.
+    commits: Mutex<Vec<String>>,
 }
 
-impl Making<'_> {
+impl<'a> Making<'a> {
+    /// Nothing made yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `engine` - The engine
+    /// * `php` - The PHP
+    const fn new(engine: &'a Engine, php: Php) -> Self {
+        Self {
+            engine,
+            php,
+            commits: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The ids of the images it made so far, the first one first.
+    fn commits(&self) -> Vec<String> {
+        let commits = self.commits.lock();
+        commits.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Makes several images, one after the other.
     ///
     /// # Arguments
@@ -189,17 +218,72 @@ impl Making<'_> {
     async fn base(&self) -> Result<()> {
         let source = Part::Base.source();
         let held = self.pulled(&source).await?;
-        // The container ends also after a failure: until then its image
-        // cannot be removed
-        let made = self.fill_base(&held).await;
-        held.finish().await;
-        tidy::remove_source(self.engine, &source).await;
+        let made = self.base_from(held, &source).await;
+        tidy::remove_untagged(self.engine, &source).await;
         made
     }
 
+    /// Makes the base, once Alpine is there.
+    ///
+    /// All its containers end, also after a failure: until then their image
+    /// cannot be removed.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - A container of Alpine
+    /// * `source` - Alpine's name with its digest
+    async fn base_from(&self, held: Held, source: &str) -> Result<()> {
+        let proxies = match self.proxies_of(&held).await {
+            Ok(proxies) => proxies,
+            Err(error) => {
+                held.finish().await;
+                return Err(error);
+            }
+        };
+        let held = if proxies.is_empty() {
+            held
+        } else {
+            // One without them. The first one meanwhile keeps others from
+            // removing Alpine
+            let clean = self.start(source, false).await;
+            held.finish().await;
+            clean?
+        };
+        let made = self.fill_base(&held, &proxies).await;
+        held.finish().await;
+        made
+    }
+
+    /// The proxies the engine gave a container ([`recipe::PROXIES`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The container
+    async fn proxies_of(&self, held: &Held) -> Result<Vec<Proxy>> {
+        let mut command = held.exec(&[], &["env"]);
+        let tail = apvm_process::output_tail(&mut command, KEPT).await;
+        let output = tail.map_err(|e| self.failed_here(&e))?.output;
+        self.succeeded(&output)?;
+        Ok(recipe::proxies_in(&String::from_utf8_lossy(&output.stdout)))
+    }
+
     /// Makes the base of a container of Alpine.
-    async fn fill_base(&self, held: &Held) -> Result<()> {
-        self.run(&mut held.exec(&[], &["sh", "-c", BASE])).await?;
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The container, started without proxies
+    /// * `proxies` - The proxies for its downloads. They go through the
+    ///   environment of the engine's program, not through its arguments,
+    ///   which other users of this machine can read
+    async fn fill_base(&self, held: &Held, proxies: &[Proxy]) -> Result<()> {
+        let passed: Vec<&str> = proxies.iter().map(|proxy| proxy.passed_as).collect();
+        let options: Vec<&str> = passed.iter().flat_map(|name| ["--env", name]).collect();
+        let script = recipe::with_proxies(BASE, proxies);
+        let mut command = held.exec(&options, &["sh", "-c", &script]);
+        for proxy in proxies {
+            command.env(proxy.passed_as, &proxy.value);
+        }
+        self.run(&mut command).await?;
         self.commit(held, Part::Base).await
     }
 
@@ -213,10 +297,11 @@ impl Making<'_> {
         let held = self.pulled(&source).await?;
         let php = self.take_php(&held, MOST_PHP).await;
         held.finish().await;
-        tidy::remove_source(self.engine, &source).await;
+        tidy::remove_untagged(self.engine, &source).await;
         let php = php?;
 
-        let held = self.start(&Part::Base.name()).await?;
+        // It needs no network, and becomes an image
+        let held = self.start(&Part::Base.name(), false).await?;
         let made = self.fill_php(&held, php, part).await;
         held.finish().await;
         made
@@ -275,12 +360,19 @@ impl Making<'_> {
         let mut command = self.engine.command();
         command.args(recipe::commit(self.engine.kind(), held.name(), part));
         let made = self.whole(command).await;
-        // Docker refuses one of two commits to the same name at the same
-        // moment
-        if made.is_err() && there(self.engine).await?.contains(&part.name()) {
+        if let Ok(id) = &made {
+            let commits = self.commits.lock();
+            let mut commits = commits.unwrap_or_else(PoisonError::into_inner);
+            commits.push(id.clone());
+        }
+        // Asked in any case: Docker refuses one of two commits to the same
+        // name at the same moment, and what somebody else cleans up (such as
+        // `image prune`) may be the image before it got its name
+        if there(self.engine).await?.contains(&part.name()) {
             return Ok(());
         }
-        made
+        made?;
+        Err(self.failed("the image was removed by somebody else at once"))
     }
 
     /// Downloads a pinned image and starts a container of it.
@@ -290,13 +382,13 @@ impl Making<'_> {
     /// * `source` - Its name with its digest
     async fn pulled(&self, source: &str) -> Result<Held> {
         self.pull(source).await?;
-        match self.start(source).await {
+        match self.start(source, true).await {
             Ok(held) => Ok(held),
             // Another apvm may have cleaned up in between. Once more, and
             // never more often: Docker Hub counts the downloads
             Err(_) => {
                 self.pull(source).await?;
-                self.start(source).await
+                self.start(source, true).await
             }
         }
     }
@@ -309,7 +401,21 @@ impl Making<'_> {
     async fn pull(&self, source: &str) -> Result<()> {
         let mut command = self.engine.command();
         command.args(["pull", "-q", source]);
-        self.whole(command).await
+        let pulled = self.whole(command).await;
+        pulled.map(drop).map_err(|error| match error {
+            Error::Image {
+                engine,
+                php,
+                detail,
+                ..
+            } if is_limited(detail.as_str()) => Error::Image {
+                engine,
+                php,
+                detail,
+                cause: ImageCause::DownloadLimit,
+            },
+            other => other,
+        })
     }
 
     /// Starts a container of an image that is there.
@@ -317,8 +423,9 @@ impl Making<'_> {
     /// # Arguments
     ///
     /// * `image` - The image's name
-    async fn start(&self, image: &str) -> Result<Held> {
-        let args = recipe::run(self.engine.kind(), image);
+    /// * `proxies` - Whether it gets the engine's proxies ([`recipe::run`])
+    async fn start(&self, image: &str, proxies: bool) -> Result<Held> {
+        let args = recipe::run(self.engine.kind(), image, proxies);
         let started = Held::start(self.engine, "image", &args, READY, START_LIMIT).await;
         started.map_err(|error| match error {
             Error::Start { detail, .. } => self.failed(detail.as_str()),
@@ -342,9 +449,17 @@ impl Making<'_> {
     /// # Arguments
     ///
     /// * `command` - From [`Engine::command`]
-    async fn whole(&self, command: Command) -> Result<()> {
+    ///
+    /// # Returns
+    ///
+    /// The last line it printed: the id of the image.
+    async fn whole(&self, command: Command) -> Result<String> {
         let ended = to_its_end(command).await;
-        self.succeeded(&ended.map_err(|e| self.failed_here(&e))?)
+        let output = ended.map_err(|e| self.failed_here(&e))?;
+        self.succeeded(&output)?;
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let id = printed.lines().rfind(|line| !line.trim().is_empty());
+        Ok(id.unwrap_or_default().trim().to_string())
     }
 
     /// Checks how a command ended.
@@ -398,22 +513,18 @@ impl Making<'_> {
 }
 
 /// What a failure means, from the words of the engines, `apk` and `curl`. It
-/// only chooses the advice: the message is shown in any case.
+/// only chooses the advice: the message is shown in any case. Docker Hub's
+/// limit is no part of it, as only a download from there can hit it
+/// ([`is_limited`]).
 ///
 /// # Arguments
 ///
 /// * `said` - The message
 fn cause_of(said: &str) -> ImageCause {
-    // Neither a package's name nor digits within a digest say anything
+    // A package's name says nothing about certificates
     let said = said.to_lowercase().replace("ca-certificates", "");
-    let has_word = |word| {
-        said.split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == word)
-    };
     let has = |texts: &[&str]| texts.iter().any(|text| said.contains(text));
-    if has_word("429") || has(&["toomanyrequests", "rate limit"]) {
-        ImageCause::DownloadLimit
-    } else if has(&["no space left on device"]) {
+    if has(&["no space left on device"]) {
         ImageCause::Disk
     } else if has(&["x509", "certificate"]) {
         ImageCause::Certificate
@@ -424,9 +535,24 @@ fn cause_of(said: &str) -> ImageCause {
     }
 }
 
+/// Whether a download failed for Docker Hub's limit.
+///
+/// # Arguments
+///
+/// * `said` - The message
+fn is_limited(said: &str) -> bool {
+    let said = said.to_lowercase();
+    // As a word: a digest has such digits too
+    let mut words = said.split(|c: char| !c.is_alphanumeric());
+    words.any(|word| word == "429")
+        || ["toomanyrequests", "rate limit"]
+            .iter()
+            .any(|text| said.contains(text))
+}
+
 /// What is said, in lower case, when something cannot be reached: by the
 /// engines, by `apk` of old and new Alpines, by `curl`.
-const NETWORK: [&str; 11] = [
+const NETWORK: [&str; 14] = [
     "failed to do request",
     "dial tcp",
     "i/o timeout",
@@ -438,6 +564,9 @@ const NETWORK: [&str; 11] = [
     "failed to connect",
     "could not connect",
     "timed out",
+    "client.timeout exceeded",
+    "tls handshake timeout",
+    "context deadline exceeded",
 ];
 
 #[cfg(all(test, unix))]

@@ -40,14 +40,39 @@ pub(super) const HOLD: &str = "echo up; read -t 3600 -r _";
 pub(super) const READY: &str = "up";
 
 /// What `commit` changes besides [`LABEL`]. The container's label goes, or
-/// containers of the image would have it. The proxies the engine gave the
-/// container are emptied: they may hold a password, and the engine sets them
-/// again when it starts a container.
-const CHANGES: [&str; 3] = [
-    "LABEL dev.apvm.container=",
-    r#"CMD ["sh"]"#,
-    "ENV HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= NO_PROXY= no_proxy= \
-     ALL_PROXY= all_proxy= FTP_PROXY= ftp_proxy=",
+/// containers of the image would have it.
+const CHANGES: [&str; 2] = ["LABEL dev.apvm.container=", r#"CMD ["sh"]"#];
+
+/// The variables with proxies that engines give their containers. They may
+/// hold a password, and what a container was started with stays in its image:
+/// Docker's older store (`overlay2`) keeps it even where `commit` changes it.
+/// So a container that becomes an image is started with empty ones; the engine
+/// sets them again when it starts a container of the image.
+pub(super) const PROXIES: [&str; 10] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "FTP_PROXY",
+    "ftp_proxy",
+];
+
+/// [`Proxy::passed_as`] for each of [`PROXIES`].
+const PASSED_AS: [&str; 10] = [
+    "APVM_PROXY_0",
+    "APVM_PROXY_1",
+    "APVM_PROXY_2",
+    "APVM_PROXY_3",
+    "APVM_PROXY_4",
+    "APVM_PROXY_5",
+    "APVM_PROXY_6",
+    "APVM_PROXY_7",
+    "APVM_PROXY_8",
+    "APVM_PROXY_9",
 ];
 
 /// Options of `run` against settings of Podman (`containers.conf`) that would
@@ -130,15 +155,71 @@ fn hash_of<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
 ///
 /// * `engine` - The engine
 /// * `image` - The image it starts from
-pub(super) fn run(engine: Kind, image: &str) -> Vec<String> {
+/// * `proxies` - Whether it gets the engine's proxies; not if it becomes an
+///   image ([`PROXIES`])
+pub(super) fn run(engine: Kind, image: &str, proxies: bool) -> Vec<String> {
     let podmans: &[&str] = match engine {
         Kind::Docker => &[],
         Kind::Podman => &PODMANS,
     };
     // Whatever the engine's settings say, the scripts need root
-    let options = ["--user", "0:0"].iter().chain(podmans);
-    let command = [image, "sh", "-c", HOLD];
-    options.chain(&command).map(ToString::to_string).collect()
+    let mut args: Vec<String> = ["--user", "0:0"].map(String::from).into();
+    args.extend(podmans.iter().map(ToString::to_string));
+    if !proxies {
+        let empty = |name| ["--env".to_string(), format!("{name}=")];
+        args.extend(PROXIES.into_iter().flat_map(empty));
+    }
+    args.extend([image, "sh", "-c", HOLD].map(String::from));
+    args
+}
+
+/// A proxy the engine gives its containers.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Proxy {
+    /// Its variable: one of [`PROXIES`].
+    name: &'static str,
+    /// The variable that carries it into the container. Not `name`, as the
+    /// engine's program would use that itself; and not told apart by case,
+    /// which Windows does not do.
+    pub(super) passed_as: &'static str,
+    /// Its value, which may have a password in it.
+    pub(super) value: String,
+}
+
+/// The proxies in an environment.
+///
+/// # Arguments
+///
+/// * `env` - The environment, as `env` prints it
+pub(super) fn proxies_in(env: &str) -> Vec<Proxy> {
+    let value = |name: &str| {
+        let mut values = env.lines().filter_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('='))
+        });
+        values.next().filter(|value| !value.is_empty())
+    };
+    let set = PROXIES.into_iter().zip(PASSED_AS);
+    set.filter_map(|(name, passed_as)| {
+        let value = value(name)?.to_string();
+        Some(Proxy {
+            name,
+            passed_as,
+            value,
+        })
+    })
+    .collect()
+}
+
+/// A script that first takes the proxies from the variables that carry them.
+///
+/// # Arguments
+///
+/// * `script` - The script
+/// * `proxies` - The proxies; their values are not in the result
+pub(super) fn with_proxies(script: &str, proxies: &[Proxy]) -> String {
+    let take = |proxy: &Proxy| format!("export {}=\"${}\"\n", proxy.name, proxy.passed_as);
+    proxies.iter().map(take).collect::<String>() + script
 }
 
 /// The arguments that make an image of a container.
@@ -206,7 +287,7 @@ mod tests {
         let mut texts = vec![BASE, PHP_OUT, PHP_IN];
         texts.extend(CHANGES);
         texts.extend(sources.iter().map(String::as_str));
-        assert_eq!(texts.len(), 3 + 3 + 1 + Php::ALL.len());
+        assert_eq!(texts.len(), 3 + 2 + 1 + Php::ALL.len());
         assert_eq!(hash_of(texts), hash());
     }
 
@@ -232,8 +313,9 @@ mod tests {
     fn a_script_stops_at_its_first_failure_and_has_unix_lines() {
         for script in [BASE, PHP_OUT, PHP_IN] {
             assert!(!script.contains('\r'), "see .gitattributes");
-            let first = script.lines().find(|line| !line.starts_with('#'));
-            assert_eq!(first, Some("set -eu"));
+            let mut lines = script.lines().filter(|line| !line.starts_with('#'));
+            assert_eq!(lines.next(), Some("set -eu"));
+            assert_eq!(lines.next(), Some("umask 022"));
         }
     }
 
@@ -241,7 +323,7 @@ mod tests {
     fn a_step_runs_as_root_and_without_podmans_settings() {
         let hold = ["img", "sh", "-c", "echo up; read -t 3600 -r _"];
         assert_eq!(
-            run(Kind::Docker, "img"),
+            run(Kind::Docker, "img", true),
             [&["--user", "0:0"][..], &hold].concat()
         );
         let podman = [
@@ -253,13 +335,57 @@ mod tests {
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "--read-only=false",
         ];
-        assert_eq!(run(Kind::Podman, "img"), [&podman[..], &hold].concat());
+        assert_eq!(
+            run(Kind::Podman, "img", true),
+            [&podman[..], &hold].concat()
+        );
     }
 
     #[test]
-    fn an_image_has_apvms_label_and_no_proxy() {
+    fn what_becomes_an_image_is_started_with_empty_proxies() {
+        for engine in Kind::ALL {
+            let with = run(engine, "img", true);
+            let without = run(engine, "img", false);
+            let options = with.len() - 4;
+            assert_eq!(without[..options], with[..options]);
+            let empty = "--env HTTP_PROXY= --env http_proxy= --env HTTPS_PROXY= --env https_proxy= --env NO_PROXY= --env no_proxy= --env ALL_PROXY= --env all_proxy= --env FTP_PROXY= --env ftp_proxy=";
+            let end = without.len() - 4;
+            assert_eq!(without[options..end].join(" "), empty);
+            assert_eq!(without[end..], with[options..]);
+        }
+    }
+
+    #[test]
+    fn the_proxies_of_an_environment_are_taken_without_their_values_in_the_script() {
+        let env = "PATH=/bin\nhttp_proxy=http://qa:fake@example.test:1\nHTTP_PROXY=\nMY_no_proxy=x\nno_proxy_=y\nNO_PROXY=a=b,c\n";
+        let proxies = proxies_in(env);
+        let found: Vec<_> = proxies
+            .iter()
+            .map(|proxy| (proxy.name, proxy.passed_as, proxy.value.as_str()))
+            .collect();
+        let expected = [
+            (
+                "http_proxy",
+                "APVM_PROXY_1",
+                "http://qa:fake@example.test:1",
+            ),
+            ("NO_PROXY", "APVM_PROXY_4", "a=b,c"),
+        ];
+        assert_eq!(found, expected);
+        assert_eq!(
+            with_proxies("run", &proxies),
+            "export http_proxy=\"$APVM_PROXY_1\"\nexport NO_PROXY=\"$APVM_PROXY_4\"\nrun"
+        );
+        assert_eq!(proxies_in(""), []);
+        assert_eq!(with_proxies("run", &[]), "run");
+        // Each has a carrier of its own
+        let carriers: std::collections::HashSet<_> = PASSED_AS.into();
+        assert_eq!(carriers.len(), PROXIES.len());
+    }
+
+    #[test]
+    fn an_image_has_apvms_label() {
         let label = format!("LABEL dev.apvm.image={}", hash());
-        let proxies = "ENV HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= NO_PROXY= no_proxy= ALL_PROXY= all_proxy= FTP_PROXY= ftp_proxy=";
         let expected = [
             "commit",
             "--change",
@@ -268,8 +394,6 @@ mod tests {
             "LABEL dev.apvm.container=",
             "--change",
             r#"CMD ["sh"]"#,
-            "--change",
-            proxies,
             "apvm-image-1-00000000",
             &Part::Base.name(),
         ];
