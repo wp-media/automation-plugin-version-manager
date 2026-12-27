@@ -103,9 +103,12 @@ name = "apvm-container"
 version = "3.9.0"
 dependencies = [
  "apvm-process",
+ "rustix",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "which",
 ]
 
