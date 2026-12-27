@@ -90,7 +90,7 @@ const apvm = await Apvm.create({
 });
 ```
 
-> **Why is `create()` async?** The underlying HTTP client ([octocrab](https://docs.rs/octocrab/0.54)) requires a [Tokio](https://docs.rs/tokio/1) runtime during initialization.
+> **Why is `create()` async?** The underlying HTTP client ([octocrab](https://docs.rs/octocrab/0.55)) requires a [Tokio](https://docs.rs/tokio/1) runtime during initialization.
 
 Both factory methods wait at most 10 s for a missing cache that another process has locked; the first build then creates it.
 

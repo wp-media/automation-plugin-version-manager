@@ -49,6 +49,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use apvm_storage::{ArtifactStore, CleanOptions};
 use chrono::{DateTime, Utc};
@@ -401,38 +402,46 @@ impl CleanRequest {
 // Durations
 // ============================================================================
 
-/// Parse a human duration like `30d`, `12h`, `2w`, `45m` into a
-/// [`chrono::Duration`]. Units: `m` minutes, `h` hours, `d` days, `w` weeks
-/// (`min`/`hr`/`day`/`wk` and their plurals work too); surrounding
-/// whitespace is ignored.
+/// The longest age [`parse_duration`] accepts, in seconds: as many as fit
+/// into an `i64` of milliseconds, the unit of the times in the cache.
+const MAX_AGE_SECS: u64 = i64::MAX.unsigned_abs() / 1000;
+
+/// Parse a human duration like `30d`, `12h`, `2w`, `45m`. Units: `m`
+/// minutes, `h` hours, `d` days, `w` weeks (`min`/`hr`/`day`/`wk` and their
+/// plurals work too); surrounding whitespace is ignored.
 ///
 /// # Errors
 ///
 /// A human-readable message for a missing unit, an invalid amount, an
-/// unknown unit, or an amount too large to represent.
-pub fn parse_duration(spec: &str) -> std::result::Result<chrono::Duration, String> {
+/// unknown unit, or an amount too large (more than `i64::MAX` milliseconds).
+pub fn parse_duration(spec: &str) -> std::result::Result<Duration, String> {
     let spec = spec.trim();
     let split = spec
         .find(|c: char| !c.is_ascii_digit())
         .ok_or_else(|| format!("'{spec}' is missing a unit — use m, h, d, or w (e.g. 30d)"))?;
     let (number, unit) = spec.split_at(split);
-    let value: i64 = number
-        .parse()
-        .map_err(|_| format!("'{spec}' has an invalid amount"))?;
-    // Checked constructors: an absurd amount must produce an error, not a
-    // panic (chrono's unchecked constructors panic on overflow).
-    let duration = match unit {
-        "m" | "min" | "mins" => chrono::Duration::try_minutes(value),
-        "h" | "hr" | "hrs" => chrono::Duration::try_hours(value),
-        "d" | "day" | "days" => chrono::Duration::try_days(value),
-        "w" | "wk" | "wks" => chrono::Duration::try_weeks(value),
+    // Digits only, so never negative. `i64` decides which amounts are
+    // "invalid" and which merely "out of range".
+    let amount = number
+        .parse::<i64>()
+        .map_err(|_| format!("'{spec}' has an invalid amount"))?
+        .unsigned_abs();
+    let unit_secs = match unit {
+        "m" | "min" | "mins" => 60,
+        "h" | "hr" | "hrs" => 3_600,
+        "d" | "day" | "days" => 86_400,
+        "w" | "wk" | "wks" => 604_800,
         other => {
             return Err(format!(
                 "unknown time unit '{other}' in '{spec}' — use m, h, d, or w"
             ));
         }
     };
-    duration.ok_or_else(|| format!("'{spec}' is out of range"))
+    amount
+        .checked_mul(unit_secs)
+        .filter(|secs| *secs <= MAX_AGE_SECS)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("'{spec}' is out of range"))
 }
 
 /// `now − parse_duration(spec)`: entries last used before this instant are
@@ -444,8 +453,10 @@ pub fn parse_duration(spec: &str) -> std::result::Result<chrono::Duration, Strin
 /// range" message when the duration reaches past the earliest instant
 /// chrono can represent — one message for any duration that is too large.
 fn cutoff(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    let duration = parse_duration(spec).map_err(Error::Config)?;
-    now.checked_sub_signed(duration)
+    let age = parse_duration(spec).map_err(Error::Config)?;
+    chrono::Duration::from_std(age)
+        .ok()
+        .and_then(|age| now.checked_sub_signed(age))
         .ok_or_else(|| Error::Config(format!("'{}' is out of range", spec.trim())))
 }
 
@@ -620,14 +631,20 @@ mod tests {
 
     #[test]
     fn parse_duration_units() {
+        assert_eq!(parse_duration("45m").unwrap(), Duration::from_mins(45));
+        assert_eq!(parse_duration("12h").unwrap(), Duration::from_hours(12));
         assert_eq!(
-            parse_duration("45m").unwrap(),
-            chrono::Duration::minutes(45)
+            parse_duration("30d").unwrap(),
+            Duration::from_secs(30 * 86_400)
         );
-        assert_eq!(parse_duration("12h").unwrap(), chrono::Duration::hours(12));
-        assert_eq!(parse_duration("30d").unwrap(), chrono::Duration::days(30));
-        assert_eq!(parse_duration("2w").unwrap(), chrono::Duration::weeks(2));
-        assert_eq!(parse_duration(" 7d ").unwrap(), chrono::Duration::days(7));
+        assert_eq!(
+            parse_duration("2w").unwrap(),
+            Duration::from_secs(14 * 86_400)
+        );
+        assert_eq!(
+            parse_duration(" 7d ").unwrap(),
+            Duration::from_secs(7 * 86_400)
+        );
     }
 
     #[test]
@@ -638,11 +655,33 @@ mod tests {
         assert!(parse_duration("abc").is_err());
         assert!(parse_duration("").is_err());
         assert!(parse_duration("-5d").is_err(), "negative amount");
-        // Absurd amounts must error, never panic (checked chrono constructors).
+        // Absurd amounts must error, never panic.
         assert!(
             parse_duration("9223372036854775807m").is_err(),
             "overflowing amount"
         );
+    }
+
+    #[test]
+    fn parse_duration_accepts_up_to_the_longest_age_and_no_more() {
+        assert_eq!(parse_duration("0m").unwrap(), Duration::ZERO);
+        // The largest amount of each unit within `i64::MAX` milliseconds.
+        for (unit, unit_secs, most) in [
+            ("m", 60, 153_722_867_280_912_u64),
+            ("h", 3_600, 2_562_047_788_015),
+            ("d", 86_400, 106_751_991_167),
+            ("w", 604_800, 15_250_284_452),
+        ] {
+            assert_eq!(
+                parse_duration(&format!("{most}{unit}")).unwrap(),
+                Duration::from_secs(most * unit_secs)
+            );
+            let spec = format!("{}{unit}", most + 1);
+            assert_eq!(
+                parse_duration(&spec).unwrap_err(),
+                format!("'{spec}' is out of range")
+            );
+        }
     }
 
     #[test]
@@ -658,6 +697,10 @@ mod tests {
             (
                 "9223372036854775807m",
                 "'9223372036854775807m' is out of range",
+            ),
+            (
+                "9223372036854775808m",
+                "'9223372036854775808m' has an invalid amount",
             ),
         ];
         for (spec, message) in cases {

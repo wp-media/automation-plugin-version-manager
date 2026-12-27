@@ -68,7 +68,7 @@ impl GitHubClient {
     /// [`Error::Config`] for a token that cannot be sent ([`token_problem`]),
     /// without quoting it; [`Error::GitHub`] when the client cannot be built.
     pub fn new(token: &str) -> Result<Self> {
-        Self::authenticated(token, None)
+        Self::authenticated(token, None, None)
     }
 
     /// [`GitHubClient::new`], for a token found in `source`.
@@ -78,7 +78,7 @@ impl GitHubClient {
     /// As [`GitHubClient::new`]; the error of an unusable token names
     /// `source`.
     pub fn from_source(token: &str, source: TokenSource) -> Result<Self> {
-        Self::authenticated(token, Some(source))
+        Self::authenticated(token, Some(source), None)
     }
 
     /// A client that sends `token`, checked before octocrab gets it: octocrab
@@ -88,28 +88,52 @@ impl GitHubClient {
     ///
     /// * `token` - The token, used as is
     /// * `source` - Where it was found, when known (only for the error)
+    /// * `base_uri` - As for [`GitHubClient::build`]
     ///
     /// # Errors
     ///
     /// As [`GitHubClient::from_source`].
-    fn authenticated(token: &str, source: Option<TokenSource>) -> Result<Self> {
+    fn authenticated(
+        token: &str,
+        source: Option<TokenSource>,
+        base_uri: Option<&str>,
+    ) -> Result<Self> {
         if let Some(problem) = token_problem(token) {
             return Err(unusable_token(problem, source));
         }
-        let inner = Octocrab::builder()
-            .personal_token(token.to_string())
-            .build()?;
-
-        Ok(Self {
-            inner,
-            token: Some(token.to_string()),
-        })
+        Self::build(Some(token), base_uri)
     }
 
     /// Create a new GitHub client without authentication (rate-limited).
     pub fn anonymous() -> Result<Self> {
-        let inner = Octocrab::builder().build()?;
-        Ok(Self { inner, token: None })
+        Self::build(None, None)
+    }
+
+    /// Build the client every constructor returns.
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The token to send, already checked ([`token_problem`]);
+    ///   `None` sends none
+    /// * `base_uri` - The API root; `None` is GitHub's (tests pass a local
+    ///   fake)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::GitHub`] when `base_uri` is no URI or the client cannot be
+    /// built.
+    fn build(token: Option<&str>, base_uri: Option<&str>) -> Result<Self> {
+        let mut builder = Octocrab::builder();
+        if let Some(base_uri) = base_uri {
+            builder = builder.base_uri(base_uri)?;
+        }
+        if let Some(token) = token {
+            builder = builder.personal_token(token.to_string());
+        }
+        Ok(Self {
+            inner: builder.build()?,
+            token: token.map(str::to_string),
+        })
     }
 
     /// Returns a clone of the stored auth token, if any.
@@ -123,8 +147,14 @@ impl GitHubClient {
     /// GitHub in tests).
     #[cfg(test)]
     pub(crate) fn anonymous_at(base_uri: &str) -> Result<Self> {
-        let inner = Octocrab::builder().base_uri(base_uri)?.build()?;
-        Ok(Self { inner, token: None })
+        Self::build(None, Some(base_uri))
+    }
+
+    /// [`GitHubClient::new`] with the API root `base_uri` (a local fake
+    /// GitHub in tests).
+    #[cfg(test)]
+    pub(crate) fn new_at(token: &str, base_uri: &str) -> Result<Self> {
+        Self::authenticated(token, None, Some(base_uri))
     }
 
     /// Fetch a pull request by number.
@@ -168,7 +198,7 @@ impl GitHubClient {
     /// - GitHub REST API - Get a repository:
     ///   <https://docs.github.com/en/rest/repos/repos#get-a-repository>
     /// - octocrab `repos().get()`:
-    ///   <https://docs.rs/octocrab/0.54/octocrab/repos/struct.RepoHandler.html#method.get>
+    ///   <https://docs.rs/octocrab/0.55/octocrab/repos/struct.RepoHandler.html#method.get>
     pub async fn get_repository(&self, repo: &GitHubRepo) -> Result<Option<RepoMeta>> {
         let result = self.inner.repos(repo.owner(), repo.repo()).get().await;
         match result {
@@ -204,7 +234,7 @@ impl GitHubClient {
     /// - GitHub REST API — Get a commit:
     ///   <https://docs.github.com/en/rest/commits/commits#get-a-commit>
     /// - octocrab `commits().get()`:
-    ///   <https://docs.rs/octocrab/0.54/octocrab/commits/struct.CommitHandler.html#method.get>
+    ///   <https://docs.rs/octocrab/0.55/octocrab/commits/struct.CommitHandler.html#method.get>
     pub async fn get_commit_sha(
         &self,
         owner: &str,
@@ -332,7 +362,7 @@ impl GitHubClient {
     /// - GitHub REST API:
     ///   <https://docs.github.com/en/rest/releases/releases#get-the-latest-release>
     /// - octocrab `get_latest()`:
-    ///   <https://docs.rs/octocrab/0.54/octocrab/repos/struct.ReleasesHandler.html#method.get_latest>
+    ///   <https://docs.rs/octocrab/0.55/octocrab/repos/struct.ReleasesHandler.html#method.get_latest>
     pub async fn get_latest_stable_release(
         &self,
         owner: &str,
@@ -361,9 +391,9 @@ impl GitHubClient {
     /// - GitHub REST API — List releases:
     ///   <https://docs.github.com/en/rest/releases/releases#list-releases>
     /// - octocrab `list().per_page().send()`:
-    ///   <https://docs.rs/octocrab/0.54/octocrab/repos/releases/struct.ReleasesHandler.html#method.list>
+    ///   <https://docs.rs/octocrab/0.55/octocrab/repos/releases/struct.ReleasesHandler.html#method.list>
     /// - octocrab `Page<T>` (field `items: Vec<T>`):
-    ///   <https://docs.rs/octocrab/0.54/octocrab/struct.Page.html>
+    ///   <https://docs.rs/octocrab/0.55/octocrab/struct.Page.html>
     pub async fn get_previous_stable_release(
         &self,
         owner: &str,
@@ -470,7 +500,7 @@ impl GitHubClient {
     /// # Sources
     ///
     /// - octocrab `Release` model:
-    ///   <https://docs.rs/octocrab/0.54/octocrab/models/repos/struct.Release.html>
+    ///   <https://docs.rs/octocrab/0.55/octocrab/models/repos/struct.Release.html>
     fn convert_release(release: &octocrab::models::repos::Release) -> Release {
         let assets = release
             .assets
@@ -748,6 +778,7 @@ pub(crate) fn pr_fetch_error(pr_number: u64, error: &Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fake::{Answer, FakeGitHub};
     use super::*;
 
     /// The answer that sends a client to `location`.
@@ -1294,6 +1325,54 @@ mod tests {
 
         assert_eq!(authed.token().as_deref(), Some("ghp_secret"));
         assert_eq!(anonymous.token(), None);
+    }
+
+    /// Look `o/r` up with `client`. The fakes answer "not found" in the end,
+    /// so any other outcome is a failure of the test itself.
+    async fn look_up_repository(client: &GitHubClient) {
+        let repo = GitHubRepo::parse("o/r").expect("a repository");
+        let found = client.get_repository(&repo).await.expect("an answer");
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn a_token_is_sent_once_with_a_call_and_none_without_one() {
+        for (token, sent) in [(Some("fakekey1"), vec!["Bearer fakekey1"]), (None, vec![])] {
+            let github = FakeGitHub::start(|_| Answer::error(404));
+            let client = match token {
+                Some(token) => GitHubClient::new_at(token, github.url()),
+                None => GitHubClient::anonymous_at(github.url()),
+            };
+            look_up_repository(&client.expect("a client")).await;
+            assert_eq!(github.authorizations(), [sent]);
+        }
+    }
+
+    /// A renamed private repository is only found if the token goes along.
+    #[tokio::test]
+    async fn a_redirect_within_github_keeps_the_token() {
+        let github = FakeGitHub::start(|target| match target {
+            "/repos/o/r" => Answer::redirect("/repositories/1"),
+            _ => Answer::error(404),
+        });
+        let client = GitHubClient::new_at("fakekey1", github.url()).expect("a client");
+        look_up_repository(&client).await;
+        assert_eq!(
+            github.authorizations(),
+            [["Bearer fakekey1"], ["Bearer fakekey1"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_server_does_not_get_the_token() {
+        // Another port of the same address is another server.
+        let other = FakeGitHub::start(|_| Answer::error(404));
+        let location = format!("{}elsewhere", other.url());
+        let github = FakeGitHub::start(move |_| Answer::redirect(&location));
+        let client = GitHubClient::new_at("fakekey1", github.url()).expect("a client");
+        look_up_repository(&client).await;
+        assert_eq!(github.authorizations(), [["Bearer fakekey1"]]);
+        assert_eq!(other.authorizations(), [Vec::<String>::new()]);
     }
 
     /// The message of the error `created` must be; checks that it is
