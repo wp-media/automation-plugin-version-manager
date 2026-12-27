@@ -672,13 +672,13 @@ impl Error {
 /// A path as shown in messages: as the platform displays it, with control
 /// and invisible formatting characters escaped. Not quoted, so Windows
 /// paths keep single backslashes.
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     printable(&path.display().to_string())
 }
 
 /// A duration as shown in messages: whole seconds as `10 s`, anything
 /// else in milliseconds (`150 ms`), so short test waits stay exact.
-fn span(duration: Duration) -> String {
+pub(crate) fn span(duration: Duration) -> String {
     if duration.subsec_nanos() == 0 {
         format!("{} s", duration.as_secs())
     } else {

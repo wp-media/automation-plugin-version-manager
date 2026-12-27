@@ -3,12 +3,8 @@
 //! - [`load`]: a missing file is an empty inventory. Content problems carry
 //!   the file's path and their own locations (`sites[1].server`).
 //! - [`save`], [`update`] and their tracked forms write under an exclusive
-//!   lock on
-//!   `<file>.lock` (`inventory.json.lock`). The new document goes to a
-//!   private temp file next to the inventory (`0600` on Unix from its
-//!   creation), is synced to disk, then renamed over the inventory, and the
-//!   directory is synced. A crash or a failed write leaves the previous
-//!   file whole: never a partial one.
+//!   lock on `inventory.json.lock` and replace the file atomically: a crash
+//!   or a failed write leaves the previous file whole.
 //! - [`update`] is the read-modify-write edit: load, change and save all
 //!   happen under the lock, so concurrent edits (threads or processes) all
 //!   land.
@@ -25,26 +21,16 @@
 //!   it was loaded from.
 //! - A write refuses a target it cannot use (a path that names no file, a
 //!   symbolic link, a directory or a special file) before taking the lock,
-//!   so the refusal creates neither the lock file nor a directory. [`check_path`] is that first check alone,
-//!   for front ends that change a path (e.g. make it absolute) before
-//!   passing it on.
-//! - **Symbolic links are refused**: the inventory file and its lock file
-//!   must be regular files (or missing), so apvm never reads, locks or
-//!   replaces a file elsewhere. Only the last component is checked:
-//!   directories above it may be links (macOS's `/tmp` is one).
+//!   so the refusal creates neither the lock file nor a directory.
+//!   [`check_path`] is that first check alone, for front ends that change a
+//!   path (e.g. make it absolute) before passing it on.
 //! - [`env_override`]: the `APVM_INVENTORY` override, for front ends.
 //!
-//! # Locking
-//!
-//! The lock is taken with `std::fs::File::try_lock` (`flock` on Unix,
-//! `LockFileEx` on Windows): advisory, and only as reliable as the
-//! filesystem on network mounts. A writer retries a busy lock for at most
-//! [`LOCK_WAIT`], then fails with [`Error::InventoryLocked`]: edits hold the
-//! lock for milliseconds, so only a stuck process makes it wait that long,
-//! and failing beats hanging forever. Readers take no lock: a save replaces the file in one rename, so
-//! a reader sees the old or the new document, never a mix. The lock file is
-//! left in place: removing it while another process waits on it would let
-//! two writers in, and Windows cannot remove a locked file.
+//! How the file is opened (symbolic links are refused), locked and replaced
+//! is [`crate::private_file`]'s, shared with apvm's other private files;
+//! this module adds the content and the inventory's own errors. A writer
+//! waits at most [`LOCK_WAIT`] for a busy lock, then fails with
+//! [`Error::InventoryLocked`]. Readers take no lock.
 //!
 //! # Example
 //!
@@ -65,19 +51,35 @@
 //! # }
 //! ```
 
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
+use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::Inventory;
 use crate::error::{Code, Error, Result};
+use crate::private_file::{self, Contexts, FileError, FileLock};
 use crate::problem::Problem;
+
+pub use crate::private_file::{FileKind, LOCK_WAIT};
+
+// What only the tests still name (they reach it through `super::*`).
+#[cfg(all(test, unix))]
+use {
+    crate::private_file::{KEPT_CHANGING, Opener},
+    std::fs::OpenOptions,
+};
+#[cfg(test)]
+use {
+    crate::private_file::{LOCK_SUFFIX, portable_name, sibling},
+    std::ffi::OsStr,
+    std::fs,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::time::Instant,
+};
 
 /// The environment variable that points front ends at another inventory
 /// file (tests, CI, a second set of servers). See [`env_override`].
@@ -87,27 +89,8 @@ pub const INVENTORY_ENV: &str = "APVM_INVENTORY";
 /// kilobytes; the cap keeps a wrong path from exhausting memory.
 pub const MAX_INVENTORY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// How often opening a file is retried when it is replaced or removed
-/// while it is opened (a concurrent save renames over it).
-const OPEN_ATTEMPTS: usize = 8;
-
-/// How long writers ([`save`], [`save_if_unchanged`], [`update`] and
-/// [`update_tracked`]) wait for another writer's lock before
-/// failing with [`Error::InventoryLocked`]. An edit holds the lock for
-/// milliseconds, so reaching this limit means the holder is stuck (or
-/// hundreds of writers queue at once: waiters poll, so the lock is not
-/// handed out in arrival order).
-pub const LOCK_WAIT: Duration = Duration::from_secs(10);
-
-/// First pause between attempts to take a busy lock; it doubles up to
-/// [`LOCK_POLL_MAX`], so short waits stay short and long ones stay cheap.
-const LOCK_POLL_MIN: Duration = Duration::from_millis(5);
-
-/// Longest pause between attempts to take a busy lock.
-const LOCK_POLL_MAX: Duration = Duration::from_millis(100);
-
-/// Suffix of the lock file's name: `inventory.json.lock`.
-const LOCK_SUFFIX: &str = ".lock";
+/// Context of errors about a path that names no usable file.
+const PATH_CONTEXT: &str = "invalid inventory path";
 
 /// Context of errors reading the inventory.
 const READ_CONTEXT: &str = "cannot read the inventory";
@@ -131,32 +114,32 @@ const LOCK_CONTEXT: &str = "cannot lock the inventory with";
 /// Context of errors creating the inventory's directory.
 const DIR_CONTEXT: &str = "cannot create the inventory directory";
 
-/// Why a file kept changing: it was replaced every time it was opened.
-const KEPT_CHANGING: &str = "the file kept changing while it was opened";
+/// What the inventory's file errors say was being done.
+const CONTEXTS: Contexts = Contexts {
+    path: PATH_CONTEXT,
+    dir: DIR_CONTEXT,
+    read: READ_CONTEXT,
+    write: WRITE_CONTEXT,
+    open_lock: LOCK_OPEN_CONTEXT,
+    lock: LOCK_CONTEXT,
+};
 
-/// Makes temp file names unique within the process.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// What is at a path that should be a regular file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum FileKind {
-    /// A symbolic link (on Windows, also a junction), never followed.
-    Symlink,
-    /// A directory.
-    Directory,
-    /// Anything else: a socket, a device, a named pipe, …
-    Special,
-}
-
-impl std::fmt::Display for FileKind {
-    /// `a symbolic link`, `a directory` or `a special file`.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Symlink => "a symbolic link",
-            Self::Directory => "a directory",
-            Self::Special => "a special file",
-        })
+impl From<FileError> for Error {
+    /// The inventory's error for a failure of its file, field by field.
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::NotAFile { path, found } => Self::InventoryNotAFile { path, found },
+            FileError::Busy { path, waited } => Self::InventoryLocked { path, waited },
+            FileError::Io {
+                context,
+                path,
+                source,
+            } => Self::InventoryIo {
+                context,
+                path,
+                source,
+            },
+        }
     }
 }
 
@@ -296,10 +279,7 @@ pub fn load_tracked(path: &Path) -> Result<(Inventory, Fingerprint)> {
 /// path names no file), or [`Error::InventoryFile`] for a file over
 /// [`MAX_INVENTORY_BYTES`].
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    // Checked here too, so a read never sees as missing a path `save` refuses.
-    file_name(path)?;
-    let mut open = |path: &Path| open_options(false).open(path);
-    open_existing(path, READ_CONTEXT, &mut open)?
+    private_file::open(path, &CONTEXTS)?
         .map(|file| read_capped(file, path))
         .transpose()
 }
@@ -774,242 +754,35 @@ fn content_error(message: String) -> Error {
     }
 }
 
-/// An exclusive lock on the inventory's lock file, released on drop.
+/// The inventory's exclusive lock, released on drop.
 #[derive(Debug)]
 struct InventoryLock {
-    /// The open lock file holding the lock.
-    file: File,
+    /// The lock on the inventory's lock file, held until dropped.
+    _lock: FileLock,
 }
 
 impl InventoryLock {
-    /// Take the inventory's lock, waiting at most `wait` while another
-    /// writer holds it, and create its directory and lock file (`0600` on
-    /// Unix) when missing.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The inventory file (not the lock file)
-    /// * `wait` - How long to retry a busy lock
+    /// [`FileLock::acquire`] for the inventory at `path`.
     ///
     /// # Errors
     ///
-    /// [`Error::InventoryNotAFile`] when the lock file is a symbolic link, a
-    /// directory or a special file; [`Error::InventoryLocked`] when the lock
-    /// stays busy for `wait`; [`Error::InventoryIo`] when the path names no
-    /// file, or the directory, the lock file or the lock cannot be created
-    /// or taken.
+    /// [`Error::InventoryNotAFile`] (the lock file),
+    /// [`Error::InventoryLocked`] or [`Error::InventoryIo`].
     fn acquire(path: &Path, wait: Duration) -> Result<Self> {
-        let lock_path = sibling(path, LOCK_SUFFIX)?;
-        create_parent(path)?;
-        let file = open_lock_file(&lock_path)?;
-        wait_for_lock(&file, &lock_path, wait)?;
-        Ok(Self { file })
+        let lock = FileLock::acquire(path, wait, &CONTEXTS)?;
+        Ok(Self { _lock: lock })
     }
 }
 
-/// Retry `file.try_lock()` until it succeeds or `wait` has passed
-/// ([`poll_lock`]). Polling, unlike a blocking `lock`, lets the wait end:
-/// std has no timed lock.
-///
-/// # Arguments
-///
-/// * `file` - The open lock file
-/// * `lock_path` - Its path, for errors
-/// * `wait` - The limit; one so large the deadline overflows means no limit
-///
-/// # Errors
-///
-/// As [`poll_lock`].
-fn wait_for_lock(file: &File, lock_path: &Path, wait: Duration) -> Result<()> {
-    poll_lock(|| file.try_lock(), lock_path, wait)
-}
-
-/// Call `try_lock` until it succeeds or `wait` has passed, pausing between
-/// attempts (from [`LOCK_POLL_MIN`], doubling up to [`LOCK_POLL_MAX`], never
-/// past the deadline). A zero `wait` makes exactly one attempt. Separate
-/// from the file so tests can count the attempts.
-///
-/// # Arguments
-///
-/// * `try_lock` - One attempt to take the lock
-/// * `lock_path` - The lock file's path, for errors
-/// * `wait` - The limit; one so large the deadline overflows means no limit
-///
-/// # Errors
-///
-/// [`Error::InventoryLocked`] when the lock is still busy at the deadline;
-/// [`Error::InventoryIo`] when an attempt fails for another reason.
-fn poll_lock(
-    mut try_lock: impl FnMut() -> std::result::Result<(), TryLockError>,
-    lock_path: &Path,
-    wait: Duration,
-) -> Result<()> {
-    let deadline = Instant::now().checked_add(wait);
-    let mut pause = LOCK_POLL_MIN;
-    loop {
-        match try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(source)) => {
-                return Err(io_error(LOCK_CONTEXT, lock_path, source));
-            }
-            Err(TryLockError::WouldBlock) => {}
-        }
-        let left = match deadline {
-            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-            None => pause,
-        };
-        if left.is_zero() {
-            return Err(Error::InventoryLocked {
-                path: lock_path.to_path_buf(),
-                waited: wait,
-            });
-        }
-        thread::sleep(pause.min(left));
-        pause = pause.saturating_mul(2).min(LOCK_POLL_MAX);
-    }
-}
-
-impl Drop for InventoryLock {
-    /// Release the lock. Closing the file alone would not while a spawned
-    /// child briefly holds a copy of the descriptor (until its exec).
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-/// Open the lock file, creating it when missing. An existing file is
-/// checked like the inventory; creation never follows a symbolic link
-/// (`O_CREAT | O_EXCL`), so a link that appears in between is refused on
-/// the next look.
+/// [`private_file::open_existing`] with the inventory's errors, for the
+/// tests that change the path while it is opened.
 ///
 /// # Errors
 ///
 /// [`Error::InventoryNotAFile`] or [`Error::InventoryIo`].
-fn open_lock_file(lock_path: &Path) -> Result<File> {
-    let mut open = |path: &Path| open_options(true).open(path);
-    for _ in 0..OPEN_ATTEMPTS {
-        if let Some(file) = open_existing(lock_path, LOCK_OPEN_CONTEXT, &mut open)? {
-            return Ok(file);
-        }
-        match create_private(lock_path) {
-            Ok(file) => return Ok(file),
-            // Created by another writer in between: open theirs.
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(io_error(LOCK_OPEN_CONTEXT, lock_path, err)),
-        }
-    }
-    Err(io_error(
-        LOCK_OPEN_CONTEXT,
-        lock_path,
-        io::Error::other(KEPT_CHANGING),
-    ))
-}
-
-/// Opens a path; tests replace it to change the path while it is opened.
-type Opener<'a> = &'a mut dyn FnMut(&Path) -> io::Result<File>;
-
-/// Open an existing regular file without following a symbolic link at
-/// `path`, retrying when it is replaced while being opened.
-///
-/// On Unix the path is inspected (`lstat`), opened, and the opened file
-/// must be the inspected one (same device and inode), so a link swapped in
-/// between is caught. On Windows the open itself does not follow links.
-///
-/// # Arguments
-///
-/// * `path` - The file
-/// * `context` - What is being done, for errors
-/// * `open` - Opens the path
-///
-/// # Returns
-///
-/// `None` when nothing is at `path` (or a directory above it is missing).
-///
-/// # Errors
-///
-/// [`Error::InventoryNotAFile`] when `path` is not a regular file;
-/// [`Error::InventoryIo`] when it cannot be inspected or opened, or keeps
-/// being replaced.
+#[cfg(all(test, unix))]
 fn open_existing(path: &Path, context: &'static str, open: Opener<'_>) -> Result<Option<File>> {
-    for _ in 0..OPEN_ATTEMPTS {
-        let Some(before) = regular_file_metadata(path, context)? else {
-            return Ok(None);
-        };
-        if let Some(file) = open_matching(path, &before, context, open)? {
-            return Ok(Some(file));
-        }
-    }
-    Err(io_error(context, path, io::Error::other(KEPT_CHANGING)))
-}
-
-/// Open `path` and keep the file only when it is the entry `before`
-/// describes.
-///
-/// # Returns
-///
-/// `None` when the path was removed or replaced since `before` was read.
-///
-/// # Errors
-///
-/// [`Error::InventoryIo`] when opening or inspecting fails otherwise.
-fn open_matching(
-    path: &Path,
-    before: &Metadata,
-    context: &'static str,
-    open: Opener<'_>,
-) -> Result<Option<File>> {
-    let file = match open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(io_error(context, path, err)),
-    };
-    let opened = file
-        .metadata()
-        .map_err(|source| io_error(context, path, source))?;
-    Ok(same_entry(before, &opened).then_some(file))
-}
-
-/// The metadata of the regular file at `path`, without following a link.
-///
-/// # Returns
-///
-/// `None` when nothing is there.
-///
-/// # Errors
-///
-/// [`Error::InventoryNotAFile`] when something other than a regular file is
-/// there; [`Error::InventoryIo`] when it cannot be inspected.
-fn regular_file_metadata(path: &Path, context: &'static str) -> Result<Option<Metadata>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(io_error(context, path, err)),
-    };
-    match file_kind(&metadata) {
-        Some(found) => Err(Error::InventoryNotAFile {
-            path: path.to_path_buf(),
-            found,
-        }),
-        None => Ok(Some(metadata)),
-    }
-}
-
-/// What a non-regular entry is, from its own (not followed) metadata.
-///
-/// # Returns
-///
-/// `None` for a regular file.
-fn file_kind(metadata: &Metadata) -> Option<FileKind> {
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        Some(FileKind::Symlink)
-    } else if file_type.is_dir() {
-        Some(FileKind::Directory)
-    } else if file_type.is_file() {
-        None
-    } else {
-        Some(FileKind::Special)
-    }
+    Ok(private_file::open_existing(path, context, open)?)
 }
 
 /// Write `text` to `path` atomically (see [`replace_file`]).
@@ -1026,138 +799,25 @@ fn write_atomic(path: &Path, text: &str) -> Result<Fingerprint> {
     Ok(Fingerprint::of(Some(text.as_bytes())))
 }
 
-/// Replace `path` with a new file: write a private temp file next to it,
-/// sync it, rename it over `path`, then sync the directory. The caller
-/// holds the lock.
-///
-/// # Arguments
-///
-/// * `path` - The file to replace
-/// * `write` - Writes the new content (tests inject failures here)
+/// [`private_file::replace`] for the inventory; the caller holds the lock.
 ///
 /// # Errors
 ///
-/// [`Error::InventoryNotAFile`] when `path` is not a regular file;
-/// [`Error::InventoryIo`] when any step fails. The temp file is removed
-/// and `path` is left as it was.
+/// [`Error::InventoryNotAFile`] or [`Error::InventoryIo`]; `path` is left
+/// as it was.
 fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
-    regular_file_metadata(path, WRITE_CONTEXT)?;
-    let (temp, mut file) = TempPath::create(path)?;
-    write(&mut file)
-        .and_then(|()| file.sync_all())
-        .map_err(|source| io_error(WRITE_CONTEXT, path, source))?;
-    // Closed before the rename: Windows renames an open file less readily.
-    drop(file);
-    temp.rename_onto(path)
-        .map_err(|source| io_error(WRITE_CONTEXT, path, source))?;
-    sync_dir(parent_dir(path));
-    Ok(())
+    Ok(private_file::replace(path, &CONTEXTS, write)?)
 }
 
-/// A temp file next to the inventory, removed on drop unless it was renamed
-/// into place.
-#[derive(Debug)]
-struct TempPath {
-    /// The temp file.
-    path: PathBuf,
-    /// Whether it was renamed into place (nothing left to remove).
-    renamed: bool,
-}
-
-impl TempPath {
-    /// Create a new private temp file (`0600` on Unix from its creation)
-    /// in `target`'s directory, named `.<name>.<pid>.<n>.tmp`.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The file it will replace
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InventoryIo`] when `target` names no file or no temp file
-    /// can be created.
-    fn create(target: &Path) -> Result<(Self, File)> {
-        let name = file_name(target)?;
-        Self::create_named(target, || temp_name(name))
-    }
-
-    /// Create a new private temp file in `target`'s directory, trying
-    /// names from `next_name` until one is free.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The file it will replace
-    /// * `next_name` - Gives the next file name to try
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InventoryIo`] when no temp file can be created.
-    fn create_named(
-        target: &Path,
-        mut next_name: impl FnMut() -> OsString,
-    ) -> Result<(Self, File)> {
-        let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-        for _ in 0..OPEN_ATTEMPTS {
-            let path = target.with_file_name(next_name());
-            match create_private(&path) {
-                Ok(file) => {
-                    return Ok((
-                        Self {
-                            path,
-                            renamed: false,
-                        },
-                        file,
-                    ));
-                }
-                // A leftover of a crashed process: try the next name.
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
-                Err(err) => return Err(io_error(WRITE_CONTEXT, target, err)),
-            }
-        }
-        Err(io_error(WRITE_CONTEXT, target, last))
-    }
-
-    /// Rename the temp file over `target`.
-    ///
-    /// # Errors
-    ///
-    /// The rename's error; the temp file is then removed.
-    fn rename_onto(mut self, target: &Path) -> io::Result<()> {
-        fs::rename(&self.path, target)?;
-        self.renamed = true;
-        Ok(())
-    }
-}
-
-impl Drop for TempPath {
-    /// Remove the temp file unless it was renamed into place.
-    fn drop(&mut self) {
-        if !self.renamed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// A temp file name for `name`, unique within this process:
-/// `.<name>.<pid>.<n>.tmp`.
-fn temp_name(name: &OsStr) -> OsString {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut temp = OsString::from(".");
-    temp.push(name);
-    temp.push(format!(".{}.{n}.tmp", std::process::id()));
-    temp
-}
-
-/// `path` with `suffix` appended to its file name (`inventory.json` →
-/// `inventory.json.lock`).
+/// [`private_file::check_target`] for the inventory: refuses, before the
+/// lock is taken, a write target no write can use.
 ///
 /// # Errors
 ///
-/// [`Error::InventoryIo`] when `path` names no file.
-fn sibling(path: &Path, suffix: &str) -> Result<PathBuf> {
-    let mut name = file_name(path)?.to_os_string();
-    name.push(suffix);
-    Ok(path.with_file_name(name))
+/// [`Error::InventoryIo`] (the path names no file);
+/// [`Error::InventoryNotAFile`].
+fn check_target(path: &Path) -> Result<()> {
+    Ok(private_file::check_target(path, &CONTEXTS)?)
 }
 
 /// Refuse a path that names no file, as [`load`], [`save`] and [`update`]
@@ -1190,108 +850,7 @@ fn sibling(path: &Path, suffix: &str) -> Result<PathBuf> {
 /// assert!(io::check_path(Path::new("dir/..")).is_err());
 /// ```
 pub fn check_path(path: &Path) -> Result<()> {
-    file_name(path).map(drop)
-}
-
-/// Refuse, before the lock is taken, a write target no write can use: a
-/// path that names no file, or a symbolic link, a directory or a special
-/// file at the path. The refusal then creates neither the lock file nor a
-/// directory. (A lock file that is not a regular file is refused when it
-/// is opened, which creates nothing either: its directory exists.) Other
-/// problems (an unreadable entry, a file in place of a directory) surface
-/// where the entry is used, as do entries swapped in after this look.
-///
-/// # Errors
-///
-/// [`Error::InventoryIo`] (the path names no file);
-/// [`Error::InventoryNotAFile`].
-fn check_target(path: &Path) -> Result<()> {
-    check_path(path)?;
-    match regular_file_metadata(path, WRITE_CONTEXT) {
-        Err(err @ Error::InventoryNotAFile { .. }) => Err(err),
-        _ => Ok(()),
-    }
-}
-
-/// The file name `path` ends with.
-///
-/// # Errors
-///
-/// [`Error::InventoryIo`] (invalid input) when it ends with no name (an
-/// empty path, `/`, `..`), or the name is not its last text: [`Path::file_name`]
-/// skips a trailing separator or `.` (`inventory.json/`,
-/// `inventory.json/.`), which name a directory. Also when the name ends
-/// with `.` or a space (see [`portable_name`]).
-fn file_name(path: &Path) -> Result<&OsStr> {
-    let ends_with = |name: &OsStr| {
-        path.as_os_str()
-            .as_encoded_bytes()
-            .ends_with(name.as_encoded_bytes())
-    };
-    let invalid = |reason: &'static str| {
-        let source = io::Error::new(io::ErrorKind::InvalidInput, reason);
-        io_error("invalid inventory path", path, source)
-    };
-    let name = path
-        .file_name()
-        .filter(|name| ends_with(name))
-        .ok_or_else(|| invalid("the path names no file"))?;
-    if !portable_name(name) {
-        return Err(invalid("the file name ends with '.' or a space"));
-    }
-    Ok(name)
-}
-
-/// Whether a file name ends with neither `.` nor a space. Windows drops
-/// those when it opens a file (`inventory.json.` opens `inventory.json`)
-/// but not inside the lock file's name (`inventory.json..lock`), so two
-/// writers spelling the path differently would lock different files and
-/// both get in. Refused on every platform: no inventory needs such a name,
-/// and one path then behaves alike everywhere.
-fn portable_name(name: &OsStr) -> bool {
-    !name.as_encoded_bytes().ends_with(b".") && !name.as_encoded_bytes().ends_with(b" ")
-}
-
-/// The directory holding `path` (`.` for a bare file name).
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-/// Create the directories above `path` that are missing (`0700` on Unix;
-/// existing ones are left as they are).
-///
-/// # Errors
-///
-/// [`Error::InventoryIo`] when one cannot be created.
-fn create_parent(path: &Path) -> Result<()> {
-    let dir = parent_dir(path);
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    private_dirs(&mut builder);
-    builder
-        .create(dir)
-        .map_err(|source| io_error(DIR_CONTEXT, dir, source))
-}
-
-/// Create a new file, failing if anything (a symbolic link included) is
-/// already at `path`; `0600` on Unix from its creation.
-fn create_private(path: &Path) -> io::Result<File> {
-    let mut options = open_options(true);
-    options.create_new(true);
-    private_file(&mut options);
-    options.open(path)
-}
-
-/// Options to open an existing file for reading (and writing), never
-/// following a link at the path on Windows.
-fn open_options(write: bool) -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.read(true).write(write);
-    no_follow(&mut options);
-    options
+    Ok(private_file::check_path(path, &CONTEXTS)?)
 }
 
 /// [`Error::InventoryIo`] with its context and path.
@@ -1302,72 +861,6 @@ fn io_error(context: &'static str, path: &Path, source: io::Error) -> Error {
         source,
     }
 }
-
-/// Unix: new files are private to the user.
-#[cfg(unix)]
-fn private_file(options: &mut OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-}
-
-/// Elsewhere, files inherit the directory's access rules.
-#[cfg(not(unix))]
-fn private_file(_options: &mut OpenOptions) {}
-
-/// Unix: new directories are private to the user.
-#[cfg(unix)]
-fn private_dirs(builder: &mut DirBuilder) {
-    use std::os::unix::fs::DirBuilderExt;
-    builder.mode(0o700);
-}
-
-/// Elsewhere, directories inherit their parent's access rules.
-#[cfg(not(unix))]
-fn private_dirs(_builder: &mut DirBuilder) {}
-
-/// Windows: open a link itself, not its target (`FILE_FLAG_OPEN_REPARSE_POINT`),
-/// so [`same_entry`] sees what the path holds.
-#[cfg(windows)]
-fn no_follow(options: &mut OpenOptions) {
-    use std::os::windows::fs::OpenOptionsExt;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT` from the Windows SDK.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-}
-
-/// Elsewhere opens follow links; [`same_entry`] catches one swapped in.
-#[cfg(not(windows))]
-fn no_follow(_options: &mut OpenOptions) {}
-
-/// Unix: whether the opened file is the regular file `before` described
-/// (same device and inode), so the path was not swapped for a link or
-/// another file while it was opened.
-#[cfg(unix)]
-fn same_entry(before: &Metadata, opened: &Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    opened.is_file() && before.dev() == opened.dev() && before.ino() == opened.ino()
-}
-
-/// Elsewhere: whether the opened entry is a regular file. On Windows the
-/// open did not follow a link, so a link swapped in opens as a link and is
-/// refused here.
-#[cfg(not(unix))]
-fn same_entry(_before: &Metadata, opened: &Metadata) -> bool {
-    opened.is_file()
-}
-
-/// Unix: flush the directory so a rename survives a power loss.
-/// Best effort: the new file is already in place, and some filesystems
-/// cannot sync a directory, so a failure here must not report the save as
-/// failed.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    let _ = File::open(dir).and_then(|handle| handle.sync_all());
-}
-
-/// Elsewhere directories cannot be synced; the rename is still atomic.
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) {}
 
 #[cfg(test)]
 mod tests;
