@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use apvm_process::test_support::{
-    assert_all_gone, during, jump, lines_written, must_end, recorded_pids, runtime,
+    assert_all_gone, during, exists, jump, lines_written, must_end, recorded_pids, runtime,
 };
 use tempfile::TempDir;
 
@@ -353,17 +353,23 @@ fn a_hanging_docker_leaves_the_advice_about_podman() {
         let folder = folder();
         let docker = FakeEngine::install(folder.path(), "docker");
         docker.answer("ps", "exec sleep 60");
-        let answered = folder.path().join("answered");
+        let pids = folder.path().join("pids");
         let podman = FakeEngine::install(folder.path(), "podman");
-        podman.answer("ps", &format!("echo yes >>'{}'", answered.display()));
+        podman.answer("ps", &format!("echo $$ >>'{}'", pids.display()));
         runtime().block_on(async {
             let search = search(folder.path());
             let clock = async {
                 docker.called(3).await;
                 jump(PATIENT / 2);
-                lines_written(&answered, 1).await;
-                // Its end is seen meanwhile; Docker may answer until the last
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                lines_written(&pids, 1).await;
+                // Gone once its end was seen; what is left takes no other
+                // process, only turns. Docker may answer until the last
+                while exists(recorded_pids(&pids)[0]) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
                 jump(PATIENT / 2);
             };
             let presence = during(search.presence(None), clock).await;

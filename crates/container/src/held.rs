@@ -26,9 +26,7 @@
 //!   missed the end of stdin. So a container's command needs a time limit of
 //!   its own.
 
-use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -52,6 +50,10 @@ const FINISH_LIMIT: Duration = Duration::from_secs(10);
 /// How long a start that was given up may take to undo itself while apvm goes
 /// on. A busy engine needs more than [`FINISH_LIMIT`]; nobody waits for it.
 const UNDO_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long [`Held::remove`] waits for an engine to come back before it asks
+/// again.
+const REMOVE_PAUSE: Duration = Duration::from_millis(500);
 
 /// How often [`undo`] looks.
 const UNDO_PAUSE: Duration = Duration::from_millis(20);
@@ -208,6 +210,57 @@ impl Held {
         })
     }
 
+    /// As [`Self::ended`], but a line that its first process prints after it was
+    /// ready is its end too: the engine may need long to remove the container,
+    /// and tells the exit status only then.
+    ///
+    /// # Arguments
+    ///
+    /// * `wait` - How long
+    ///
+    /// # Returns
+    ///
+    /// How it ended, with the status only if the engine told it already.
+    pub async fn said_or_ended(&mut self, wait: Duration) -> Option<Exit> {
+        let last = async {
+            while self.ended.is_none() && !self.printed.said_more {
+                self.next().await;
+            }
+        };
+        let _ = timeout(wait, last).await;
+        if self.ended.is_some() {
+            return self.ended(Duration::ZERO).await;
+        }
+        self.printed.said_more.then(|| Exit {
+            code: None,
+            last_line: self.printed.last_line(),
+        })
+    }
+
+    /// Removes the container by force, by its name: for one whose `run` ended
+    /// although it may still be there. Docker with `live-restore` keeps its
+    /// containers when it is started anew, and nobody holds them any more.
+    ///
+    /// Best effort, at most 10 s, in which an engine may come back.
+    pub async fn remove(&self) {
+        let removed = async {
+            loop {
+                let mut remove = self.engine.command();
+                remove.args(["rm", "-f", "-v", &self.name]);
+                let tail = apvm_process::output_tail(&mut remove, KEPT).await;
+                let away = tail.is_ok_and(|tail| {
+                    let said = String::from_utf8_lossy(&tail.output.stderr).to_lowercase();
+                    !tail.output.status.success() && said.contains("connect")
+                });
+                if !away {
+                    return;
+                }
+                tokio::time::sleep(REMOVE_PAUSE).await;
+            }
+        };
+        let _ = timeout(FINISH_LIMIT, removed).await;
+    }
+
     /// Ends the container and waits until it is gone, at most 10 s.
     pub async fn finish(mut self) {
         self.stdin = None;
@@ -361,6 +414,8 @@ struct Printed {
     word: String,
     /// Whether that line was printed.
     ready: bool,
+    /// Whether another line came after it.
+    said_more: bool,
     /// The last whole line that is not blank.
     line: Vec<u8>,
     /// What came after it.
@@ -382,6 +437,7 @@ impl Printed {
             stderr,
             word: word.to_string(),
             ready: false,
+            said_more: false,
             line: Vec::new(),
             partial: Vec::new(),
             messages: Vec::new(),
@@ -419,10 +475,10 @@ impl Printed {
         let mut lines = Self::new(None, None, &self.word);
         lines.ready = self.ready;
         lines.partial = std::mem::take(&mut self.partial);
-        if let Some(mut stdout) = self.stdout.take().and_then(blocking) {
+        if let Some(mut next) = self.stdout.take().and_then(blocking) {
             let read = move || {
                 let mut piece = [0; PIECE];
-                while let Ok(read @ 1..) = stdout.read(&mut piece) {
+                while let read @ 1.. = next(&mut piece) {
                     lines.take(&piece[..read]);
                     if lines.ready {
                         // Nobody may be listening any more
@@ -451,6 +507,7 @@ impl Printed {
     fn end_line(&mut self) {
         let line = std::mem::take(&mut self.partial);
         let text = line.trim_ascii();
+        self.said_more |= self.ready && !text.is_empty();
         self.ready |= text == self.word.as_bytes();
         if !text.is_empty() {
             self.line = line;
@@ -468,7 +525,7 @@ impl Printed {
     }
 }
 
-/// A child's stdout as a file that any thread can read, without a runtime.
+/// A way to read a child's stdout in a thread that is no part of a runtime.
 ///
 /// # Arguments
 ///
@@ -476,12 +533,43 @@ impl Printed {
 ///
 /// # Returns
 ///
-/// `None` if the system refuses.
-fn blocking(stdout: ChildStdout) -> Option<File> {
-    #[cfg(unix)]
-    return stdout.into_owned_fd().ok().map(File::from);
-    #[cfg(windows)]
-    return stdout.into_owned_handle().ok().map(File::from);
+/// Reads the next piece and tells its size: 0 at the end. `None` if the system
+/// refuses.
+#[cfg(unix)]
+fn blocking(stdout: ChildStdout) -> Option<impl FnMut(&mut [u8]) -> usize + Send + 'static> {
+    use std::io::Read;
+
+    let mut stdout = std::fs::File::from(stdout.into_owned_fd().ok()?);
+    Some(move |piece: &mut [u8]| stdout.read(piece).unwrap_or(0))
+}
+
+/// See the variant for Unix. Here tokio reads a pipe in a thread of its own,
+/// and one such read may be under way: what it gets would be lost with the
+/// [`ChildStdout`], even the word that says the container is ready.
+#[cfg(windows)]
+fn blocking(stdout: ChildStdout) -> Option<impl FnMut(&mut [u8]) -> usize + Send + 'static> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    Some(through_runtime(runtime, stdout))
+}
+
+/// Reads a stream that tokio reads in threads of its own, from any thread. It
+/// needs no part of the runtime that drives time or sockets, and tells the end
+/// when the runtime is gone.
+///
+/// # Arguments
+///
+/// * `runtime` - The runtime
+/// * `stream` - The stream
+///
+/// # Returns
+///
+/// As `blocking`.
+#[cfg(any(windows, test))]
+fn through_runtime(
+    runtime: tokio::runtime::Handle,
+    mut stream: impl AsyncRead + Unpin + Send + 'static,
+) -> impl FnMut(&mut [u8]) -> usize + Send + 'static {
+    move |piece: &mut [u8]| runtime.block_on(stream.read(piece)).unwrap_or(0)
 }
 
 /// Reads the next piece of a stream, and lets go of one that ended or cannot
