@@ -93,6 +93,24 @@ impl Cache {
         builds[0].artifacts[0].path.clone()
     }
 
+    /// Set the stored build time of `project`'s build, in Unix milliseconds.
+    fn set_built_at_ms(&self, project: &str, ms: i64) {
+        let database = rusqlite::Connection::open(self.dir.join("apvm.db")).expect("database");
+        let changed = database
+            .execute(
+                "UPDATE builds SET built_at_ms = ?1 WHERE project = ?2",
+                rusqlite::params![ms, project],
+            )
+            .expect("update");
+        assert_eq!(changed, 1, "one build of {project}");
+    }
+
+    /// `oldest_build` and `newest_build` of `info`.
+    fn build_times(&self) -> (Value, Value) {
+        let report = &mut self.run(&CacheAction::Info, None).document["report"];
+        (report["oldest_build"].take(), report["newest_build"].take())
+    }
+
     /// How many builds and releases it has.
     fn entries(&self) -> u64 {
         let store = ArtifactStore::open(&self.dir).expect("store");
@@ -100,6 +118,21 @@ impl Cache {
         usage.build_count + usage.release_count
     }
 }
+
+/// Stored times (`built_at_ms`) and the text `info` has for each, without its
+/// `Z`: no fraction for a whole second, else three digits, trailing zeros
+/// kept. The Node.js bindings pin the same times with their own ending.
+const GOLDEN_TIMES: [(i64, &str); 9] = [
+    (0, "1970-01-01T00:00:00"),
+    (-1, "1969-12-31T23:59:59.999"),
+    (951_782_400_000, "2000-02-29T00:00:00"),
+    (1_791_541_351_000, "2026-10-09T10:22:31"),
+    (1_791_541_351_100, "2026-10-09T10:22:31.100"),
+    (1_791_541_351_120, "2026-10-09T10:22:31.120"),
+    (1_791_541_351_123, "2026-10-09T10:22:31.123"),
+    (253_402_207_200_999, "9999-12-30T22:00:00.999"),
+    (-62_167_219_200_000, "0000-01-01T00:00:00"),
+];
 
 /// `clear`, confirmed with `-y` or not.
 fn clear_with(yes: bool) -> CacheAction {
@@ -187,6 +220,32 @@ fn the_view_of_info_has_every_value_in_its_place() {
                "projects": [{"project": "p", "builds_bytes": 8, "releases_bytes": 9,
                              "build_count": 10, "release_count": 11}]})
     );
+}
+
+#[test]
+fn info_writes_every_time_exactly_as_released_versions_do() {
+    let cache = Cache::seeded();
+    for (ms, text) in GOLDEN_TIMES {
+        cache.set_built_at_ms("backwpup", ms);
+        cache.set_built_at_ms("wp-rocket", ms);
+        let expected = json!(format!("{text}Z"));
+        assert_eq!(cache.build_times(), (expected.clone(), expected), "{ms} ms");
+    }
+}
+
+#[test]
+fn info_has_the_oldest_and_the_newest_time_each_in_its_field() {
+    let cache = Cache::seeded();
+    let expected = (
+        json!("1969-12-31T23:59:59.999Z"),
+        json!("2026-10-09T10:22:31.120Z"),
+    );
+    // Both ways round, so neither field just follows the order of the rows.
+    for (older, newer) in [("backwpup", "wp-rocket"), ("wp-rocket", "backwpup")] {
+        cache.set_built_at_ms(older, -1);
+        cache.set_built_at_ms(newer, 1_791_541_351_120);
+        assert_eq!(cache.build_times(), expected, "{older} is older");
+    }
 }
 
 #[test]

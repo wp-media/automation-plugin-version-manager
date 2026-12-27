@@ -1,6 +1,6 @@
 //! Yes/no confirmation prompts, shared by every command that asks before it
 //! changes something (`uninstall`, `cache clear`, `server remove`, …), and
-//! the questions for a value of `license add` ([`shown_line`],
+//! the questions for a value of `license add` and `edit` ([`shown_line`],
 //! [`hidden_line`]).
 //!
 //! The prompt goes to stderr, so stdout keeps only the command's output.

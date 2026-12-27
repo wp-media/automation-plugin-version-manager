@@ -230,9 +230,9 @@ pub enum LicenseError {
     /// ([`LicenseStore::get_unless_typed`]). The value is not repeated.
     #[error(
         "{argument} contains a stored license key, which is not repeated here: a license is \
-         given by its name, and its key only to 'apvm license add'. If the value is meant as it \
-         is, pass it another way (a commit instead of a branch, a group instead of a site) or \
-         rename it"
+         given by its name, and its key only to 'apvm license add' or 'apvm license edit'. If \
+         the value is meant as it is, pass it another way (a commit instead of a branch, a group \
+         instead of a site) or rename it"
     )]
     KeyTyped {
         /// The argument, by the front end's name for it (`--ver`).

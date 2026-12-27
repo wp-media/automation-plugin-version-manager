@@ -11,6 +11,8 @@ use super::*;
 use crate::commands::inventory::Recorder;
 use crate::commands::json::finish;
 
+mod edit;
+
 const EMAIL: &str = "qa@example.test";
 const KEY: &str = "fakekey1";
 
@@ -400,6 +402,32 @@ fn an_empty_list_says_how_to_add_one() {
             "notices": [{"kind": "hint", "message": hint}],
         })
     );
+}
+
+#[test]
+fn show_has_all_of_one_license_but_its_key() {
+    let home = Home::with_one();
+    let none = &mut Script::default();
+    let file = home.file().display().to_string();
+    assert_eq!(
+        home.text("show reseller", none, None),
+        format!(
+            "License 'reseller'\n  email  qa@example.test\n  key    stored, never shown\n  \
+             file   {file}\n"
+        )
+    );
+    assert_eq!(
+        home.document("show reseller", none, None).0,
+        json!({
+            "schema": 1,
+            "file": file,
+            "license": {"name": "reseller", "email": EMAIL},
+        })
+    );
+    assert!(none.asked.is_empty());
+    let (code, message) = home.run("show fakekey1", none, None).refusal();
+    assert_eq!(code, "invalid_input");
+    assert_eq!(message, "no license has that name (stored: reseller)");
 }
 
 #[test]
