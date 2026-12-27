@@ -38,12 +38,50 @@ pub const ROWS: &[Row] = &[
         ],
     ),
     runs(
+        "license edit",
+        &[
+            sample(
+                new_key_piped,
+                &[
+                    "reseller",
+                    "--name",
+                    "shop",
+                    "--email",
+                    "new@example.test",
+                    "--key-stdin",
+                ],
+            ),
+            Sample {
+                case: "unchanged",
+                ..sample(stored, &["reseller", "--email", "qa@example.test"])
+            },
+            Sample {
+                // The name of another license.
+                case: "refused",
+                exit: 1,
+                ..sample(stored, &["reseller", "--name", "agency"])
+            },
+        ],
+    ),
+    runs(
         "license list",
         &[
             sample(stored, &[]),
             Sample {
                 case: "empty",
                 ..sample(Scene::bare, &[])
+            },
+        ],
+    ),
+    runs(
+        "license show",
+        &[
+            sample(stored, &["reseller"]),
+            Sample {
+                // A key typed as the name: it is not repeated.
+                case: "unknown",
+                exit: 1,
+                ..sample(stored, &[KEY])
             },
         ],
     ),
@@ -70,6 +108,13 @@ pub const ROWS: &[Row] = &[
 fn key_piped() -> Option<Scene> {
     let scene = Scene::bare()?;
     scene.pipes(&format!("{KEY}\n"));
+    Some(scene)
+}
+
+/// [`stored`], but another key comes from the pipe.
+fn new_key_piped() -> Option<Scene> {
+    let scene = stored()?;
+    scene.pipes("fakekey2\n");
     Some(scene)
 }
 

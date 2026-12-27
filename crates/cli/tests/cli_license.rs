@@ -341,7 +341,13 @@ fn apvm_licenses_names_another_file_unless_it_is_empty() {
 fn assert_all_refuse(sandbox: &Sandbox, expected: &str) {
     let file = sandbox.licenses_file();
     let before = fs::read(&file).expect("the file");
-    for line in [ADD, "license list", "license remove reseller -y"] {
+    for line in [
+        ADD,
+        "license edit reseller --key-stdin",
+        "license list",
+        "license show reseller",
+        "license remove reseller -y",
+    ] {
         let out = run(sandbox, line, KEY);
         assert_exit(&out, 1);
         let told = stderr(&out);
@@ -398,7 +404,16 @@ fn a_key_typed_in_the_wrong_place_is_repeated_nowhere() {
         ("license fakekey1", 2),
         ("licence add reseller --key fakekey1", 2),
         ("license list fakekey1", 2),
-        // As the name (alone, and with more), or the email.
+        ("license edit fakekey1", 2),
+        ("license edit reseller --key fakekey1", 2),
+        ("license edit reseller --new-key=fakekey1", 2),
+        ("license show reseller fakekey1", 2),
+        // As the name (alone, and with more), the new name, or the email.
+        ("license show fakekey1", 1),
+        ("license edit fakekey1 --key-stdin", 1),
+        ("license edit reseller --name fakekey1 --key-stdin", 1),
+        ("license edit reseller --name FAKEKEY1", 1),
+        ("license edit reseller --email fakekey1", 1),
         ("license remove fakekey1", 1),
         ("license remove fakekey1 -y", 1),
         ("license add FAKEKEY1", 1),
@@ -419,6 +434,32 @@ fn a_key_typed_in_the_wrong_place_is_repeated_nowhere() {
     }
     let licenses = content(&sandbox.licenses_file());
     assert_eq!(licenses["licenses"].as_array().expect("a list").len(), 1);
+}
+
+#[test]
+fn a_new_key_typed_on_a_terminal_is_stored_and_shown_nowhere() {
+    let sandbox = stored();
+    for (more, typed) in [("", "fakekey2"), (" --json", "fakekey3")] {
+        let terminal = Terminal::with(b"").then_unseen(format!("{typed}\n").as_bytes());
+        let line = format!("license edit reseller --new-key{more}");
+        let out = terminal.run(command(&sandbox, &line), true);
+        assert_exit(&out, 0);
+        let told = format!("{}{}", stdout(&out), terminal.told());
+        assert!(told.contains("License key (not shown): "), "{told:?}");
+        assert!(!told.contains("fakekey"), "{told:?}");
+        let licenses = content(&sandbox.licenses_file());
+        assert_eq!(licenses["licenses"][0]["key"], typed);
+        assert_eq!(mode(&sandbox.licenses_file()), 0o600);
+    }
+}
+
+#[test]
+fn edit_without_a_change_is_refused_by_its_arguments() {
+    let out = run(&stored(), "license edit reseller", "");
+    assert_exit(&out, 2);
+    let told = stderr(&out);
+    let usage = "Usage: apvm license edit <NAME> <OPTION>…";
+    assert!(told.contains(usage), "{told}");
 }
 
 #[test]

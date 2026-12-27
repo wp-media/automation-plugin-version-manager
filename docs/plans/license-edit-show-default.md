@@ -183,7 +183,7 @@ Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2,
 |---|---|---|---|---|
 | P1 store: change a license (done) | – | – | XS | easy |
 | P2 store: the default | P1 | P3 | M | medium |
-| P3 `license edit`, `show` | P1 | P2, P4, P6 | S | easy |
+| P3 `license edit`, `show` (done) | P1 | P2, P4, P6 | S | easy |
 | P4 `apvm build` uses the default, `--no-license`, `wp install` tells | P2 | P3, P6 | M | medium |
 | P5 `license default`, and the default in the other `license` commands | P2–P4 | P6 | S | easy |
 | P6 Node.js: proof and docs | P2 | P3–P5 | XS | easy |
@@ -239,21 +239,14 @@ pub fn takes_license(&self, project: &str) -> bool
 
 **Done:** suite green; `list`, `get`, `add`, `remove` of a store without a default touch no new file (test on the folder's entries).
 
-### P3. `apvm license edit` and `show`
+### P3. `apvm license edit` and `show` (done)
 
-**Goal:** both commands as in §2 and §3, without anything about the default yet: `show` without its `default` row and field, `edit` without `default` (P5 adds them; nothing is released in between). **Files:** `cli/src/commands/license.rs` (move the two actions to `license/edit.rs` if it would pass about 450 lines), `license/{input,json,tests}.rs`, `cli/tests/cli_license.rs`, `cli/tests/cli_json/license.rs` + samples, `cli/src/usage.rs` (tests only), docs; for the text of `KeyTyped`: `core/src/license.rs`, `core/src/license/tests.rs`, sample `build--license-key-typed.json`, `__tests__/license.test.ts` (these three pin the old text: say so in the commit).
+In `cli/src/commands/license/edit.rs` (`edit`) and `license.rs` (`show`), without anything about the default. For P5:
 
-- `EditArgs`: `name`; `--email <EMAIL>`, `--name <NEW_NAME>` (**no value parsers**: clap would quote), `--new-key`, `--key-stdin`; `ArgGroup` `change`, required, multiple; `override_usage = "apvm license edit <NAME> <OPTION>…"`. The option's field is `new_name` with `long = "name"`.
-- Help: command `Change a stored license: its email, its key or its name`; `--name` `A new name of your own choice; what it is the name of stays the same`; `--new-key` `Ask for a new key, without showing it`; `--key-stdin` `Read the new key from stdin, as one line, for scripts (a terminal is asked instead)`; `show`: `Show a stored license, without its key`.
-- Order in `edit`: `check_name`/`check_email` of the new values → `check_writable` → `get_unless_typed(name, [("--name", new_name)])` → new name taken → key (`input::key(args.key_stdin, …)` when `--new-key` or `--key-stdin`) → `License::new` → equal to the old one: unchanged, nothing written → `update_unchanged`; `false` → `Failure::Changed("license 'reseller' changed meanwhile; nothing was changed: run the command again")`.
-- A taken new name, before and under the lock, is `Failure::Usage` with the text of D15, not `Exists` (its remedy names `--replace`).
-- `changed` is computed from old and new; text with `field_table::names_line`.
-
-**Tests** (scripted `Input`, as the existing ones): each option alone and all together; the order above (nothing asked when something can be refused before); no option → exit 2; unchanged writes nothing (file's inode or mtime); email or key not valid; the old name is unknown, or the key typed as `<NAME>`, `--name`, `--email`; license changed during the question; nobody to ask; `--key-stdin` with two lines; rename onto another, onto itself; a license called `default`. On the pseudo-terminal: `edit reseller --new-key` shows no key. `usage.rs`: `license edit reseller --key SECRETx`, `… --new-key=SECRETx`, `license show SECRETx x` quote nothing. Samples: `license-edit`, `--unchanged`, `--refused` (taken name), `license-show`, `--unknown`.
-
-**Docs in the phase:** `cli/README.md` (License Command), `SKILL.md` (table and text of `apvm license`, error table), `references/json.md` (license), AGENTS.md (sub-commands `edit`, `show`; flags `--name`, `--new-key`), WL D1 (`show`).
-
-**Done:** both commands work with and without `--json`; all samples; suite green.
+- `Outcome::Edited { license, old_name, changed }` and `Outcome::Shown(license)`; texts in `edited_text` and `show_text` (columns widen by themselves with the `default` row), documents `json::Edited` and `json::Shown`. `changed` empty: nothing was written.
+- `edit` calls `check_writable` before it reads the license (only as root does this make a difference; no test shows it); a taken new name is `Failure::Usage` (D15), before and under the lock.
+- Tests: `license/tests/edit.rs` (`Meanwhile`: another apvm changes the file during the question). Samples `license-edit`, `--unchanged`, `--refused`, `license-show`, `--unknown`.
+- No option given: exit 2 with the usage, but `usage.rs` drops clap's list of what is missing, as for every `license` command.
 
 ### P4. `apvm build` uses the default
 
@@ -279,7 +272,7 @@ pub fn takes_license(&self, project: &str) -> bool
 
 ### P5. `apvm license default`
 
-**Goal:** the default can be set, seen and cleared, every `license` command tells it, and the docs explain it. **Files:** as P3 without its `KeyTyped` files, plus `cli/src/main.rs` (long help of `license`), `cli/src/commands/build.rs` (help), `cli/src/paths.rs` (layout comment).
+**Goal:** the default can be set, seen and cleared, every `license` command tells it, and the docs explain it. **Files:** `cli/src/commands/license.rs`, `license/{edit,json,tests}.rs`, `cli/tests/cli_license.rs`, `cli/tests/cli_json/license.rs` + samples, `cli/src/usage.rs` (tests only), `cli/src/main.rs` (long help of `license`), `cli/src/commands/build.rs` (help), `cli/src/paths.rs` (layout comment).
 
 - `DefaultArgs { name: Option<String>, unset: bool }`, `--unset` conflicts with the name. Help: `Show, set or clear the license apvm build uses without --license`; long help: paragraph E.
 - The help of `build`'s `--no-license` and `--license` gets `(see `apvm license default`)`.
