@@ -367,6 +367,14 @@ fn built_packages_are_logged_as_the_build_s() {
         "{}",
         inputs.log[0]
     );
+    let hash = format!(" sha256 {}", package.sha256());
+    assert!(inputs.log[0].ends_with(&hash), "{}", inputs.log[0]);
+    // A licensed one: its key could be guessed from the hash. Only the log
+    // leaves it out.
+    let licensed = RunInputs::built(&[package.clone().holding_secret()]);
+    assert_eq!(format!("{}{hash}", licensed.log[0]), inputs.log[0]);
+    assert_eq!(licensed.packages, inputs.packages);
+    assert_eq!(licensed.packages[0].sha256, package.sha256());
     // A zip's line names its index instead.
     let zips = RunInputs::of(std::slice::from_ref(&package));
     assert!(
@@ -930,4 +938,88 @@ fn an_unusable_local_repository_rejects_invalid_arg_noted_invalid_input() {
     // No approval hint: approving does not fix a path.
     assert_eq!(message, unusable().to_string());
     assert_eq!(lines.take(), [format!("failed: invalid_input: {message}")]);
+}
+
+/// A call that builds `project` with the stored license `name`.
+fn licensed_call(project: &str, name: &str, file: &std::path::Path) -> InstallBuildCall {
+    InstallBuildCall {
+        build: BuildPackageRequest::new(project, "develop"),
+        license: Some(StoredLicense::in_file(name, Some(file.to_path_buf()))),
+        install: call_in(INSTALL_BUILD, Vec::new(), Flags::default()).unwrap(),
+        allow_bind_confirmations: false,
+    }
+}
+
+/// An instance whose cache is `cache`, off.
+fn instance(cache: &std::path::Path) -> apvm_core::Apvm {
+    let config = apvm_config::Config::new(cache.to_path_buf()).set_cache_enabled(false);
+    apvm_core::Apvm::new(config).unwrap()
+}
+
+/// A license file in `dir` with `reseller`, whose key is `fakekey1`.
+fn license_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let file = dir.join("licenses.json");
+    let license = apvm_core::License::new("reseller", "qa@example.test", "fakekey1").unwrap();
+    apvm_core::LicenseStore::new(&file)
+        .add(license, false)
+        .unwrap();
+    file
+}
+
+#[tokio::test]
+async fn a_call_gets_its_stored_license_and_hides_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let apvm = instance(&dir.path().join("cache"));
+    let file = license_file(dir.path());
+    let read = licensed(&apvm, licensed_call("wp-rocket", "reseller", &file))
+        .await
+        .unwrap();
+    let license = read.build.license.as_ref().unwrap();
+    assert_eq!(
+        (license.name(), license.expose_key()),
+        ("reseller", "fakekey1")
+    );
+    assert_eq!(read.license, None);
+    let shown = format!("{read:?}");
+    assert!(!shown.contains("fakekey1"), "{shown}");
+    assert!(!shown.contains("example.test"), "{shown}");
+    // Not read yet, a name may be a key.
+    let shown = format!("{:?}", licensed_call("wp-rocket", "fakekey1", &file));
+    assert!(!shown.contains("fakekey1"), "{shown}");
+    // Without a license, the call as given.
+    let plain = InstallBuildCall {
+        license: None,
+        ..licensed_call("imagify", "", &file)
+    };
+    assert_eq!(licensed(&apvm, plain.clone()).await.unwrap(), plain);
+}
+
+#[tokio::test]
+async fn a_license_the_call_cannot_use_is_refused_without_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let apvm = instance(&dir.path().join("cache"));
+    let file = license_file(dir.path());
+    let refusal = |apvm, call| async move { coded(licensed(apvm, call).await.unwrap_err()) };
+    let invalid = |message: &str| ("InvalidArg".to_string(), message.to_string());
+    assert_eq!(
+        refusal(&apvm, licensed_call("wp-rocket", "fakekey1", &file)).await,
+        invalid("no license has that name (stored: reseller)")
+    );
+    assert_eq!(
+        refusal(&apvm, licensed_call("imagify", "reseller", &file)).await,
+        invalid("'imagify' takes no license: only wp-rocket does")
+    );
+    // The package is built in the temporary directory: not in the cache.
+    let inside = instance(&std::env::temp_dir());
+    let (code, message) = refusal(&inside, licensed_call("wp-rocket", "reseller", &file)).await;
+    assert_eq!(code, "InvalidArg");
+    assert!(
+        message.contains("a zip with a license must not get into the cache"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_license_option_is_this_call_s_key() {
+    assert!(keys().contains(&"license"));
 }

@@ -65,7 +65,7 @@ use napi::bindgen_prelude::{
 use napi::{Env, ValueType};
 use napi_derive::napi;
 
-use crate::config::read_process_env;
+use crate::config::{home_dir, path_override};
 use crate::error::{
     OrInvalidArg, clear_pending_exception, invalid_arg, js_error, sites_error_code,
 };
@@ -724,7 +724,7 @@ fn target_path(env: &Env, path: Option<String>) -> napi::Result<PathBuf> {
 /// `InventoryIo` when the variable is unset and the home directory is
 /// unknown.
 fn default_target(env: &Env) -> napi::Result<PathBuf> {
-    if let Some(path) = js_inventory_override(env) {
+    if let Some(path) = path_override(env, io::INVENTORY_ENV, io::env_override) {
         return Ok(path);
     }
     default_inventory_path(home_dir()).ok_or_else(|| {
@@ -735,34 +735,6 @@ fn default_target(env: &Env) -> napi::Result<PathBuf> {
              pass a path or set APVM_INVENTORY",
         )
     })
-}
-
-/// `APVM_INVENTORY` from the calling thread's `process.env` (`None` when
-/// unset or empty, as in the library); the process environment where there
-/// is no readable `process.env`. A worker thread's `process.env` is its own
-/// copy, which the process environment never sees.
-fn js_inventory_override(env: &Env) -> Option<PathBuf> {
-    match read_process_env(env, io::INVENTORY_ENV) {
-        Ok(value) => non_empty(value).map(PathBuf::from),
-        Err(_) => {
-            // A throwing `process.env` (e.g. a getter) leaves its exception
-            // pending; the fallback is the answer, so it must not surface
-            // from a call that goes on.
-            clear_pending_exception(env);
-            io::env_override()
-        }
-    }
-}
-
-/// `value` unless it is empty: an accidental `APVM_INVENTORY=` must not
-/// move the inventory to the current directory.
-fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|value| !value.is_empty())
-}
-
-/// The user's home directory, when known.
-fn home_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// The CLI's inventory file under `home`: `<home>/.apvm/inventory.json`.
@@ -1160,13 +1132,5 @@ mod tests {
             Some(PathBuf::from("/home/me/.apvm/inventory.json"))
         );
         assert_eq!(default_inventory_path(None), None);
-    }
-
-    #[test]
-    fn an_empty_override_is_ignored() {
-        assert_eq!(non_empty(None), None);
-        assert_eq!(non_empty(Some(String::new())), None);
-        assert_eq!(non_empty(Some("/x.json".into())), Some("/x.json".into()));
-        assert_eq!(non_empty(Some(" ".into())), Some(" ".into()));
     }
 }

@@ -28,14 +28,15 @@ use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, check_token_option, resolve_config};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option, longer_hint};
+use crate::license::{self, StoredLicense};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn_until};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
-    BuildOptions, FROM_REPO_WARM, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions,
-    build_limits, build_sources, fork_approval, given,
+    BuildOptions, FROM_REPO_WARM, JsBuildEvent, JsBuildOutput, JsReleaseSelector, LICENSE_WARM,
+    WarmOptions, build_limits, build_sources, fork_approval, given,
 };
 
 /// Main APVM instance for building WordPress plugins.
@@ -308,7 +309,7 @@ impl Apvm {
     /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
     /// `variants`, `version`, `noCache`, `allowBindConfirmations`,
     /// `approvedForkCommit`, `trustFork`, `repoPath`, `includeUncommitted`,
-    /// `fromRepo`, `buildTimeoutMs` and `buildStepTimeoutMs`.
+    /// `fromRepo`, `license`, `buildTimeoutMs` and `buildStepTimeoutMs`.
     ///
     /// A fork PR not owned by the project repository's owner builds only
     /// when approved (its scripts run on this machine), as in `build()`:
@@ -334,8 +335,9 @@ impl Apvm {
     ///
     /// (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
     /// not a `SiteManager`, bad targets or options, an unknown project, a
-    /// missing, unknown or repeated variant), before any build or
-    /// connection, both fork approvals included; `VariantConflict` for two
+    /// missing, unknown or repeated variant, a `license` that is not
+    /// stored or not for the project), before any build or connection,
+    /// both fork approvals included; `VariantConflict` for two
     /// variants installing to one slug; `ConfirmationRequired` as above;
     /// the build's errors (`GenericFailure` for git/build failures,
     /// `BuildTimedOut` for a build stopped at a time limit
@@ -478,6 +480,11 @@ impl Apvm {
     /// another owner than the project repository's needs the same
     /// approval.
     ///
+    /// With `license` (the name of a license stored with `apvm license
+    /// add`), the delivered zip holds that license, key included, and
+    /// `output.license` is its name. Only `wp-rocket` takes one; the cache
+    /// never gets it.
+    ///
     /// # Throws
     ///
     /// (Rejects)
@@ -488,7 +495,9 @@ impl Apvm {
     ///   `includeUncommitted: true` comes without `repoPath`, or
     ///   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
     ///   `gitRef`, missing or hidden from the token, the project's own
-    ///   repository or not the project's code, `timeoutMs` or
+    ///   repository or not the project's code, `license` is not stored
+    ///   (the message never repeats the name: it may be a key), the project
+    ///   takes none or the license file is refused, `timeoutMs` or
     ///   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
     ///   `signal` is not an `AbortSignal`
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
@@ -519,7 +528,9 @@ impl Apvm {
     ///   makes the same artifacts counts for that one
     /// - `BuildCancelled` for a build whose `signal` aborted before the
     ///   promise settled
-    /// - `GenericFailure` for git, build, or I/O errors
+    /// - `GenericFailure` for git, build, or I/O errors, a license file that
+    ///   cannot be read, or a `license` with `outputDir` in the cache
+    ///   directory
     ///
     /// # TypeScript
     ///
@@ -555,12 +566,14 @@ impl Apvm {
     pub fn build<'env>(
         &self,
         env: &'env Env,
-        options: BuildOptions<'_>,
+        mut options: BuildOptions<'_>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         let apvm = Arc::clone(&self.inner);
         let signal = given(options.signal);
-        let work = build_request(options).map(|request| run_build(apvm, request, on_progress));
+        let license = given(options.license.take()).map(|name| StoredLicense::named(env, name));
+        let work =
+            build_request(options).map(|request| run_build(apvm, request, license, on_progress));
         spawn_until(env, signal, work)
     }
 
@@ -587,7 +600,8 @@ impl Apvm {
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
     /// without a token, both fork approvals, a time limit out of range, a
     /// `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
-    /// another repository are never cached), `BuildTimedOut` at a time limit,
+    /// another repository are never cached, a `license`: the cache never
+    /// gets one), `BuildTimedOut` at a time limit,
     /// `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
     /// build, or I/O errors, and for a fork PR not owned by the project
     /// repository's owner, whatever its approval options (such builds are
@@ -695,6 +709,7 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
                 signal: None,
@@ -753,6 +768,7 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
                 signal: None,
@@ -811,6 +827,7 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
                 signal: None,
@@ -869,6 +886,7 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
                 signal: None,
@@ -941,6 +959,7 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
                 signal: None,
@@ -1021,6 +1040,7 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
                 signal: None,
@@ -1035,7 +1055,8 @@ impl Apvm {
 /// repository and the other GitHub repository ([`build_sources`], which
 /// `installBuild()` shares, so both refuse in the same order), last the time
 /// limits ([`build_limits`]). Its `signal` is for the caller
-/// ([`spawn_until`]).
+/// ([`spawn_until`]), and so is its `license`, which has to be read from a
+/// file ([`run_build`]).
 ///
 /// # Arguments
 ///
@@ -1083,11 +1104,14 @@ fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, S
 /// # Errors
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
-/// `fromRepo` (not `null`): such builds are never cached, or a time limit out
-/// of range.
+/// `fromRepo` (not `null`): such builds are never cached, a `license` (not
+/// `null`, and never quoted), or a time limit out of range.
 fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, String> {
     if given(options.from_repo).is_some() {
         return Err(FROM_REPO_WARM.to_string());
+    }
+    if given(options.license).is_some() {
+        return Err(LICENSE_WARM.to_string());
     }
     let approval = fork_approval(
         given(options.approved_fork_commit),
@@ -1103,7 +1127,8 @@ fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, Stri
     )
 }
 
-/// Run a build to completion, reporting progress to `on_progress` if given.
+/// Read the license, if any, then run a build to completion, reporting
+/// progress to `on_progress` if given.
 ///
 /// A free function over a cloned `Arc`, not an `async fn(&self)` method: a
 /// napi async method keeps a native borrow of the JS object until its future
@@ -1116,16 +1141,23 @@ fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, Stri
 ///
 /// * `apvm` - The core instance
 /// * `request` - What to build
+/// * `license` - The license to put into the zip
 /// * `on_progress` - Optional JS progress callback
 ///
 /// # Errors
 ///
-/// The core error, as a rejection ([`rejection`]).
+/// The core error, as a rejection ([`rejection`]), also of the license
+/// ([`license::read`]).
 async fn run_build(
     apvm: Arc<apvm_core::Apvm>,
     request: apvm_core::BuildRequest,
+    license: Option<StoredLicense>,
     on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
 ) -> Result<JsBuildOutput, Rejection> {
+    let license = license::read(license)
+        .await
+        .map_err(|err| rejection(&err))?;
+    let request = request.license(license);
     let output = match on_progress {
         Some(callback) => {
             apvm.build(request, &JsProgressReporter::new(callback))
@@ -1233,6 +1265,7 @@ mod tests {
             repo_path: None,
             include_uncommitted: None,
             from_repo: None,
+            license: None,
             timeout_ms: None,
             step_timeout_ms: None,
             signal: None,
@@ -1249,6 +1282,7 @@ mod tests {
             approved_fork_commit: commit.map(|commit| Either::A(commit.to_string())),
             trust_fork: trust.map(Either::A),
             from_repo: None,
+            license: None,
             timeout_ms: None,
             step_timeout_ms: None,
             signal: None,
@@ -1441,6 +1475,23 @@ mod tests {
         );
         let mut options = warm_options(None, None);
         options.from_repo = Some(Either::B(Null));
+        assert!(warm_request(options).is_ok());
+    }
+
+    #[test]
+    fn warm_options_refuse_a_license_without_repeating_it() {
+        for value in ["reseller", "fakekey1", ""] {
+            let mut options = warm_options(None, None);
+            options.license = Some(Either::A(value.to_string()));
+            // The whole text: so no part of the value is in it.
+            assert_eq!(
+                warm_request(options).unwrap_err(),
+                "`license` is not a `warmCache()` option: a license goes only into a delivered \
+                 zip, and warming the cache delivers none"
+            );
+        }
+        let mut options = warm_options(None, None);
+        options.license = Some(Either::B(Null));
         assert!(warm_request(options).is_ok());
     }
 
