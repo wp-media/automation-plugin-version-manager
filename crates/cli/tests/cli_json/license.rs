@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
+use crate::common::key::KEY;
 use crate::common::{APVM, assert_exit};
-use crate::private::LICENSE_KEY;
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::Scene;
 
@@ -60,7 +60,7 @@ pub const ROWS: &[Row] = &[
                 // A key typed as the name: it is not repeated.
                 case: "unknown",
                 exit: 1,
-                ..sample(stored, &[LICENSE_KEY, "-y"])
+                ..sample(stored, &[KEY, "-y"])
             },
         ],
     ),
@@ -69,7 +69,7 @@ pub const ROWS: &[Row] = &[
 /// Nothing stored; the key comes from a pipe.
 fn key_piped() -> Option<Scene> {
     let scene = Scene::bare()?;
-    scene.pipes(&format!("{LICENSE_KEY}\n"));
+    scene.pipes(&format!("{KEY}\n"));
     Some(scene)
 }
 
@@ -80,7 +80,7 @@ fn stored() -> Option<Scene> {
     for license in [&agency[..], RESELLER] {
         let args = [&["license", "add"], license].concat();
         let sandbox = scene.sandbox();
-        assert_exit(&sandbox.run_binary(Path::new(APVM), &args, LICENSE_KEY), 0);
+        assert_exit(&sandbox.run_binary(Path::new(APVM), &args, KEY), 0);
     }
     Some(scene)
 }

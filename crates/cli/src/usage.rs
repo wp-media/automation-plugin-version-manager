@@ -1090,6 +1090,9 @@ mod tests {
             "build a b license SECRETx",
             "wp install a b --license=SECRETx",
             "wp install a b --license SECRETx",
+            "wp install -s a b c SECRETx --license reseller",
+            "wp install -s a b c –license SECRETx",
+            "wp install -s a b c license SECRETx",
             "wp run -s SECRETx plugin install x --license=SECRETx",
         ] {
             let (text, document) = everything_told(&words(line));
@@ -1123,8 +1126,12 @@ mod tests {
                 "a value is required for '--license <NAME>'",
             ),
             (
-                "wp install a b --license x",
+                "wp status a --license x",
                 "unexpected argument '--license' found",
+            ),
+            (
+                "wp install -s a --zip b --license x",
+                "required arguments were not provided:\n  <PLUGIN>",
             ),
             ("build a b --licence x", "'--license'"),
         ] {

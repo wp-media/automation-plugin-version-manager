@@ -337,13 +337,16 @@ packages: [{plugin: slug, variant: str|null, variant_known: bool|null, version: 
             file: str|null, source: "zip"|"build"}]
 source:   {plugin, variants: [id], input, version: str|null,
            cache: "when_possible"|"bypassed"|"never",
-           local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null}|null
+           local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null,
+           license: name|null}|null
 build:    {…the fields of `build` above, without operation and output_dir}|null
 ```
 
 - `source` is the build asked for, `null` with `--zip` only: `variants` and
   `version` as given (`[]` and `null` when not), `input` as in `reference`,
   `cache` `bypassed` with `--no-cache` and `never` with `--repo` or `--from-repo`.
+  `license` is the name given to `--license`, once it is found. There is no
+  `license_in_zip` notice: the zip is temporary.
 - `build` is `null` until it finished (dry run, no site needs it). An `aborted` or
   `error` document has the key only after it finished. The `path` of its
   artifacts is `null`: the zips are temporary.

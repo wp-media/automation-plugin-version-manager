@@ -37,6 +37,17 @@ fn source(plugin: &str, git_ref: &str, variants: Option<&[&str]>) -> SourceArgs 
         version: None,
         variants: variants.map(|names| names.iter().map(|name| name.to_string()).collect()),
         no_cache: false,
+        license: None,
+    }
+}
+
+/// What a build needs besides its arguments; its apvm instance can't be made.
+fn context() -> BuildContext {
+    BuildContext {
+        licenses: PathBuf::from("no licenses"),
+        cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
+        connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
+        verbose: false,
     }
 }
 
@@ -1447,10 +1458,6 @@ fn a_closed_stream_loses_the_line_without_failing() {
 
 #[test]
 fn the_packager_trusts_only_what_its_request_starts_with() {
-    let context = || BuildContext {
-        connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
-        verbose: false,
-    };
     let source = source("imagify", "pr:9172", None);
     let trusted = ApvmPackager::new(
         context(),
@@ -1471,5 +1478,27 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
 }
 
 mod document;
+#[test]
+fn a_license_is_shown_and_logged_by_its_name_only() {
+    let license = License::new("reseller", "qa@example.test", "fakekey1").expect("valid");
+    let source = source("wp-rocket", "develop", None);
+    let packager = ApvmPackager::new(context(), &source, &OriginArgs::default(), false);
+    let plain = packager.request().clone();
+    assert_eq!(plain.license, None);
+    let request = packager.license(Some(license)).request().clone();
+    let shown = "Source   wp-rocket · develop (built after confirmation; cache used when \
+                 possible; license reseller)\n\n";
+    assert_eq!(source_text(&request), shown);
+    assert_eq!(source_text(&plain), shown.replace("; license reseller", ""));
+    let logged = format!("{} license 'reseller'", plain.log_line());
+    assert_eq!(request.log_line(), logged);
+    // After where the code comes from.
+    let elsewhere = request.from_repo(Some(
+        apvm_core::git::GitHubRepo::parse("o/r").expect("valid"),
+    ));
+    let shown = "(repo: o/r; built after confirmation; not cached; license reseller)";
+    assert!(source_text(&elsewhere).contains(shown));
+}
+
 mod from_repo;
 mod local;

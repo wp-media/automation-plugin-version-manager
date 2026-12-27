@@ -29,12 +29,14 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::io::Write;
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::projects::ProjectRegistry;
 use apvm_core::{
-    Apvm, BuildLimits, BuildPackageRequest, BuiltPackages, ForkApproval, LocalOrigin, LocalSource,
+    Apvm, BuildLimits, BuildPackageRequest, BuiltPackages, ForkApproval, License, LocalOrigin,
+    LocalSource,
 };
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
@@ -56,8 +58,16 @@ use crate::commands::wp::lifecycle::Engine;
 /// dry run, a refusal or a plan no site acts on never pays for it.
 pub type Connect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Apvm, Failure>>>>>;
 
+/// Reads the cache directory from the config: called only for a build with
+/// `--license`, as a plan needs no config otherwise.
+pub type CacheDir = Box<dyn Fn() -> Result<PathBuf, Failure>>;
+
 /// What `apvm wp install <PLUGIN> <GIT_REF>` needs besides the sites.
 pub struct BuildContext {
+    /// The license file, read only for `--license`.
+    pub licenses: PathBuf,
+    /// Where builds are cached, which must hold no license.
+    pub cache_dir: CacheDir,
     /// Makes the apvm instance (its failure is the command's, `--json`
     /// included: [`Failure::unusable_config`] for the config file).
     pub connect: Connect,
@@ -261,6 +271,19 @@ impl ApvmPackager {
     #[must_use]
     pub fn limits(mut self, limits: BuildLimits) -> Self {
         self.request = self.request.limits(limits);
+        self
+    }
+
+    /// This packager putting `license` into the zip (`--license`, already
+    /// looked up and [checked](BuildPackageRequest::check_license)), or none
+    /// with `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `license` - The license, if any
+    #[must_use]
+    pub fn license(mut self, license: Option<License>) -> Self {
+        self.request = self.request.license(license);
         self
     }
 
@@ -602,8 +625,8 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 /// `--repo` clone `… (local: <root>[, + uncommitted changes]; built after
 /// confirmation; not cached)`, or from another repository `… (repo:
 /// <owner/repo>; built after confirmation; not cached)` (`--no-cache`
-/// changes nothing for either), then a blank line. Everything typed is
-/// escaped.
+/// changes nothing for either); with a license the parentheses end `;
+/// license <name>`. Then a blank line. Everything typed is escaped.
 ///
 /// # Arguments
 ///
@@ -616,7 +639,10 @@ pub fn source_text(request: &BuildPackageRequest) -> String {
     };
     let subject = build_subject(request);
     let cache = CacheUse::of(request).text();
-    format!("Source   {subject} ({origin}built after confirmation; {cache})\n\n")
+    let license = (request.license.as_ref())
+        .map(|license| format!("; license {}", license.name()))
+        .unwrap_or_default();
+    format!("Source   {subject} ({origin}built after confirmation; {cache}{license})\n\n")
 }
 
 /// `Building <plugin> [<variants>] · <ref>[ · version <v>]`, the line that

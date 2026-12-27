@@ -218,6 +218,9 @@ pub struct Source {
     /// The other GitHub repository to build, `owner/repo`; `null` without
     /// `--from-repo`.
     from_repo: Option<String>,
+    /// The name of the license to put into the zip; `null` without
+    /// `--license`.
+    license: Option<String>,
 }
 
 impl From<&BuildPackageRequest> for Source {
@@ -231,6 +234,7 @@ impl From<&BuildPackageRequest> for Source {
             cache: CacheUse::of(request),
             local: local_origin(request).as_ref().map(Local::from),
             from_repo: request.from_repo.as_ref().map(|repo| repo.full_name()),
+            license: (request.license.as_ref()).map(|license| license.name().to_string()),
         }
     }
 }

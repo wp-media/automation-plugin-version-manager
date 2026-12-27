@@ -632,6 +632,8 @@ async fn wp(
         hints,
     };
     let build = args.builds().then(|| commands::wp::BuildContext {
+        licenses: paths.licenses_file(license::env_override()),
+        cache_dir: build_cache_dir(paths.clone()),
         connect: build_connect(paths.clone()),
         verbose,
     });
@@ -649,6 +651,19 @@ fn build_connect(paths: Paths) -> commands::wp::Connect {
     Box::new(move || {
         let config = load_config(&paths).map_err(Failure::unusable_config);
         Box::pin(async move { Ok(connect(config?).await?) })
+    })
+}
+
+/// What reads the cache directory for `wp install --license`: from the
+/// effective config, whose failure is [`build_connect`]'s.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+fn build_cache_dir(paths: Paths) -> commands::wp::CacheDir {
+    Box::new(move || {
+        let config = load_config(&paths).map_err(Failure::unusable_config)?;
+        Ok(config.cache_dir)
     })
 }
 

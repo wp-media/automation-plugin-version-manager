@@ -3,11 +3,10 @@
 
 use std::path::Path;
 
+use crate::common::key::KEY;
+
 /// How GitHub's tokens start.
 const PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
-
-/// The key of every license the samples store.
-pub const LICENSE_KEY: &str = "fakekey1";
 
 /// Why the document `text`, already named ([`crate::scene::Scene::named`]),
 /// may not be a sample, if so. Never quotes a token.
@@ -19,7 +18,7 @@ pub fn problem(text: &str) -> Option<String> {
                 .into(),
         );
     }
-    if text.to_ascii_lowercase().contains(LICENSE_KEY) {
+    if text.to_ascii_lowercase().contains(KEY) {
         return Some("its document holds a license key: print the license's name".into());
     }
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -122,7 +121,7 @@ mod tests {
     fn a_license_key_is_refused_and_not_quoted() {
         for text in ["\"fakekey1\"", "bad 'FakeKey1'"] {
             let problem = problem(text).expect("refused").to_lowercase();
-            assert!(!problem.contains(LICENSE_KEY), "{problem}");
+            assert!(!problem.contains(KEY), "{problem}");
         }
         assert_eq!(problem("\"name\": \"reseller\""), None);
     }

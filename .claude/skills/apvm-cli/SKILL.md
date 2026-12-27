@@ -139,7 +139,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
-| `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Not in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
+| `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Also in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
@@ -320,10 +320,12 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   a version change, then deletes the file (not on multisite; a reinstall of the same
   version keeps it until then). A site that **already has a license** may not take over
   the new one: a new version with the same email keeps the old key; the same version
-  with another email is unlicensed until WP Rocket's settings are saved.
-- `apvm wp install` and the Node.js bindings cannot add a license yet: build the zip,
-  then `apvm wp install --zip <FILE>` (its run log records the zip's SHA-256, from which
-  someone with the same build and the email could guess the key).
+  with another email is unlicensed until WP Rocket's settings are saved. To switch,
+  reinstall (`apvm wp install … --if-installed reinstall`: deletes WP Rocket's data).
+- **To install it:** `apvm wp install … wp-rocket <GIT_REF> --license <NAME>`, not `--zip`
+  with the built zip: that run log records the zip's SHA-256, from which someone with the
+  same build and the email could guess the key.
+- The Node.js bindings cannot add a license yet.
 
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 `License: <name>` with `--license`, a per-artifact provenance line (`built` /
@@ -587,8 +589,8 @@ apvm config unset token
 
 Stores **WP Rocket licenses** (a name, the purchase's email, the key) in one
 private file, `~/.apvm/licenses.json` or `APVM_LICENSES`. `apvm build wp-rocket …
---license <NAME>` [puts one into the zip](#wp-rocket-with-its-license---license); no
-other command uses them yet. The key is never printed, not even masked, and there is
+--license <NAME>` [puts one into the zip](#wp-rocket-with-its-license---license),
+`apvm wp install … --license <NAME>` into the plugin it installs. The key is never printed, not even masked, and there is
 no option that takes it.
 
 | Subcommand | Description |
@@ -824,7 +826,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet]` — `status --expect installed`; `--quiet` not with `--json` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--license <NAME>] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -1007,11 +1009,17 @@ identity (see the probe under `apvm site`). Full reference:
   shown as `Source   wp-rocket · PR #3 (repo: <o/r>; built after
   confirmation; not cached)`; another owner's repository asks as a fork
   PR does (or `--trust-fork`); not found: `invalid_input`; the run log's
-  `build:` line has ` repo '<o/r>'`. A `--ver` the
+  `build:` line has ` repo '<o/r>'`. `--license <NAME>` (needs `<PLUGIN>`,
+  only `wp-rocket`) puts a [stored license](#wp-rocket-with-its-license---license)
+  into the zip installed: looked up before any site (`--dry-run` included), with
+  the same refusals (site, group and server ids and `--zip` paths are searched for
+  a key too), all `invalid_input`; the `Source` line ends `; license <name>)`, the
+  run log's `build:` line has ` license '<name>'`. A `--ver` the
   build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
   max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
-  ends apvm at once; a temp dir it leaves is swept by a later build after
-  a day. Binding that adds a reason asks again
+  ends apvm at once; a temp dir it leaves (`apvm-deploy-*`, only yours to
+  read, with the key for `--license`) is swept by a later build after
+  a day; on Windows delete it yourself. Binding that adds a reason asks again
   (`confirmation_required` without a terminal, unless `-y`). A run that
   fails before its report ends its log with `failed: <code>: <message>`
   and prints `Log: <path>` on stderr.
@@ -1087,6 +1095,7 @@ apvm wp install -g qa backwpup 123 --variants pro-en --activate   # build, then 
 apvm wp install -g qa backwpup 123 --variants pro-en --build-step-timeout 7200 --build-timeout 10800   # a slow build: 2 h for a step, 3 h in all
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket --uncommitted   # local clone
 apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repo
+apvm wp install -s shop wp-rocket pr:12 --license reseller --activate   # with a stored license
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files
 apvm wp ownership -g qa --project backwpup      # report only
@@ -1326,10 +1335,10 @@ token never breaks a public build's clone.
 | `Error: <path>: invalid inventory:` + `servers[N].…` lines | The inventory file was edited by hand into an invalid state. apvm never rewrites it: fix the listed fields (or point `APVM_INVENTORY` elsewhere). |
 | `license file '<path>' can be read by other users (mode …)` / `belongs to another user` / `cannot be created: the folder … belongs to another user` / `cannot be made private on this file system` | apvm refuses a license file that is not private to its user. `chmod 600` it, run apvm as its owner (not with `sudo`), or point `APVM_LICENSES` at a file elsewhere (containers, WSL's `/mnt/c`). |
 | `license file '<path>' is a symbolic link …` / `is not valid (…)` | Not followed, not repaired. Point `APVM_LICENSES` at the real file; fix the place named, or delete the file and add the licenses again. |
-| `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. From `build --license`: `<NAME>` is the license's name, not its key; `apvm license add` stores one. |
+| `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. From `--license`: `<NAME>` is the license's name, not its key; `apvm license add` stores one. |
 | `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
-| `<argument> contains a stored license key, which is not repeated here: …` (`build --license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If a branch or folder really contains it by chance, use the commit or PR number, or another folder. Never ask for the key or read the license file. |
-| `'<plugin>' takes no license: only wp-rocket does` (`build --license`) | Drop `--license`. Nothing was built. |
+| `<argument> contains a stored license key, which is not repeated here: …` (`--license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If a branch or folder really contains it by chance, use the commit or PR number, or another folder. Never ask for the key or read the license file. |
+| `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |

@@ -10,7 +10,6 @@ use std::rc::Rc;
 use clap::CommandFactory;
 
 use super::*;
-use crate::commands::wp::install::build::BuildContext;
 
 #[test]
 fn from_repo_parses_with_a_build_and_keeps_the_name_as_typed() {
@@ -92,18 +91,6 @@ fn from_repos_help_in_install_names_plugin_and_the_release_refusal() {
     assert!(entry.contains("never cached"), "{entry}");
     assert!(entry.contains("before any site is reached"), "{entry}");
     assert!(!entry.contains("--warm-cache"), "{entry}");
-}
-
-/// A build context whose instance is never made: `made` records a try.
-fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
-    let made = Rc::clone(made);
-    BuildContext {
-        connect: Box::new(move || {
-            made.set(true);
-            Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
-        }),
-        verbose: false,
-    }
 }
 
 #[test]

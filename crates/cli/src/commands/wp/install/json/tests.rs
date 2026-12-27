@@ -244,7 +244,7 @@ fn the_source_is_what_was_asked_for() {
     };
     let expected = |cache: &str| {
         json!({"plugin": "backwpup", "variants": [], "input": "123", "version": null,
-               "cache": cache, "local": null, "from_repo": null})
+               "cache": cache, "local": null, "from_repo": null, "license": null})
     };
     assert_eq!(source(&request()), expected("when_possible"));
 

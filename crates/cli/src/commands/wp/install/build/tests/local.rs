@@ -51,13 +51,9 @@ fn the_clones_path_is_escaped_in_the_source_line() {
 
 #[test]
 fn the_packager_builds_logs_and_shows_the_one_clone_it_was_given() {
-    let context = BuildContext {
-        connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
-        verbose: false,
-    };
     let source = source("imagify", "HEAD", None);
     let local = LocalSource::new(ROOT).uncommitted(true);
-    let packager = ApvmPackager::new(context, &source, &OriginArgs::default(), false)
+    let packager = ApvmPackager::new(context(), &source, &OriginArgs::default(), false)
         .local(Some(local.clone()));
     let request = packager.request();
     assert_eq!(request.local.as_ref(), Some(&local));
@@ -70,11 +66,7 @@ fn the_packager_builds_logs_and_shows_the_one_clone_it_was_given() {
         request.log_line()
     );
     // `None` keeps a registry build.
-    let context = BuildContext {
-        connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
-        verbose: false,
-    };
-    let packager = ApvmPackager::new(context, &source, &OriginArgs::default(), false).local(None);
+    let packager = ApvmPackager::new(context(), &source, &OriginArgs::default(), false).local(None);
     assert_eq!(packager.request().local, None);
 }
 

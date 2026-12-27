@@ -11,19 +11,15 @@
 mod common;
 
 use std::fs;
-use std::io::{Cursor, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
-use zip::ZipArchive;
 
+use common::key::{self, KEY, assert_no_key, find_key, unzipped};
 use common::rocket::{self, DEVELOP, EMPTY_LICENSE};
 use common::{APVM, Sandbox, assert_exit, spawn_retrying_busy, stderr, stdout};
-
-/// The key of the license here.
-const KEY: &str = "fakekey1";
 
 /// What a build delivers without a license, and with `reseller`.
 const PLAIN: &str = "wp-rocket-3.23.5.zip";
@@ -56,10 +52,7 @@ impl Lab {
         }
         fs::create_dir(sandbox.scratch().join("tmp")).expect("temporary directory");
         let lab = Self { sandbox, repo };
-        let add = "license add reseller --email qa@example.test --key-stdin";
-        let add: Vec<&str> = add.split(' ').collect();
-        let out = lab.sandbox.run_binary(Path::new(APVM), &add, KEY);
-        assert_exit(&out, 0);
+        key::store(&lab.sandbox);
         Some(lab)
     }
 
@@ -126,52 +119,6 @@ impl Lab {
         found.sort();
         found
     }
-}
-
-/// Fail when `text` holds the key, in any case.
-#[track_caller]
-fn assert_no_key(text: &str) {
-    assert!(!text.to_lowercase().contains(KEY), "{text}");
-}
-
-/// Add every file below `dir` that holds the key to `found`.
-fn find_key(dir: &Path, found: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("a directory") {
-        let path = entry.expect("entry").path();
-        if path.is_symlink() {
-            continue;
-        }
-        if path.is_dir() {
-            find_key(&path, found);
-        } else if holds_key(&fs::read(&path).expect("a file")) {
-            found.push(path);
-        }
-    }
-}
-
-/// Whether `bytes` hold the key, also inside a zip, or a zip in it.
-fn holds_key(bytes: &[u8]) -> bool {
-    let is_key = |part: &[u8]| part.eq_ignore_ascii_case(KEY.as_bytes());
-    let mut inside = unzipped(bytes).into_iter().flatten();
-    bytes.windows(KEY.len()).any(is_key) || inside.any(|(_, content)| holds_key(&content))
-}
-
-/// The names and contents in the zip `bytes`, folders left out; `None` for
-/// what is no zip.
-fn unzipped(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    let mut zip = ZipArchive::new(Cursor::new(bytes)).ok()?;
-    let mut files = Vec::new();
-    for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).expect("entry");
-        if entry.is_dir() {
-            continue;
-        }
-        let mut content = Vec::new();
-        entry.read_to_end(&mut content).expect("content");
-        files.push((entry.name().expect("a name").into_owned(), content));
-    }
-    files.sort();
-    Some(files)
 }
 
 /// The files of the zip at `path` ([`unzipped`]).
@@ -561,18 +508,4 @@ fn a_licensed_zip_is_not_delivered_into_the_cache() {
     }
     assert!(!Path::new(inside).exists());
     assert_eq!(lab.holding_the_key(), [""; 0].map(PathBuf::from));
-}
-
-#[test]
-fn an_install_does_not_know_the_option_yet() {
-    let sandbox = Sandbox::new();
-    let args = ["wp", "install", "-s", "qa", "wp-rocket", "develop"];
-    let out = sandbox.run(&[&args[..], &["--license", KEY]].concat());
-    assert_exit(&out, 2);
-    let told = stderr(&out);
-    assert!(
-        told.contains("unexpected argument '--license' found"),
-        "{told}"
-    );
-    assert_no_key(&told);
 }

@@ -5,7 +5,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use crate::build::{add_repository, script_of, told};
+use crate::build::{add_licensed, add_repository, script_of, told};
 use crate::common::terminal::Terminal;
 use crate::common::{assert_exit, stderr, stdout};
 use crate::lab::{self, Lab};
@@ -48,6 +48,25 @@ fn with_broken_build() -> Option<Scene> {
     Some(scene)
 }
 
+/// [`site`], and a WP Rocket 1.0 to build with the license `reseller`.
+fn with_licensed_build() -> Option<Scene> {
+    let scene = site()?;
+    add_licensed(&scene);
+    Some(scene)
+}
+
+/// Installing that build with that license.
+const INSTALL_LICENSED: &[&str] = &[
+    "-s",
+    "lab",
+    "wp-rocket",
+    "branch:develop",
+    "--ver",
+    "1.0",
+    "--license",
+    "reseller",
+];
+
 /// Installing that zip.
 const INSTALL: &[&str] = &["-s", "lab", "--zip", "<LAB>/zips/alpha.zip"];
 
@@ -86,6 +105,10 @@ pub const ROWS: &[Row] = &[
             Sample {
                 case: "build",
                 ..sample(with_build, INSTALL_BOTH)
+            },
+            Sample {
+                case: "license",
+                ..sample(with_licensed_build, INSTALL_LICENSED)
             },
             Sample {
                 case: "build-failed",
@@ -129,7 +152,7 @@ fn an_install_shows_where_its_build_came_from() {
     assert_eq!(planned["build"], Value::Null);
     let source = json!({"plugin": "imagify", "variants": [], "input": "branch:develop",
                         "version": "1.0", "cache": "when_possible", "local": null,
-                        "from_repo": null});
+                        "from_repo": null, "license": null});
     assert_eq!(planned["source"], source);
     let package = json!({"plugin": "imagify", "variant": null, "variant_known": null,
                          "version": null, "file": null, "source": "build"});

@@ -136,11 +136,17 @@ fn value_name(key: &str, value: &str, before: &[&str], account: &Account) -> Opt
             "group" => (value == group.id).then_some("<GID>"),
             _ => None,
         },
+        // Its path may be `null`: the name comes before it.
         "size" => {
-            let ("path", path) = field(before.last()?)? else {
+            let (path, before) = before.split_last()?;
+            let ("path", _) = field(path)? else {
                 return None;
             };
-            (path.contains(LICENSED) && is_number(value)).then_some("<BYTES>")
+            let is_licensed = [Some(path), before.last()]
+                .into_iter()
+                .flatten()
+                .any(|line| line.contains(LICENSED));
+            (is_licensed && is_number(value)).then_some("<BYTES>")
         }
         // Only right after the `id` of the same object.
         "name" => {
@@ -307,6 +313,10 @@ mod tests {
             (
                 "  \"path\": \"/x/a-licensed-b.zip\",\n  \"size\": 605,",
                 "  \"path\": \"/x/a-licensed-b.zip\",\n  \"size\": \"<BYTES>\",",
+            ),
+            (
+                "\"filename\": \"a-licensed-b.zip\",\n\"path\": null,\n\"size\": 605,",
+                "\"filename\": \"a-licensed-b.zip\",\n\"path\": null,\n\"size\": \"<BYTES>\",",
             ),
             (
                 "  \"log\": \"/x/2026-12-26T04-51-37Z-status.log\"",
