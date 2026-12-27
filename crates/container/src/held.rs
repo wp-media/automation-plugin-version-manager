@@ -53,6 +53,10 @@ const FINISH_LIMIT: Duration = Duration::from_secs(10);
 /// on. A busy engine needs more than [`FINISH_LIMIT`]; nobody waits for it.
 const UNDO_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long [`Held::remove`] waits for an engine to come back before it asks
+/// again.
+const REMOVE_PAUSE: Duration = Duration::from_millis(500);
+
 /// How often [`undo`] looks.
 const UNDO_PAUSE: Duration = Duration::from_millis(20);
 
@@ -208,6 +212,57 @@ impl Held {
         })
     }
 
+    /// As [`Self::ended`], but a line that its first process prints after it was
+    /// ready is its end too: the engine may need long to remove the container,
+    /// and tells the exit status only then.
+    ///
+    /// # Arguments
+    ///
+    /// * `wait` - How long
+    ///
+    /// # Returns
+    ///
+    /// How it ended, with the status only if the engine told it already.
+    pub async fn said_or_ended(&mut self, wait: Duration) -> Option<Exit> {
+        let last = async {
+            while self.ended.is_none() && !self.printed.said_more {
+                self.next().await;
+            }
+        };
+        let _ = timeout(wait, last).await;
+        if self.ended.is_some() {
+            return self.ended(Duration::ZERO).await;
+        }
+        self.printed.said_more.then(|| Exit {
+            code: None,
+            last_line: self.printed.last_line(),
+        })
+    }
+
+    /// Removes the container by force, by its name: for one whose `run` ended
+    /// although it may still be there. Docker with `live-restore` keeps its
+    /// containers when it is started anew, and nobody holds them any more.
+    ///
+    /// Best effort, at most 10 s, in which an engine may come back.
+    pub async fn remove(&self) {
+        let removed = async {
+            loop {
+                let mut remove = self.engine.command();
+                remove.args(["rm", "-f", "-v", &self.name]);
+                let tail = apvm_process::output_tail(&mut remove, KEPT).await;
+                let away = tail.is_ok_and(|tail| {
+                    let said = String::from_utf8_lossy(&tail.output.stderr).to_lowercase();
+                    !tail.output.status.success() && said.contains("connect")
+                });
+                if !away {
+                    return;
+                }
+                tokio::time::sleep(REMOVE_PAUSE).await;
+            }
+        };
+        let _ = timeout(FINISH_LIMIT, removed).await;
+    }
+
     /// Ends the container and waits until it is gone, at most 10 s.
     pub async fn finish(mut self) {
         self.stdin = None;
@@ -361,6 +416,8 @@ struct Printed {
     word: String,
     /// Whether that line was printed.
     ready: bool,
+    /// Whether another line came after it.
+    said_more: bool,
     /// The last whole line that is not blank.
     line: Vec<u8>,
     /// What came after it.
@@ -382,6 +439,7 @@ impl Printed {
             stderr,
             word: word.to_string(),
             ready: false,
+            said_more: false,
             line: Vec::new(),
             partial: Vec::new(),
             messages: Vec::new(),
@@ -451,6 +509,7 @@ impl Printed {
     fn end_line(&mut self) {
         let line = std::mem::take(&mut self.partial);
         let text = line.trim_ascii();
+        self.said_more |= self.ready && !text.is_empty();
         self.ready |= text == self.word.as_bytes();
         if !text.is_empty() {
             self.line = line;

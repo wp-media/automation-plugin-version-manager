@@ -8,17 +8,26 @@
 //! What runs in there may be hostile. So:
 //!
 //! - A step is an unprivileged user without any capability, on a read-only
-//!   system, with limits. It cannot touch process 1 (`keeper.sh`), which ends
-//!   the container. Podman's own settings (`containers.conf`) could undo most
-//!   of that, so every one of it is said on the command line (`isolation`).
+//!   system, with limits, and cannot get any in a user namespace of its own
+//!   (the filter of `image/recipe/base.sh`). It cannot touch process 1
+//!   (`keeper.sh`), which ends the container. Podman's own settings
+//!   (`containers.conf`) could undo most of that, so every one of it is said
+//!   on the command line (`isolation`).
 //! - Nothing of this machine goes in but the tar of [`Container::put`]. Two
 //!   things the engine adds by itself, and no option stops it: a proxy's
-//!   address, and folders and devices named in `containers.conf`.
+//!   address, and what Podman's settings name, which [`Container::added_mounts`]
+//!   tells before the sources go in.
+//! - Not hidden: where the engine keeps the container. `/proc/self/mountinfo`
+//!   has the path, with a rootless engine below the user's home, and so the
+//!   user's name.
 //! - All that comes out is somebody else's claim: names, sizes and messages
 //!   are bounded and checked here, on this side.
 //! - No value is put into a shell's text; all are arguments of their own.
 //!
 //! The network is open.
+
+mod mounts;
+mod volumes;
 
 use std::fs::File;
 use std::io;
@@ -55,6 +64,9 @@ const FIND_LIMIT: Duration = Duration::from_secs(60);
 /// a remote engine, and an end when a script put a pipe in the zip's place.
 const GET_LIMIT: Duration = Duration::from_secs(10 * 60);
 
+/// How much of the container's mounts and devices is read: some have hundreds.
+const REPORT_KEPT: usize = 1024 * 1024;
+
 /// How much is kept of a list that the engine or the container gives.
 const LIST_KEPT: usize = 64 * 1024;
 
@@ -64,6 +76,16 @@ pub const LEAST_FREE: u64 = 1 << 30;
 /// Every `exec` is the steps' user, never root. Podman takes `privileged` from
 /// its settings for an `exec` too, whatever the container was started with.
 const AS_BUILD_USER: [&str; 3] = ["--privileged=false", "--user", "1000:1000"];
+
+/// Starts every `exec`, also apvm's own: a step may be running beside it, as
+/// the same user, and could use it for what it may not do itself. The filter
+/// takes away user namespaces (see `image/recipe/base.sh`), on top of what the
+/// engine forbids.
+const WITHOUT_NAMESPACES: [&str; 3] = [
+    "setpriv",
+    "--seccomp-filter",
+    "/usr/local/lib/apvm/no-userns.bpf",
+];
 
 /// The programs of the image, as `--unsetenv-all` drops the image's own.
 const IMAGE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -126,19 +148,19 @@ pub enum End {
 }
 
 impl End {
-    /// What an exit of the engine's `run` means. The status alone does not
-    /// tell, as the engine has some of its own; no step can print the word, as
-    /// process 1's output is closed to them.
+    /// What the last word of process 1 means. No step can print it, as that
+    /// output is closed to them. The status does not count: the engine has some
+    /// of its own, and tells it only after it has removed the container, which
+    /// takes long with many files.
     ///
     /// # Arguments
     ///
     /// * `exit` - The exit
     fn of(exit: &Exit) -> Self {
-        let word = exit.last_line.as_str();
-        match exit.code {
-            Some(3) if word == "deadline" => Self::Deadline,
-            Some(4) if word.starts_with("disk ") => Self::DiskFull,
-            code => Self::Other(code),
+        match exit.last_line.as_str() {
+            "deadline" => Self::Deadline,
+            word if word.starts_with("disk ") => Self::DiskFull,
+            _ => Self::Other(exit.code),
         }
     }
 }
@@ -151,6 +173,8 @@ pub struct Container {
     held: Held,
     /// The engine it runs in.
     engine: Kind,
+    /// What the engine's settings added to it.
+    added_mounts: Vec<Shown>,
 }
 
 impl Engine {
@@ -159,8 +183,9 @@ impl Engine {
     ///
     /// # Arguments
     ///
-    /// * `image` - The image: with `bash`, `tar`, a user 1000 and a `/work`
-    ///   that belongs to it. It must be there
+    /// * `image` - The image, [`Image::name`](crate::image::Image::name): with
+    ///   `bash`, `tar`, `setpriv` and its filter, a user 1000 and a `/work` that
+    ///   belongs to it. It must be there
     /// * `limits` - When it ends by itself
     ///
     /// # Errors
@@ -169,16 +194,45 @@ impl Engine {
     pub async fn start(&self, image: &str, limits: Limits) -> Result<Container> {
         // Best effort: another apvm may be doing the same
         let _ = timeout(LEFTOVERS_LIMIT, self.remove_leftovers()).await;
-        let args = run_args(self.kind(), image, limits);
-        let held = Held::start(self, "build", &args, READY, READY_LIMIT).await?;
-        Ok(Container {
-            held,
+        let mut container = Container {
+            held: self.hold(image, limits).await?,
             engine: self.kind(),
-        })
+            added_mounts: Vec::new(),
+        };
+        if self.kind() == Kind::Podman {
+            container.added_mounts = container.look_for_mounts().await?;
+        }
+        Ok(container)
     }
 
-    /// Removes what is left of apvm's containers, with their volumes. Never
-    /// fails: what cannot be removed stays.
+    /// Starts the container and waits until process 1 is ready.
+    ///
+    /// # Arguments
+    ///
+    /// * `image`, `limits` - As for [`Self::start`]
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Start`].
+    async fn hold(&self, image: &str, limits: Limits) -> Result<Held> {
+        /// How Docker refuses [`CGROUPNS`] for an engine older than 20.10.
+        const TOO_OLD: &str = "\"--cgroupns\" requires API version";
+        let args = run_args(self.kind(), image, limits, volumes::now());
+        let start =
+            async |args: &[String]| Held::start(self, "build", args, READY, READY_LIMIT).await;
+        match start(&args).await {
+            Err(Error::Start { detail, .. }) if detail.as_str().contains(TOO_OLD) => {
+                // Without it the container sees the names of the engine's groups
+                let args: Vec<String> = args.into_iter().filter(|arg| arg != CGROUPNS).collect();
+                start(&args).await
+            }
+            started => started,
+        }
+    }
+
+    /// Removes what is left of apvm's containers, with their volumes, and
+    /// volumes that lost their container. Never fails: what cannot be removed
+    /// stays.
     pub(crate) async fn remove_leftovers(&self) {
         let ids = self.leftovers().await;
         if !ids.is_empty() {
@@ -186,6 +240,7 @@ impl Engine {
             rm.args(["rm", "-f", "-v"]).args(ids);
             let _ = apvm_process::output_tail(&mut rm, LIST_KEPT).await;
         }
+        volumes::remove_lost(self).await;
     }
 
     /// The ids of apvm's containers that nobody uses any more
@@ -206,6 +261,60 @@ impl Engine {
 }
 
 impl Container {
+    /// Folders, files and devices of this machine that the engine's own
+    /// settings put into the container, as paths in there: `volumes`, `mounts`
+    /// and `devices` of Podman's `containers.conf`, and `mounts.conf`. Always
+    /// empty for Docker, which has no such settings.
+    ///
+    /// Look at it before [`Self::put`]. A step can read what is there, and
+    /// maybe change it: for code of others that is a reason to stop
+    /// ([`Error::HostMounts`]).
+    #[must_use]
+    pub fn added_mounts(&self) -> &[Shown] {
+        &self.added_mounts
+    }
+
+    /// Asks a new container for [`Self::added_mounts`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Start`] when it does not tell: then nobody knows what a step
+    /// could reach.
+    async fn look_for_mounts(&self) -> Result<Vec<Shown>> {
+        let mut report = self.command(&[], &["sh", "-c", mounts::REPORT]);
+        let report = apvm_process::output_tail(&mut report, REPORT_KEPT);
+        let said = match timeout(READY_LIMIT, report).await {
+            Ok(Ok(tail)) => {
+                let report = String::from_utf8_lossy(&tail.output.stdout);
+                match mounts::added(&report) {
+                    Some(added) if tail.output.status.success() && !tail.stdout_cut => {
+                        return Ok(added);
+                    }
+                    _ => message(&tail.output).to_string(),
+                }
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => too_slow("asking for them", READY_LIMIT),
+        };
+        Err(Error::Start {
+            engine: self.engine,
+            detail: Shown::text(&format!("its mounts are not known: {said}")),
+        })
+    }
+
+    /// A command in the container, as the steps' user and with less than the
+    /// engine allows. The one way to run anything in there.
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - More options of the engine's `exec`
+    /// * `command` - The program and its arguments
+    fn command(&self, options: &[&str], command: &[&str]) -> Command {
+        let options = [&AS_BUILD_USER, options].concat();
+        let command = [&WITHOUT_NAMESPACES, command].concat();
+        self.held.exec(&options, &command)
+    }
+
     /// A step's command, to be run with a function of `apvm-process`: its exit
     /// status, stdout and stderr are the command's own. After a failure ask
     /// [`Self::failure`] first.
@@ -232,8 +341,7 @@ impl Container {
             "-e",
             "CI=1",
         ];
-        let options = [&AS_BUILD_USER[..], &environment].concat();
-        self.held.exec(&options, &["sh", "-c", &script, "sh", dir])
+        self.command(&environment, &["sh", "-c", &script, "sh", dir])
     }
 
     /// Unpacks the sources in `/work` and makes the folders of the steps. Call
@@ -249,8 +357,7 @@ impl Container {
     /// As [`Self::failure`], or [`Error::Start`] when the tar cannot be read
     /// or unpacked.
     pub async fn put(&mut self, tar: File) -> Result<()> {
-        let options = [&["-i"][..], &AS_BUILD_USER].concat();
-        let mut unpack = self.held.exec(&options, &["sh", "-c", UNPACK]);
+        let mut unpack = self.command(&["-i"], &["sh", "-c", UNPACK]);
         let (code, said) = match apvm_process::feed(&mut unpack, tar).await {
             Ok(done) if done.status.success() => return Ok(()),
             Ok(done) => (done.status.code(), message(&done)),
@@ -292,7 +399,7 @@ impl Container {
             glob,
             "-print0",
         ];
-        let mut find = self.held.exec(&AS_BUILD_USER, &wanted);
+        let mut find = self.command(&[], &wanted);
         let found = apvm_process::output_tail(&mut find, LIST_KEPT);
         let (code, why) = match timeout(FIND_LIMIT, found).await {
             Ok(Ok(found)) if found.output.status.success() => {
@@ -328,7 +435,7 @@ impl Container {
     /// be read, takes more than 10 minutes, or `to` cannot be written. `to`
     /// then holds a part of it at most.
     pub async fn get(&mut self, path: &str, to: File, most: u64) -> Result<u64> {
-        let mut cat = self.held.exec(&AS_BUILD_USER, &["cat", path]);
+        let mut cat = self.command(&[], &["cat", path]);
         let copied = timeout(GET_LIMIT, apvm_process::save(&mut cat, to, most)).await;
         let (code, why) = match copied {
             Ok(Ok(saved)) if saved.status.success() => return Ok(saved.size),
@@ -348,13 +455,20 @@ impl Container {
     }
 
     /// Whether the container ended by itself, and why. Waits up to 3 s for it:
-    /// a step that dies with it is told first.
+    /// a step that dies with it is told first. It may still be on its way out.
+    ///
+    /// When the engine let go of it without a word of its own, it is removed by
+    /// force, which may take 10 s more.
     ///
     /// # Returns
     ///
     /// `None` if it still runs.
     pub async fn ended(&mut self) -> Option<End> {
-        self.held.ended(END_LIMIT).await.as_ref().map(End::of)
+        let exit = self.held.said_or_ended(END_LIMIT).await?;
+        if exit.last_line.as_str() == READY {
+            self.held.remove().await;
+        }
+        Some(End::of(&exit))
     }
 
     /// Why a step failed, if it was not the step's own doing: to be asked
@@ -433,21 +547,27 @@ fn is_left_over(line: &str) -> Option<String> {
     (left && is_id).then(|| id.to_string())
 }
 
+/// The option for a view of its own of the control groups. Else the container
+/// sees the names of all others, if the engine is set up that way (Docker's
+/// `default-cgroupns-mode`).
+const CGROUPNS: &str = "--cgroupns=private";
+
 /// The options that keep apart what the engine's own settings may join.
 ///
 /// Docker has no such settings on this side. For Podman each one undoes a line
-/// of `containers.conf` or `mounts.conf`, and has been tried against it:
+/// of `containers.conf`, and has been tried against it:
 /// `netns`, `ipcns`, `pidns`, `utsns`, `cgroupns`, `cgroups` (`disabled` there
 /// drops every limit), `env_host`, `env`. `--no-hosts` keeps the names in this
 /// machine's `/etc/hosts` out, and the empty `/run/secrets` what distributions
-/// mount there, such as Red Hat's subscription. Needs Podman 4.
+/// mount there with `mounts.conf`, such as Red Hat's subscription. For what no
+/// option undoes: [`Container::added_mounts`]. Needs Podman 4.
 ///
 /// # Arguments
 ///
 /// * `kind` - The engine
 const fn isolation(kind: Kind) -> &'static [&'static str] {
     match kind {
-        Kind::Docker => &["--network", "bridge", "--ipc", "private"],
+        Kind::Docker => &["--network", "bridge", "--ipc", "private", CGROUPNS],
         Kind::Podman => &[
             "--network",
             "private",
@@ -457,8 +577,7 @@ const fn isolation(kind: Kind) -> &'static [&'static str] {
             "private",
             "--uts",
             "private",
-            "--cgroupns",
-            "private",
+            CGROUPNS,
             "--cgroups",
             "enabled",
             "--env-host=false",
@@ -482,8 +601,9 @@ const fn isolation(kind: Kind) -> &'static [&'static str] {
 /// * `kind` - The engine
 /// * `image` - The image
 /// * `limits` - When the container ends by itself
-fn run_args(kind: Kind, image: &str, limits: Limits) -> Vec<String> {
-    const FOR_BOTH: [&str; 17] = [
+/// * `now` - The time, for the label of its volume
+fn run_args(kind: Kind, image: &str, limits: Limits, now: u64) -> Vec<String> {
+    const FOR_BOTH: [&str; 15] = [
         "--user",
         "0:0",
         "--cap-drop",
@@ -493,8 +613,6 @@ fn run_args(kind: Kind, image: &str, limits: Limits) -> Vec<String> {
         "--read-only",
         "--tmpfs",
         "/tmp:size=64m,mode=1777",
-        "-v",
-        "/work",
         "--pids-limit",
         "2048",
         "--memory",
@@ -502,14 +620,16 @@ fn run_args(kind: Kind, image: &str, limits: Limits) -> Vec<String> {
         "--memory-swap",
         "4g",
     ];
-    let mut args: Vec<String> = [isolation(kind), &FOR_BOTH]
-        .concat()
+    let options = [isolation(kind), &FOR_BOTH].concat();
+    let command = [image, "bash", "-c", KEEPER, "keeper"];
+    options
         .into_iter()
-        .chain([image, "bash", "-c", KEEPER, "keeper"])
         .map(String::from)
-        .collect();
-    args.extend(limits.arguments());
-    args
+        .chain(volumes::options(kind, now))
+        .chain(command.map(String::from))
+        .chain(limits.arguments())
+        .chain([String::from("/work")])
+        .collect()
 }
 
 /// The name in the answer of `find -print0`, if it is a single one that can be
@@ -597,6 +717,8 @@ fn too_slow(what: &str, limit: Duration) -> String {
     format!("{what} took longer than {} s", limit.as_secs())
 }
 
+#[cfg(test)]
+mod filter_tests;
 #[cfg(all(test, unix))]
 mod keeper_tests;
 #[cfg(all(test, unix))]

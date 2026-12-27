@@ -80,6 +80,22 @@ pub enum Error {
         detail: Shown,
     },
 
+    /// The engine's own settings give a container something of this machine,
+    /// and the code to build is not to be trusted with it. For the caller,
+    /// who knows whose code it is: [`Container::added_mounts`](crate::run::Container::added_mounts).
+    #[error(
+        "{engine} gives every container something of this machine: {}. A build of code \
+         of others does not start with that: take it out of 'volumes', 'mounts' and 'devices' \
+         in containers.conf, or out of mounts.conf, and try again",
+        listed(paths)
+    )]
+    HostMounts {
+        /// The engine.
+        engine: Kind,
+        /// Where it is in the container.
+        paths: Vec<Shown>,
+    },
+
     /// The engine's disk is too full for the build.
     #[error("{}", disk_full(*engine, before.as_ref()))]
     DiskFull {
@@ -147,6 +163,7 @@ impl Error {
             Self::NoPermission { .. } => "noPermission",
             Self::Image { .. } => "image",
             Self::Start { .. } => "start",
+            Self::HostMounts { .. } => "hostMounts",
             Self::DiskFull { .. } => "diskFull",
             Self::Died { .. } => "died",
             Self::PhpUnknown { .. } => "phpUnknown",
@@ -178,6 +195,7 @@ impl Error {
             Self::NotRunning { engine, .. }
             | Self::Image { engine, .. }
             | Self::Start { engine, .. }
+            | Self::HostMounts { engine, .. }
             | Self::DiskFull { engine, .. }
             | Self::Died { engine, .. }
             | Self::BadResult { engine, .. } => Some(*engine),
@@ -276,6 +294,24 @@ fn access_advice(system: &str) -> &'static str {
              or use rootless Docker or Podman"
         }
     }
+}
+
+/// Paths with commas between them; of more than five the first ones and their
+/// number.
+///
+/// # Arguments
+///
+/// * `paths` - The paths
+fn listed(paths: &[Shown]) -> String {
+    const MOST: usize = 5;
+    let shown: Vec<&str> = paths.iter().take(MOST).map(Shown::as_str).collect();
+    let rest = paths.len().saturating_sub(MOST);
+    let more = if rest > 0 {
+        format!(" and {rest} more")
+    } else {
+        String::new()
+    };
+    format!("{}{more}", shown.join(", "))
 }
 
 /// The text of [`Error::DiskFull`].
@@ -457,6 +493,12 @@ mod tests {
                 with_detail("the container could not be started: ", ""),
             ),
             (
+                Error::HostMounts { engine: podman, paths: vec![Shown::line("/home/a\n"), Shown::line("/dev/f\u{7}")] },
+                "hostMounts",
+                Some(podman),
+                "podman gives every container something of this machine: /home/a, /dev/f\\u{7}. A build of code of others does not start with that: take it out of 'volumes', 'mounts' and 'devices' in containers.conf, or out of mounts.conf, and try again".into(),
+            ),
+            (
                 Error::DiskFull { engine: podman, before: Some(space(987_654_321, 1_450_000_001)) },
                 "diskFull",
                 Some(podman),
@@ -528,6 +570,14 @@ mod tests {
         ] {
             assert_eq!(access_advice(system), advice);
         }
+    }
+
+    #[test]
+    fn of_many_paths_the_first_five_are_listed() {
+        let paths: Vec<Shown> = (1..=7).map(|n| Shown::line(&format!("/{n}"))).collect();
+        assert_eq!(listed(&paths[..1]), "/1");
+        assert_eq!(listed(&paths[..5]), "/1, /2, /3, /4, /5");
+        assert_eq!(listed(&paths), "/1, /2, /3, /4, /5 and 2 more");
     }
 
     #[test]

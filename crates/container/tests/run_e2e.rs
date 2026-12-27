@@ -6,9 +6,10 @@
 //! ```
 //!
 //! - `APVM_E2E_CONTAINER`: `docker` or `podman`; without it nothing runs.
-//! - `APVM_E2E_IMAGE`: an Alpine image, downloaded if it is missing. The
-//!   tests add `bash`, `tar` and the user of a build to it once
-//!   ([`MADE_IMAGE`]), and leave the result.
+//! - `APVM_E2E_RESTART`: a command that starts Docker anew, such as
+//!   `sudo systemctl restart docker`, for the test that needs it.
+//!
+//! They make the image with PHP 7.4 if it is missing, and leave it there.
 //!
 //! Each looks at everything the engine has left at its end, so they run one
 //! after the other ([`TURN`]), and need an engine without other containers.
@@ -21,15 +22,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use apvm_container::run::{Container, End, Limits};
-use apvm_container::{Engine, Error, Kind};
+use apvm_container::{Engine, Error, Kind, Php};
 use tokio::sync::Mutex;
-
-/// The image the tests make.
-const MADE_IMAGE: &str = "localhost/apvm-e2e-run:1";
-
-/// What the tests add to Alpine.
-const RECIPE: &str = "apk add --no-cache bash tar && adduser -D -H -u 1000 -h /work/home build \
-                      && install -d -o build -g build -m 0755 /work";
 
 /// Held by the test that runs.
 static TURN: Mutex<()> = Mutex::const_new(());
@@ -43,14 +37,19 @@ const MOST: u64 = 5 << 20;
 /// A step that ignores every signal it can.
 const STAY: &str = "trap '' TERM INT HUP QUIT; echo in; while :; do sleep 1; done";
 
-/// The engine to test with, if any is named, and the image made.
+/// The engine to test with, if any is named.
 async fn engine() -> Option<Engine> {
     let name = std::env::var("APVM_E2E_CONTAINER").ok()?;
     let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
     let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
-    let engine = Engine::find(Some(kind), &[]).await.expect("an engine");
-    make_image(&engine).await;
-    Some(engine)
+    Some(Engine::find(Some(kind), &[]).await.expect("an engine"))
+}
+
+/// The image the containers have. The tests that only want to know what is
+/// left after them ask for it first.
+async fn image(engine: &Engine) -> String {
+    let image = engine.image(Php::V7_4).await.expect("the image");
+    image.name().to_string()
 }
 
 /// Runs an engine command to its end.
@@ -68,27 +67,6 @@ async fn ask(engine: &Engine, args: &[&str]) -> Result<String, String> {
     } else {
         Err(text(&output.stderr))
     }
-}
-
-/// Makes [`MADE_IMAGE`] if it is missing.
-async fn make_image(engine: &Engine) {
-    if ask(engine, &["image", "inspect", MADE_IMAGE]).await.is_ok() {
-        return;
-    }
-    let base = std::env::var("APVM_E2E_IMAGE");
-    let base = base.unwrap_or("docker.io/library/alpine:3.23".into());
-    let name = format!("apvm-e2e-{}", std::process::id());
-    if ask(engine, &["image", "inspect", &base]).await.is_err() {
-        let pulled = ask(engine, &["pull", "-q", &base]).await;
-        pulled.expect("the base image");
-    }
-    let run = ["run", "-d", "--name", &name, &base, "sleep", "600"];
-    ask(engine, &run).await.expect("a container");
-    let made = ask(engine, &["exec", &name, "sh", "-c", RECIPE]).await;
-    let kept = ask(engine, &["commit", &name, MADE_IMAGE]).await;
-    let _ = ask(engine, &["rm", "-f", "-v", &name]).await;
-    made.expect("the recipe");
-    kept.expect("the image");
 }
 
 /// All containers in any state, and all volumes.
@@ -124,7 +102,7 @@ async fn start(engine: &Engine) -> Container {
 
 /// Starts the container of a build.
 async fn start_within(engine: &Engine, limits: Limits) -> Container {
-    let container = engine.start(MADE_IMAGE, limits).await;
+    let container = engine.start(&image(engine).await, limits).await;
     container.expect("a container")
 }
 
@@ -191,6 +169,7 @@ fn this_test(name: &str) -> std::process::Command {
 async fn a_build_goes_in_runs_and_comes_out() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
+    image(&engine).await;
     nothing_is_left(&engine, "before").await;
 
     // What a terminal would take for Ctrl-P Ctrl-Q, the engines' "detach", and
@@ -216,6 +195,17 @@ async fn a_build_goes_in_runs_and_comes_out() {
         [dir, "0022", "/work/home", "1"]
     );
     assert!(out[2].starts_with("/work/tmp/"), "{out:?}");
+    // What builds use works with what a step may do
+    let tools = "set -e; cd /work/wp-rocket; git init -q; git add file; \
+                 git -c user.name=a -c user.email=a@example.test commit -qm a; \
+                 echo '{\"name\":\"a/a\",\"autoload\":{\"classmap\":[]}}' >composer.json; \
+                 composer -n -q dump-autoload; test -f vendor/autoload.php; \
+                 echo '{\"name\":\"a\",\"scripts\":{\"go\":\"node a.js\"}}' >package.json; \
+                 echo 'const w = require(\"worker_threads\"); \
+                 if (w.isMainThread) { new w.Worker(__filename); \
+                 console.log(require(\"child_process\").execSync(\"php -r \\\"echo PHP_VERSION;\\\"\") + \"\"); }' >a.js; \
+                 npm run -s go";
+    assert!(does(&container, tools).await.starts_with("7.4."));
     // It was the step itself, and the container lives on
     assert_eq!(container.failure("a step", code).await, None);
 
@@ -249,6 +239,8 @@ try 'change the kernel' 'echo 1 >/proc/sys/kernel/panic || echo b >/proc/sysrq-t
 try 'make a device' 'mknod /work/disk b 8 0'
 try 'see secrets' 'ls /run/secrets/* | grep .'
 try 'replace its folder' 'mv /work /tmp/w || rmdir /work'
+try 'make a user namespace' 'unshare -U true || unshare -Ur true'
+try 'get hold of the program that forbids it' 'cat "$(command -v setpriv)"'
 "#;
 
 /// Shows a process's rights, with single spaces.
@@ -266,6 +258,7 @@ async fn a_step_has_no_rights_and_sees_nothing_of_this_machine() {
 /// The checks of a step's rights and view.
 async fn has_no_rights(engine: &Engine) {
     let container = start(engine).await;
+    assert_eq!(container.added_mounts(), []);
     assert_eq!(does(&container, ATTEMPTS).await, "");
     let none = "0000000000000000";
     let rights = does(&container, RIGHTS).await;
@@ -300,6 +293,45 @@ async fn has_no_rights(engine: &Engine) {
     assert!(processes < 10, "{processes} processes: this machine's?");
     container.finish().await;
     nothing_is_left(engine, "rights").await;
+}
+
+/// Podman's settings that no option undoes: a folder, a file, two devices.
+const ADDING_PODMAN: &str = r#"[containers]
+volumes = ["/tmp:/leak folder:ro", "/etc/hostname:/etc/leak"]
+mounts = ["type=bind,source=/etc/os-release,destination=/proc/leak"]
+devices = ["/dev/zero:/dev/leak:r"]
+"#;
+
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn what_podmans_settings_add_is_told() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let container = start(&engine).await;
+    if std::env::var_os(CHILD).is_some() {
+        println!("added: {:?}", container.added_mounts());
+        let added = container.added_mounts().iter();
+        let mut added: Vec<&str> = added.map(apvm_container::shown::Shown::as_str).collect();
+        added.sort_unstable();
+        let wanted = ["/dev/leak", "/etc/leak", "/leak\\040folder", "/proc/leak"];
+        // One that Podman refuses would end the test before this
+        assert_eq!(added, wanted);
+        return container.finish().await;
+    }
+    assert_eq!(container.added_mounts(), []);
+    container.finish().await;
+    if engine.kind() == Kind::Podman {
+        let folder = tempfile::tempdir().expect("a folder");
+        let settings = folder.path().join("containers.conf");
+        std::fs::write(&settings, ADDING_PODMAN).expect("the settings");
+        let mut copy = this_test("what_podmans_settings_add_is_told");
+        let done = copy.env("CONTAINERS_CONF", &settings).output();
+        let done = done.expect("a copy of this test");
+        let said = [done.stdout, done.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(done.status.success(), "{said}");
+    }
+    nothing_is_left(&engine, "added").await;
 }
 
 /// Podman's settings on this side, each against one of the options.
@@ -464,7 +496,8 @@ async fn it_ends_by_itself_at_its_limits() {
     let tar = tar_of(folder.path());
     used.put(tar).await.expect("the sources go in");
     let (code, ..) = step(&unused, "/work", STAY).await;
-    assert_eq!(unused.ended().await, Some(End::Other(Some(5))), "{code:?}");
+    let end = unused.ended().await;
+    assert!(matches!(end, Some(End::Other(_))), "{code:?} {end:?}");
     does(&used, "sleep 2").await;
     assert_eq!(used.ended().await, None);
     used.finish().await;
@@ -482,17 +515,70 @@ async fn it_ends_by_itself_at_its_limits() {
     container.finish().await;
     let free: u64 = free.parse().expect("the free bytes");
     let limits = Limits {
-        free: free - (700 << 20),
+        free: free - (64 << 20),
         ..Limits::of(None)
     };
     let mut container = start_within(&engine, limits).await;
-    let fill = "dd if=/dev/zero of=/work/big bs=1M count=1500; sync; sleep 60";
+    let fill = "dd if=/dev/zero of=/work/big bs=1M count=400; sync; sleep 60";
     let started = Instant::now();
     let (code, ..) = step(&container, "/work", fill).await;
     println!("the full disk was seen after {:?}", started.elapsed());
     let error = container.failure("npm ci", code).await.expect("a reason");
     assert_eq!(error.reason(), "diskFull", "{error}");
     nothing_is_left(&engine, "disk").await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn why_it_ended_is_known_before_its_many_files_are_removed() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let limits = Limits {
+        time: Duration::from_secs(30),
+        ..Limits::of(None)
+    };
+    let mut container = start_within(&engine, limits).await;
+    let many = "seq 200000 | xargs touch; echo made; sleep 60";
+    let (code, out, _) = step(&container, "/work", many).await;
+    assert_eq!(out, "made", "too slow for this test");
+    let error = container.failure("npm ci", code).await.expect("a reason");
+    assert_eq!(error.to_string(), "the container ended during 'npm ci'");
+    let started = Instant::now();
+    container.finish().await;
+    println!("many files: finished after {:?}", started.elapsed());
+    nothing_is_left(&engine, "many files").await;
+}
+
+/// Changes nothing but the engine, so it needs a command for that.
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn a_docker_that_is_started_anew_leaves_nothing_for_good() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let Ok(restart) = std::env::var("APVM_E2E_RESTART") else {
+        return;
+    };
+    let mut container = start(&engine).await;
+    does(&container, "true").await;
+    let mut anew = apvm_process::command("sh");
+    let anew = apvm_process::output(anew.args(["-c", &restart])).await;
+    assert!(anew.expect("a shell").status.success());
+    let end = container.ended().await;
+    assert!(matches!(end, Some(End::Other(_))), "{end:?}");
+    container.finish().await;
+    let format = "{{.Name}} {{.Label \"dev.apvm.volume\"}}";
+    let volumes = ask(&engine, &["volume", "ls", "--format", format]).await;
+    let volumes = volumes.expect("the volumes");
+    println!("left by Docker: '{volumes}'");
+    // Told to be apvm's, so a build in an hour removes it
+    for volume in volumes.lines() {
+        let (name, made) = volume.split_once(' ').expect("a label");
+        assert!(made.parse::<u64>().is_ok(), "{volume}");
+        ask(&engine, &["volume", "rm", name])
+            .await
+            .expect("removed");
+    }
+    nothing_is_left(&engine, "started anew").await;
 }
 
 #[tokio::test]
@@ -535,19 +621,28 @@ async fn it_ends_with_apvm() {
 async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
+    let image = image(&engine).await;
     let ours = ["--label", "dev.apvm.container=1", "-v", "/work"];
+    let now = std::time::UNIX_EPOCH.elapsed().expect("the time").as_secs();
+    if engine.kind() == Kind::Docker {
+        for (name, made) in [("e2eold", 5), ("e2eyoung", now)] {
+            let label = format!("dev.apvm.volume={made}");
+            let create = ["volume", "create", "--label", &label, name];
+            ask(&engine, &create).await.expect("a volume");
+        }
+    }
     for (name, options, command) in [
         ("apvm-e2e-ended", &ours[..], "true"),
         ("apvm-e2e-runs", &ours[..], "sleep 300"),
         ("apvm-e2e-other", &[][..], "true"),
     ] {
         let head = ["run", "-d", "--name", name];
-        let run = [&head, options, &[MADE_IMAGE, "sh", "-c", command]].concat();
+        let run = [&head, options, &[&image, "sh", "-c", command]].concat();
         ask(&engine, &run).await.expect("a container");
     }
     // As one that another apvm is about to start
     let young = ["create", "--name", "apvm-e2e-young"];
-    let young = [&young, &ours[..], &[MADE_IMAGE, "true"]].concat();
+    let young = [&young, &ours[..], &[&image, "true"]].concat();
     ask(&engine, &young).await.expect("a container");
     let ended = ask(&engine, &["wait", "apvm-e2e-ended", "apvm-e2e-other"]).await;
     ended.expect("their end");
@@ -560,7 +655,13 @@ async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
     for name in rest {
         assert!(containers.contains(name), "{name}: {containers}");
     }
-    assert_eq!(volumes.lines().count(), 2, "{volumes}");
+    if engine.kind() == Kind::Docker {
+        assert!(!volumes.contains("e2eold"), "{volumes}");
+        let removed = ask(&engine, &["volume", "rm", "e2eyoung"]).await;
+        removed.expect("one that is young stays");
+    } else {
+        assert_eq!(volumes.lines().count(), 2, "{volumes}");
+    }
     nothing_is_left(&engine, "leftovers").await;
 }
 
@@ -577,12 +678,13 @@ fn a_start_given_up_at_any_moment_leaves_nothing_and_delays_no_exit() {
     let Some(engine) = runtime.block_on(engine()) else {
         return;
     };
+    let image = runtime.block_on(image(&engine));
     let mut longest = Duration::ZERO;
     for delay in (0..600).step_by(25) {
         let runtime = new();
         let limit = Duration::from_millis(delay);
         runtime.block_on(async {
-            let start = engine.start(MADE_IMAGE, Limits::of(None));
+            let start = engine.start(&image, Limits::of(None));
             let _ = tokio::time::timeout(limit, start).await;
         });
         let ending = Instant::now();
