@@ -102,7 +102,11 @@ dependencies = [
 name = "apvm-container"
 version = "3.9.0"
 dependencies = [
+ "apvm-process",
  "tempfile",
+ "thiserror",
+ "tokio",
+ "which",
 ]
 
 [[package]]

@@ -439,6 +439,11 @@ pub async fn output(command: &mut Command) -> io::Result<Output> {
     })
 }
 
+/// The error for asking about a child that was reaped before.
+fn already_reaped() -> io::Error {
+    io::Error::other("the child was already reaped")
+}
+
 /// A process was not started because its [`ProcessScope`] was closed: the
 /// work's owner has gone away. Permanent — retrying cannot succeed.
 #[derive(Debug)]
@@ -567,15 +572,47 @@ impl Running {
     /// When waiting fails, or the child was already reaped.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let Some(child) = self.child.as_mut() else {
-            return Err(io::Error::other("the child was already reaped"));
+            return Err(already_reaped());
         };
         let waited = child.wait().await;
+        self.let_go(waited.is_err());
+        waited
+    }
+
+    /// Give up the child: it was reaped, or its state is unknown.
+    ///
+    /// # Arguments
+    ///
+    /// * `unknown` - Whether its state is unknown: then its handle is
+    ///   forgotten, not dropped (see [`Self::wait`])
+    fn let_go(&mut self, unknown: bool) {
         let child = self.child.take();
-        if waited.is_err() {
+        if unknown {
             std::mem::forget(child);
         }
         self.leave_scope();
-        waited
+    }
+
+    /// Whether the child ended, without waiting and without a runtime: for a
+    /// thread that outlives the runtime's work. Like [`Self::wait`], it reaps
+    /// a child that ended, and lets go of one that cannot be asked about.
+    ///
+    /// # Returns
+    ///
+    /// The exit status, or `None` while the child runs.
+    ///
+    /// # Errors
+    ///
+    /// When asking fails, or the child was already reaped.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(already_reaped());
+        };
+        let asked = child.try_wait();
+        if !matches!(asked, Ok(None)) {
+            self.let_go(asked.is_err());
+        }
+        asked
     }
 
     /// Kill the child and every process it started now (a timeout), if it
@@ -612,8 +649,11 @@ impl Running {
         self.child.is_some()
     }
 
-    /// Forget the tree in its scope, if still recorded there.
-    fn leave_scope(&mut self) {
+    /// Take the tree out of its scope, if it is recorded in one:
+    /// [`ProcessScope::kill_all`] no longer kills it. For a program that ends
+    /// by itself once apvm's end closes its stdin, and that a kill would keep
+    /// from cleaning up. Dropping this guard still kills it.
+    pub fn leave_scope(&mut self) {
         if let Some((scope, key)) = self.scoped.take() {
             scope.unregister(key);
         }
@@ -1949,6 +1989,46 @@ mod tests {
             // The same set: closing one closes the other.
             inner.kill_all();
             assert!(scope.is_closed());
+        }
+
+        #[tokio::test]
+        async fn a_child_can_be_asked_without_waiting_or_a_runtime() {
+            let scope = ProcessScope::new();
+            let (pipes, mut running) = scope
+                .run(async {
+                    let mut command = command("sh");
+                    command
+                        .args(["-c", "read -r _; exit 3"])
+                        .stdin(Stdio::piped());
+                    spawn(&mut command).unwrap()
+                })
+                .await;
+            let asked = std::thread::spawn(move || {
+                assert!(running.try_wait().unwrap().is_none(), "it reads stdin");
+                drop(pipes.stdin);
+                loop {
+                    if let Some(status) = running.try_wait().unwrap() {
+                        assert!(running.try_wait().is_err(), "reaped before");
+                        return status;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let status = tokio::task::spawn_blocking(|| asked.join().unwrap());
+            assert_eq!(status.await.unwrap().code(), Some(3));
+            assert_eq!(scope.running_count(), 0, "it left its scope");
+        }
+
+        #[tokio::test]
+        async fn a_child_taken_out_of_its_scope_is_killed_by_its_guard_only() {
+            let scope = ProcessScope::new();
+            let (_pipes, mut running) = scope.run(async { sh("sleep 30") }).await;
+            let pid = running.child.as_ref().and_then(|child| child.id()).unwrap();
+            running.leave_scope();
+            scope.kill_all();
+            assert!(running.try_wait().unwrap().is_none(), "it still runs");
+            drop(running);
+            assert!(stops_soon(&pid.to_string()));
         }
 
         #[tokio::test]

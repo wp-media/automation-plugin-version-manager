@@ -58,6 +58,8 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1,
 | F44 | Removing base and PHP image in one command by id left an untagged base (186 MB) on Docker 29 | lab |
 | F45 | Docker Hub limits downloads per network: `429 Too Many Requests` was hit in the lab. `public.ecr.aws/docker/library` serves the same digests (seen for Alpine and all PHP versions but 8.4, whose check was refused for its rate) | lab |
 | F46 | **`config.platform.php` in a `composer.json` is the PHP Composer picks libraries for, whatever runs it.** BackWPup pins `7.4`: its zip does not depend on the system's PHP that way (published plugin: platform check 70400). WP Rocket and Imagify pin none. Composer takes `7` as 7.0 and a number (`7.4` without quotes) as absent | the audit of P1.3, reproduced; Composer 2.11.3 (`show --platform`); their public `composer.json` |
+| F47 | With `DOCKER_HOST` set, Docker's context is `default`, whatever machine that is; `docker context inspect` with `{{.Name}} {{.Endpoints.docker.Host}}` tells the address too, without the engine | lab |
+| F48 | **An engine's `run` stopped between its `create` and its `start` leaves its container for good.** Killed: 5 of 40 starts on Docker, 13 of 40 on Podman, of status `created` (Podman also `initialized` and `Storage`, seen with `ps --external`), with volumes, on Podman also volumes alone. Interrupted by Ctrl-C: one ran on. **Docker under load can also miss an end of stdin that comes before the start:** one container of some 240, with 40 starts at once, ran on, and killing its client did not help. As apvm does it now (§3.4): the CLI and an apvm that goes on left none, with 1, 5 and 40 at once; `process.exit()` and Ctrl-C none but that one. 40 at once took up to 68 s to be gone | lab, `container/tests/engine_e2e.rs` and scripts around it |
 
 ## 2. What the user gets
 
@@ -123,7 +125,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 
 ### 2.4 Errors
 
-`apvm_container::Error`, one variant each; in core `Error::Container { error, untrusted }`. JSON `error.code`: `container_unavailable` (E1–E4), `container_failed`. `<detail>` is the engine's own message, escaped, last 2 000 characters. apvm never runs `sudo`.
+`apvm_container::Error`, one variant each; in core `Error::Container { error, untrusted }`. JSON `error.code`: `container_unavailable` (E1–E4), `container_failed`. `<detail>` is the engine's own message, escaped, last 2 000 characters, with the user and password of an address as `[REDACTED]` (engines repeat `DOCKER_HOST` and `CONTAINER_HOST`). apvm never runs `sudo`.
 
 **No text sends untrusted code to the system.** The messages below do not name `--no-container`. The CLI adds one sentence of its own, only if the code is trusted: `Or use --no-container: it builds on this machine, with your permissions`. E1 and E12 come before trust is known: they carry their own words. The core's texts name no CLI option, as Node.js shows them too.
 
@@ -132,7 +134,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 | E1 | `insideContainer` | `apvm runs inside a container, where it does not start another one: build here, without asking for a container` |
 | E2 | `noEngine` | `a container build needs Docker or Podman, and neither is installed (looked for 'docker' and 'podman' on PATH). Install one (Docker Desktop, OrbStack, Docker Engine, Podman) and try again`; one engine chosen: `the chosen container engine <engine> is not installed ('<engine>' is not on PATH): install it, or choose no engine` |
 | E3 | `notRunning` | `<engine> is installed but does not answer: <detail>` + `Start it (Docker Desktop, OrbStack or Colima: open or start it; Linux: sudo systemctl start docker; Podman on macOS or Windows: podman machine start) and try again` |
-| E4 | `noPermission` | `your user may not use Docker (no access to its socket): <detail>` + `Add yourself to the 'docker' group (sudo usermod -aG docker "$USER", then log in again; members of it can become root), or use rootless Docker or Podman` |
+| E4 | `noPermission` | `your user may not use Docker (no access to its socket): <detail>` + `Add yourself to the 'docker' group (sudo usermod -aG docker "$USER", then log in again; members of it can become root), or use rootless Docker or Podman` · macOS: `Docker Desktop, OrbStack and Colima serve the user who started them: start yours, or use Podman` · Windows: `Ask an administrator to add you to the 'docker-users' group, then log in again, or use Podman` |
 | E5 | `image` | `the build image could not be made (<engine>, PHP <v>): <detail>` + download limit: `Docker Hub limits downloads per network: try again later, or log in (<engine> login)`; network: `It needs the internet once, for docker.io, dl-cdn.alpinelinux.org and getcomposer.org`; certificate: `Your network replaces TLS certificates, which the container does not trust`; disk: as E8; else nothing |
 | E6 | `start` | `the container could not be started: <detail>` |
 | E8 | `diskFull` | before: `the engine's disk has <n> free (<path>), and the build needs <m>: free some space (<engine> system df shows what uses it)`; during: `the build was stopped: less than 1 GiB is free on the engine's disk` |
@@ -161,18 +163,26 @@ A leaf like `apvm-process`, its only `apvm-*` dependency (a test guards it). It 
 ```rust
 pub enum Php { V7_4, V8_0, … V8_5 }                        // P1.2: Display, ALL, digest(); Php::at_least(7, 2) -> Some(V7_4)
 pub fn inside_container() -> bool                           // P1.2, §3.6
-// engine.rs
-pub enum Kind { Docker, Podman }
+// engine.rs, error.rs, shown.rs, held.rs: P2.1
+pub enum Kind { Docker, Podman }                             // name(), Display, ALL
 pub enum Presence { Usable(Kind), Silent(Kind), Absent }
-pub async fn presence(wanted: Option<Kind>) -> Presence     // for advice: at most 1 s in all, never an error
-pub struct Engine { program: PathBuf, kind: Kind, context: Option<String> }
-impl Engine { pub async fn find(wanted: Option<Kind>) -> Result<Self>; }
-// held.rs: a container that lives as long as its stdin is held
+pub async fn presence(wanted: Option<Kind>, credentials: &[&str]) -> Presence // for advice: at most 1 s in all, never an error
+impl Engine {
+    pub async fn find(wanted: Option<Kind>, credentials: &[&str]) -> Result<Self>;
+    pub fn kind(&self) -> Kind;
+    pub fn context(&self) -> Option<&Shown>;                 // unless `default`
+    pub fn address(&self) -> Option<&Shown>;                 // `unix://…`, `ssh://…`, without the user
+    pub fn command(&self) -> tokio::process::Command;        // the only way to run its program
+}
+pub struct Shown;                                            // text of others, escaped: Shown::text (several lines), Shown::line (a name)
+pub fn escaped(raw: &str) -> String;                         // the same, of any length
+// a container that lives as long as its stdin is held
 impl Held {
-    pub async fn start(engine: &Engine, args: &[String], ready: &str, wait: Duration) -> Result<Self>; // until it prints `ready`
-    pub fn exec(&self, options: &[&str], command: &[&str]) -> tokio::process::Command;                 // from apvm_process::command
-    pub async fn ended(&mut self, wait: Duration) -> Option<(ExitStatus, String)>;                     // status, last line of stdout
-    pub async fn finish(self);                                                                         // closes stdin, waits at most 10 s
+    pub async fn start(engine: &Engine, purpose: &str, args: &[String], ready: &str, wait: Duration) -> Result<Self>; // until it prints `ready`
+    pub fn name(&self) -> &str;                              // apvm-<purpose>-<pid>-<8 random hex>
+    pub fn exec(&self, options: &[&str], command: &[&str]) -> tokio::process::Command;
+    pub async fn ended(&mut self, wait: Duration) -> Option<Exit>; // Exit { code: Option<i32>, last_line: Shown }
+    pub async fn finish(self);                               // closes stdin, waits at most 10 s
 }
 // image.rs
 impl Engine { pub async fn missing(&self, php: Php) -> Result<Option<Cost>>; }  // None: the image is there
@@ -189,11 +199,13 @@ impl Container {                                                                
 }
 ```
 
-**Every engine command** is made by one function: without `DOCKER_DEFAULT_PLATFORM` (often `linux/amd64` on Macs: a slow emulated build) and without the names core passes in (`CREDENTIAL_ENV_VARS`: GitHub, npm and Composer tokens; `SSH_AUTH_SOCK` stays only if the engine's address starts with `ssh://`); with `DOCKER_HOST`, `DOCKER_CONTEXT`. Only what Docker and Podman share: `ps`, `info`, `pull`, `image inspect|ls|rm|prune`, `run`, `exec`, `commit`, `rm`.
+`credentials` are the names core passes in (`CREDENTIAL_ENV_VARS`). `Held::start` itself gives `run` the options `-i --rm --pull=never --privileged=false --name … --label dev.apvm.container=1`; `args` is the rest.
 
-**Finding the engine:** `docker`, then `podman` on `PATH` (`which`); usable = `<engine> ps -q --filter label=dev.apvm.none` ends with 0 within 10 s. The first usable one wins; if none is, the error is about the first installed one. A configured engine is the only one tried. E4 = stderr has `permission denied` and `docker API`/`docker daemon socket`; other failures are E3. Never a socket path or API client of our own: the CLI knows contexts, Desktop, OrbStack, Colima, SSH and rootless setups.
+**Every engine command** is made by one function: without `DOCKER_DEFAULT_PLATFORM` (often `linux/amd64` on Macs: a slow emulated build) and without `credentials` (GitHub, npm and Composer tokens) and without `SSH_AUTH_SOCK`, which stays only if the engine's address starts with `ssh://` (Podman's is known from `CONTAINER_HOST` only); with `DOCKER_HOST`, `DOCKER_CONTEXT`. Only what Docker and Podman share: `ps`, `info`, `pull`, `image inspect|ls|rm|prune`, `run`, `exec`, `commit`, `rm`.
 
-**Its kind** comes from the program, not its name (F42): `<engine> --version`, stdout starts with `podman` → Podman, else Docker. It decides the options of `run`, the name in every text, and that only Docker is asked for a context (`docker context show`; Podman has none).
+**Finding the engine:** `docker`, then `podman` on `PATH` (`which`); usable = `<engine> ps -q --filter label=dev.apvm.none` ends with 0, all questions to an engine within 10 s. The first usable one wins; if none is, the error is about the first installed one. A configured engine is the only one tried. E4 = Docker's own words `permission denied while trying to connect to the docker …` (`API`, before 29 `daemon socket`); other failures are E3, also `permission denied` about another file, as the advice of E4 leads to a group as powerful as root. Never a socket path or API client of our own: the CLI knows contexts, Desktop, OrbStack, Colima, SSH and rootless setups.
+
+**Its kind** comes from the program, not its name (F42): `<engine> --version`, stdout starts with `podman` → Podman, with `Docker` → Docker, else what its name says. It decides the options of `run`, the name in every text, and that only Docker is asked for its context and address (F47; Podman has none).
 
 ### 3.3 Image
 
@@ -239,7 +251,7 @@ composer --version
 ```
 
 - The official PHP binary is taken out of its image with its own libraries and loader, so PHP 7.4 (from Alpine 3.16) runs beside a current Node on a current Alpine, and all versions share the base. `ldd` of musl takes one file at a time.
-- **Each step:** `pull -q <image@digest>` (Alpine and PHP only); `run -i --rm --pull=never --privileged=false --name apvm-image-<pid>-<8 random hex> --label dev.apvm.container=1 <image> sh -c 'echo up; read -r _'` (a `Held`); `exec` the script; `commit --change 'LABEL dev.apvm.image=<hash>' --change 'LABEL dev.apvm.container=' --change 'CMD ["sh"]' --change 'ENV HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= NO_PROXY= no_proxy= ALL_PROXY= all_proxy= FTP_PROXY= ftp_proxy='` (F35); close stdin. So a killed apvm leaves no container here either. The PHP tar goes through a temporary file of the host (24–40 MB).
+- **Each step:** `pull -q <image@digest>` (Alpine and PHP only); `run -i --rm --pull=never --privileged=false --name apvm-image-<pid>-<8 random hex> --label dev.apvm.container=1 <image> sh -c 'echo up; read -t 3600 -r _'` (a `Held`; the hour is for F48); `exec` the script; `commit --change 'LABEL dev.apvm.image=<hash>' --change 'LABEL dev.apvm.container=' --change 'CMD ["sh"]' --change 'ENV HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= NO_PROXY= no_proxy= ALL_PROXY= all_proxy= FTP_PROXY= ftp_proxy='` (F35); close stdin. So a killed apvm leaves no container here either. The PHP tar goes through a temporary file of the host (24–40 MB).
 - **Two apvm at once** may both make the image; the last one's tag stays (F33). If `run` fails after a good `pull`, both are done once more (F43: the other one's clean-up came between). No lock file.
 - `<hash>`: first 12 hex digits of SHA-256 over the three scripts, the commit options and the digests. A new apvm with other files makes a new image. Digests are the multi-arch index digests of Docker Hub.
 - **Cost, told before the first byte:** one table in `cost.rs`, in MB (10⁶), from F32 with a margin for the peak, download / peak / kept: base 56 / 290 / 168; PHP 7.4 34 / 300 / 37, 8.0 36 / 300 / 38, 8.1 41 / 320 / 48, 8.2 43 / 380 / 50, 8.3 45 / 380 / 52, 8.4 49 / 410 / 54, 8.5 52 / 490 / 63. With both missing: download and kept add up, peak = max(base peak, base kept + PHP peak). Shown rounded up to 10 MB. One table for amd64 and arm64, as they hardly differ; Podman needs less. CI measures it (P6.1).
@@ -276,8 +288,8 @@ done
 ```
 
 - **What it protects, to be said truthfully everywhere** (README, skill, npm README). A script cannot read this machine's files, environment, keys, apvm's token and cache. It can: read the sources it was given; send them out; reach the internet, the local network, other containers and services on this machine (their open ports; with OrbStack also those for `127.0.0.1` only; on a cloud server probably its metadata service); put anything into the zip. **From the engine's own settings** it also gets proxy addresses, maybe with a password, and, with Podman, folders named under `volumes` in `containers.conf` (F36).
-- **Three layers against leftovers:** the pipe (F13); the deadline (build limit + 60 s, without a limit 24 h) for a remote engine whose connection dies unnoticed; at the next container build and in `container clean`, `rm -f -v` of apvm-labelled containers with status `exited` or `dead` (`-v`: F19).
-- **Cancel:** the `run` client and each `exec` client start through `apvm_process::spawn`, so a dropped future, `ProcessScope::kill_all` and a killed apvm all close the pipe. No clean-up command has to run.
+- **Three layers against leftovers:** the pipe (F13); the deadline (build limit + 60 s, without a limit 24 h) for a remote engine whose connection dies unnoticed, and for a container that missed the end of stdin (F48); at the next container build and in `container clean`, `rm -f -v` of apvm-labelled containers with status `exited` or `dead`, and of those `created` or `initialized` more than an hour ago (F48: the engine's program was killed while one starts, by a hanging engine's time limit or by others; younger ones may be another apvm's) (`-v`: F19).
+- **Cancel:** the clients start through `apvm_process::spawn`; a dropped future kills them, which ends a running container. No clean-up command has to run. **While a container starts, its `run` is not stopped** (F48): it has a process group of its own (Ctrl-C) and is in no `ProcessScope` (`process.exit()`), so that the end of apvm only closes its stdin. A start that is given up goes on in a blocking task, which waits until the container runs, closes stdin and waits for the end, 60 s at most; the CLI's exit waits 2 s for it. A start that takes too long gets 10 s more and is then killed. What cannot be solved, as nobody is left to act: apvm ends in that moment and the engine hangs (the client stays until the engine answers or stops), or Docker misses the end of stdin (the deadline above ends it).
 - **Step limit:** dropping the `exec` client does not stop the process inside; the build then ends and the container with it.
 - **Limits are for accidents:** memory 4 GiB without swap and 2 048 processes are real limits. Disk is not: engines have none for a volume, so a hostile script can fill the engine's disk for some seconds (F38) until process 1 sees it; then all of it is deleted. The docs say so.
 
@@ -437,11 +449,14 @@ Order, at most three workers:
 ### P1.3 — Warning about the system's PHP · done, in audit · ∥ P1.1, P1.2
 - What later phases build on: `core/src/build/php.rs` (`PhpVersion`, `PhpDiffers::between(used, lowest, pinned)`, `lowest_php`, `pinned_php`), `BuildRunner::used_php()`, `Builder::main_file`; `tell_system` in `core/src/commands/checked_out.rs` reports `BuildEvent::SystemBuild` if the request has `check_php`; the CLI's sentences are in `commands/build/advice.rs` (text, `php_differs`, run log); napi's `JsBuildEvent::of` drops the event. Test stand-ins for `composer` and `php`: `core/src/build/stand_ins.rs`, `use_other_php` in `cli/tests/cli_json/build.rs`.
 
-### P2.1 — Finding an engine, holding a container · M · medium · Depends: P1.2 · ∥ P3.1, P3.2
-- `container/src/{engine.rs,error.rs,held.rs}`, `container/{Cargo.toml,src/lib.rs}`, `tests/support/fake-engine`. §3.2; `error.rs` with **all** variants of §2.4, E1–E12, and their exact texts (a plugin is only a name in them), so that no later phase edits it; the one function that makes engine commands; `presence()`; the kind (F42); `Held`, which both the image's making and the build container use. `lib.rs` also declares `pub mod image; pub mod run;`, two files with their module comment only, so that P2.2 and P2.3 do not meet there. All modules are `pub`: nothing is dead code before core uses it.
-- Random part of names: the standard library's randomly keyed hasher, as `random_u64` in `sites/src/remote/script.rs`.
-- Tests with the lab's real messages: `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`; `failed to connect to the docker API at unix:///x.sock; check if the path is correct and if the daemon is running: …`; `Cannot connect to the Docker daemon at tcp://127.0.0.1:1. Is the docker daemon running?`; Docker down and Podman up; wanted engine missing; `docker` that prints `podman version 5.4.2` is Podman and gets no `context` call; engine that hangs (10 s; `presence` 1 s for both engines together; moved clock); `GITHUB_TOKEN` and `SSH_AUTH_SOCK` not in the engine's environment, the latter there for `ssh://`. `Held`: ready, never ready, ends before it is ready, dropped closes stdin, `finish` waits at most 10 s.
-- Done: every text of §2.4 is asserted word for word.
+### P2.1 — Finding an engine, holding a container · done · ∥ P3.1, P3.2
+§3.2 has what it offers, the code's documentation the rest. For later phases:
+- **Every text of §2.4 is in `container/src/error.rs`** (E5's line for a full disk: `Free some space (<engine> system df shows what uses it)`), with `reason()`, `code()` and `engine()`. What others say goes in as `Shown`, which escapes it: `<step>`, `<plugin>`, `<path>`, `<why>` too. P2.2 chooses the `ImageCause`. P3.3 can use `escaped()` for a step's output.
+- `image.rs` and `run.rs` are declared and empty.
+- **Fake engine:** `tests/support/fake-engine` tells how it works; in Rust `apvm_container::test_support::FakeEngine` (feature `test-support`).
+- **Real engine:** `container/tests/engine_e2e.rs`, for P6.1 too.
+- A remote engine set with `DOCKER_HOST` has no context name (F47): P3.3's phase text should tell `address()`, which has no user in it, or the sources go there unsaid.
+- **Every command given to `Held::start` ends by itself after some time** (F48), as the keeper does at its deadline.
 
 ### P2.2 — The image · M · medium · Depends: P2.1 · ∥ P2.3
 - `container/src/{image.rs,cost.rs,recipe/{base,php-out,php-in}.sh}`, `container/Cargo.toml` (`sha2`, `rustix`, `tempfile`). §3.3, E5, E8 before. Classify the reason: `429`, `toomanyrequests`, `rate limit` → download limit; `no space left on device` → disk; `x509`, `certificate` → certificate; `failed to do request`, `dial tcp`, `i/o timeout`, `no such host`, `Could not resolve host`, `temporary error` → network. First match in this order.
@@ -456,7 +471,7 @@ Order, at most three workers:
 
 ### P2.4 — `apvm container` · S · easy · Depends: P2.2, P2.3, P3.1 · ∥ P3.3, P4.1
 - `container/src/upkeep.rs` (`status`, `clean`), `container/src/lib.rs`, `cli/src/commands/container.rs`, `cli/src/commands/container/json.rs`, `main.rs`, `uninstall.rs`. JSON of `status`: `{"container": {"inside": bool, "engine": "docker"|null, "context": …, "problem": {"reason", "message"}|null, "images": [{"tag", "php": "7.4"|null, "bytes", "created", "current": bool}], "bytes": n}}`. An image's `bytes`: `image inspect`'s `.Size` for the base, minus the base's for a PHP image (that number includes the base; F31's engines agree with `du`). Never makes an image; exit 0 also without an engine.
-- `clean` removes only what carries apvm's labels and no running container, PHP images before the base (F44), containers with `rm -f -v`; then the pinned digests by §3.3's rule. `apvm uninstall` adds a line when `status` finds images: `Build images stay in <engine>: remove them first with 'apvm container clean'`.
+- `clean` removes only what carries apvm's labels and no running container (nor one that is just starting, §3.4), PHP images before the base (F44), containers with `rm -f -v`; then the pinned digests by §3.3's rule. `apvm uninstall` adds a line when `status` finds images: `Build images stay in <engine>: remove them first with 'apvm container clean'`.
 - Before P5.1 nothing else makes such images: the help says `Show or remove the images apvm makes for builds in a container`, and no option of a build is named yet.
 - Tests: images of three hashes, a running container kept, an interrupted making (digest only) removed, dry run, engine down, JSON.
 

@@ -9,7 +9,26 @@ license = "MIT"
 # Of apvm's crates it may depend on apvm-process only: apvm-core builds on
 # this crate, never the reverse. A unit test enforces it.
 [dependencies]
+# Every engine command starts here, so a cancelled or timed-out call kills its
+# whole tree and joins the caller's ProcessScope
+apvm-process = { workspace = true }
+# Pipes and time limits of the engine's commands
+tokio = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+
+# `docker` and `podman` on `PATH`
+which = { workspace = true }
+
+[features]
+# The fake engine for other crates' tests (`test_support`); never enabled in
+# release builds.
+test-support = []
 
 [dev-dependencies]
-# A file system root with the files a container has
+# A clock tests can move while a process runs, and checks that it is gone
+apvm-process = { workspace = true, features = ["test-support"] }
+# Folders for the fake engine, and a file system root with the files a
+# container has
 tempfile = { workspace = true }
