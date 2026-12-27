@@ -548,6 +548,69 @@ mod tests {
         assert!(!contents.contains("latest_version"));
     }
 
+    /// The state read from a file whose `last_check` is `last_check`, a JSON
+    /// value as text, next to a valid `latest_version`.
+    fn load_with_last_check(last_check: &str) -> UpdateState {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-check.json");
+        let text = format!(r#"{{"last_check": {last_check}, "latest_version": "3.8.0"}}"#);
+        std::fs::write(&path, text).unwrap();
+        load_state(&path)
+    }
+
+    // Other versions of apvm read and write the same file. How a time with
+    // trailing zeros in its fraction is written is no contract, so only its
+    // reading is pinned.
+
+    #[test]
+    fn a_state_file_is_written_back_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-check.json");
+        for time in ["2026-12-27T08:14:00.123456789Z", "2026-12-27T08:14:00Z"] {
+            let text =
+                format!("{{\n  \"last_check\": \"{time}\",\n  \"latest_version\": \"3.8.0\"\n}}");
+            std::fs::write(&path, &text).unwrap();
+            let state = load_state(&path);
+            std::fs::remove_file(&path).unwrap();
+            save_state(&path, &state).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_an_instant_loads_as_that_instant() {
+        let whole = load_with_last_check(r#""2026-12-27T08:14:00Z""#);
+        assert_eq!(
+            serde_json::to_value(&whole).unwrap(),
+            serde_json::json!({"last_check": "2026-12-27T08:14:00Z", "latest_version": "3.8.0"})
+        );
+        assert_eq!(
+            load_with_last_check(r#""2026-12-27T10:14:00+02:00""#),
+            whole
+        );
+
+        let fraction = load_with_last_check(r#""2026-12-27T08:14:00.120Z""#);
+        assert!(fraction.last_check.is_some());
+        assert_eq!(
+            load_with_last_check(r#""2026-12-27T08:14:00.12Z""#),
+            fraction
+        );
+        // The fraction counts, and at its place.
+        for other in ["00Z", "00.012Z"] {
+            let other = load_with_last_check(&format!(r#""2026-12-27T08:14:{other}""#));
+            assert!(other.last_check.is_some());
+            assert_ne!(other, fraction);
+        }
+    }
+
+    #[test]
+    fn a_last_check_that_is_no_instant_loads_as_the_default_state() {
+        for last_check in [r#""2026-12-27T08:14:00""#, r#""""#, "1798359240"] {
+            let state = load_with_last_check(last_check);
+            assert_eq!(state, UpdateState::default(), "{last_check}");
+        }
+    }
+
     // ── record_check ─────────────────────────────────────────────────────
 
     #[test]
