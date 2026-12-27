@@ -299,7 +299,9 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///   commit; retried with an approval of its current commit); their
 ///   `err.code` is their own name where [`core_error_code`] applies
 /// - `Config`, `License`, `ReleaseNotFound`, `NoMatchingReleaseAssets`,
-///   `ReleasesNotAvailable` → `InvalidArg`
+///   `ReleasesNotAvailable` → `InvalidArg`; a `License` error without a code
+///   (the license file is locked or cannot be read or written) →
+///   `GenericFailure`
 /// - `GitHub`, `Git`, `RefNotFound`, `Build`, `Project` → `GenericFailure`
 /// - `BuildTimedOut` → `GenericFailure`; its `err.code` is its own name where
 ///   [`core_error_code`] applies
@@ -348,6 +350,8 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         apvm_core::Error::SourceRepoNotTrusted { .. }
         | apvm_core::Error::SourceRepoApprovalStale { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
+        // Without a code: the license file is locked or an I/O error.
+        apvm_core::Error::License(inner) if inner.code().is_none() => Status::GenericFailure,
         apvm_core::Error::License(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
@@ -1199,6 +1203,11 @@ mod tests {
     /// (`GitHub` and `Json` wrap foreign error types this crate cannot build.)
     fn environment_errors() -> Vec<apvm_core::Error> {
         vec![
+            apvm_core::LicenseError::Locked {
+                path: PathBuf::from("licenses.json"),
+                waited: std::time::Duration::from_secs(10),
+            }
+            .into(),
             apvm_core::Error::Git("clone failed".to_string()),
             apvm_core::Error::RefNotFound("Branch 'x' not found".to_string()),
             apvm_core::Error::Build("step failed".to_string()),

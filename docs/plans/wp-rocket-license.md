@@ -86,7 +86,7 @@ Status: **planned** for **3.8.0** ([issue #1](https://github.com/wp-media/automa
 - Windows has no `0600`: the file is as private as your profile folder, like `config.json` with the token.
 - The key stays in memory until apvm exits; no wiping.
 
-**Leftovers after a kill or Ctrl-C** (all readable only by you): `.apvm-licensed-*.tmp` in the output directory (a window of milliseconds, the key goes in last; D15 covers it); an `apvm-license-*` folder in the temporary directory, **without a key**, which no sweep removes; the private `apvm-deploy-*` folder of `wp install`, removed by a later install after 24 h; the staging folder on the site, the same. These are today's rules (`deploy/private_dir.rs`, `sites/src/remote/staging.rs`).
+**Leftovers after a kill or Ctrl-C** (all readable only by you): `.licenses.json.*.tmp` next to `licenses.json`, with keys, until the next `license add` or `license remove` that finds its license; `.apvm-licensed-*.tmp` in the output directory (a window of milliseconds, the key goes in last; D15 covers it); an `apvm-license-*` folder in the temporary directory, **without a key**, which no sweep removes; the private `apvm-deploy-*` folder of `wp install`, removed by a later install after 24 h; the staging folder on the site, the same. These are today's rules (`deploy/private_dir.rs`, `sites/src/remote/staging.rs`).
 
 ## 4. Phases
 
@@ -246,10 +246,12 @@ pub struct LicenseStore { path: PathBuf }
 impl LicenseStore {
     pub fn new(path: impl Into<PathBuf>) -> Self;
     pub fn path(&self) -> &Path;
-    pub fn list(&self) -> Result<Vec<License>>;     // sorted by name; missing file: empty
-    pub fn get(&self, name: &str) -> Result<License>;
-    pub fn add(&self, license: License, replace: bool) -> Result<bool>; // true: replaced one
-    pub fn remove(&self, name: &str) -> Result<License>;
+    // Every error is a LicenseError.
+    pub fn list(&self) -> Result<Vec<License>, _>;  // sorted by name; missing file: empty
+    pub fn get(&self, name: &str) -> Result<License, _>;
+    pub fn check_writable(&self) -> Result<(), _>;  // creates nothing; for P4A, before it asks
+    pub fn add(&self, license: License, replace: bool) -> Result<bool, _>; // true: replaced one
+    pub fn remove(&self, name: &str) -> Result<License, _>;
 }
 ```
 
@@ -257,11 +259,12 @@ File: `{"version": 1, "licenses": [{"name": "reseller", "email": "qa@example.tes
 
 Opening, locking and replacing are P1B's. The store adds only:
 
-- **Read:** `private_file::open`; on the open file check the mode (Unix: any bit of `0o077` → refused), then read at most 1 MiB. A leading BOM is accepted. Every entry goes through `License::new`; names must be unique. No lock: a save is one rename.
-- **Write (`add`, `remove`):** `check_target`; `FileLock::acquire(…, LOCK_WAIT)`; load; change; `replace`. Its closure, **before it writes the key**, refuses when the new file's mode is not private (a file system without modes) or its owner is not the old file's (`config_io::ensure_same_owner`, made `pub(crate)`: `sudo apvm` must not lock you out). A failure leaves the old file whole. The lock is never held while a user is asked something.
-- Removing the last license deletes the file.
+- **Read:** `private_file::open`; on the open file check the mode (Unix: any bit of `0o077` → refused) and the owner (another user's → refused, but root may read it: a host's `~/.apvm` in a container), then read at most 1 MiB. An empty file is not valid. A leading BOM is accepted. Every entry goes through `License::new`; names must be unique. No lock: a save is one rename.
+- **Write (`add`, `remove`):** `check_writable`: `check_target`, and the file must be valid and one's own, root included; without one, root is refused when the nearest existing folder is another user's (`sudo apvm` must not lock you out, not even with its lock file). Then `FileLock::acquire(…, LOCK_WAIT)`; load; delete leftovers; change; `replace`. Its closure, **before it writes the key**, refuses when the new file is not private or not one's own (a file system without modes). A failure leaves the old file whole. The lock is never held while a user is asked something.
+- **Leftovers:** a killed write leaves `.licenses.json.<pid>.<n>.tmp`, key included. The next change deletes such files under the lock (`private_file::remove_leftovers`; the inventory does not use it).
+- Removing the last license deletes the file (`private_file::remove`); the lock file stays.
 
-New `LicenseError` variants. `LicenseError::code()`, as `DeployError` has: `invalid_input`, but for `Locked` and `Io` the fallback of the command (`build_failed` in a build; napi: `GenericFailure`).
+New `LicenseError` variants. `LicenseError::code() -> Option<&'static str>`: `invalid_input`, but for `Locked` and `Io` `None`, for the fallback of the command (`build_failed` in a build; napi: `GenericFailure`).
 
 | Variant | Message |
 |---|---|
@@ -271,7 +274,7 @@ New `LicenseError` variants. `LicenseError::code()`, as `DeployError` has: `inva
 | `Locked { path, waited }` | `license file '{path}' is locked: another apvm held it for 10 s` |
 | `Io { context, path, source }` | `{context} '{path}': {source}`, e.g. `cannot read the license file '…': …` |
 
-Reasons: `is a symbolic link, which apvm does not follow` · `is not a regular file` · `can be read by other users (mode 0644): run chmod 600 on it` · `is larger than 1 MiB` · `was written by a newer apvm (version 2): update apvm` · `is not valid (line 3, column 14): fix it, or delete it and add the licenses again` · `is not valid (licenses[1].key): …` · `cannot be made private on this file system`. **Never pass on serde's message:** it quotes values, a key included.
+Reasons: `is a symbolic link, which apvm does not follow` · `is not a regular file` · `can be read by other users (mode 0644): run chmod 600 on it, or, if that has no effect, point APVM_LICENSES at a file on another file system` (`used` instead of `read` for a mode such as 0620) · `belongs to another user: run apvm as that user, or point APVM_LICENSES at another file` · `cannot be created: the folder '…' belongs to another user; run apvm as that user, or point APVM_LICENSES at a file elsewhere` · `is larger than 1 MiB` · `would be larger than 1 MiB` · `was written by a newer apvm (version 2): update apvm` (no number from 1000 on: it may be a key) · `is not valid (line 3, column 14): fix it, or delete it and add the licenses again` · `is not valid (licenses[1].key): …` · `cannot be made private on this file system: point APVM_LICENSES at a file on another one`. **Never pass on serde's message:** it quotes values, a key included.
 
 **Tests** (temp folders): round trip; missing and empty file; replace; duplicate; remove, last one; names listed in order. Mode `0600` after each write, and under umask 0; modes `0644`, `0640`, `0604` refused. Link, dangling link, directory, socket, link as lock file: refused with the store's own message. Each broken file: its message holds no part of the key (also for a key in the wrong field, a wrong type, an unknown field, UTF-16). `NotFound` for `fakekey1`, with and without stored licenses: neither `Display` nor `Debug` holds it. Newer version. Eight threads and two processes adding different licenses: all are there. A failed write keeps the old file and leaves no temp file. `env_override` unset, empty, set (pure helper, as in the inventory).
 
@@ -387,7 +390,7 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
 
 **Help of `<NAME>`** (`add`): `A name of your own choice for this license, such as 'reseller': --license takes it later. It only tells your licenses apart; it is not a type of license`. Of `license` itself: what is stored, where, and that the key is never shown. No value parser on any `<NAME>`: clap would quote the value; `License::new` and the store check it.
 
-**Asking** (`prompt.rs`): `hidden_line(prompt) -> io::Result<Option<String>>`: `None` unless stdin **and** stderr are terminals; else write the prompt to stderr and read. Unix: `Term::stderr().read_secure_line()`. **Windows:** `read_secure_line` of 0.16.8 (locked) ignores Backspace (it waits for `Key::Char('\x08')`, but the key arrives as `Key::Backspace`), so read `Term::read_key()`, which shows nothing there, in a loop of our own: `fn edit_hidden(next: impl FnMut() -> io::Result<Key>) -> io::Result<String>` (`Enter` ends, `Backspace` removes the last character, `Char` adds, the rest is ignored), then end the line. Compiled for `any(windows, test)`, so its tests run everywhere. Check both terminals first: without one, `console` returns an empty string or `Key::Unknown` forever. Order: check the name (`License::check_name`) and that it may be written (exists without `--replace`), then email (`License::check_email`), then key; the store checks again under its lock.
+**Asking** (`prompt.rs`): `hidden_line(prompt) -> io::Result<Option<String>>`: `None` unless stdin **and** stderr are terminals; else write the prompt to stderr and read. Unix: `Term::stderr().read_secure_line()`. **Windows:** `read_secure_line` of 0.16.8 (locked) ignores Backspace (it waits for `Key::Char('\x08')`, but the key arrives as `Key::Backspace`), so read `Term::read_key()`, which shows nothing there, in a loop of our own: `fn edit_hidden(next: impl FnMut() -> io::Result<Key>) -> io::Result<String>` (`Enter` ends, `Backspace` removes the last character, `Char` adds, the rest is ignored), then end the line. Compiled for `any(windows, test)`, so its tests run everywhere. Check both terminals first: without one, `console` returns an empty string or `Key::Unknown` forever. Order: check the name (`License::check_name`), that a change is possible (`LicenseStore::check_writable`) and that the name is free (or `--replace`), then email (`License::check_email`), then key; the store checks again under its lock.
 
 - **Email:** `--email`, else asked (`License email: `, shown); no terminal: refused, naming `--email`.
 - **Key:** terminal: `License key (not shown): `, whether or not `--key-stdin` is given. Pipe with `--key-stdin`: read at most 1 KiB; one line, its line end and surrounding spaces dropped; empty, a second non-empty line, or not UTF-8 → refused without quoting. Pipe without the flag: `the license key can't be asked for: stdin and stderr are not terminals; pass --key-stdin and pipe the key`. An empty answer at the prompt: `InvalidKey`.

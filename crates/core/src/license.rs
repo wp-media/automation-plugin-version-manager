@@ -1,6 +1,8 @@
 //! WP Rocket licenses: a validated name, email and key, and the file a
 //! plugin carries them in.
 //!
+//! [`LicenseStore`] keeps licenses in a file.
+//!
 //! The key is a secret. [`License`] has no `Display` and no `Serialize`, its
 //! `Debug` (and [`LicenseFile`]'s) hides the key, and no [`LicenseError`]
 //! repeats a refused value: it may be a key typed in the wrong place.
@@ -21,10 +23,18 @@ pub(crate) mod embed;
     expect(dead_code, reason = "called once licensed zips are written")
 )]
 pub(crate) mod names;
+mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub use store::{LICENSES_ENV, LICENSES_FILE_NAME, LicenseStore, env_override};
+
+use store::shown;
 
 /// What `Debug` shows instead of a secret.
 const HIDDEN: &str = "***";
@@ -158,8 +168,9 @@ impl fmt::Debug for LicenseFile {
     }
 }
 
-/// Why a license is refused. The refused name, email or key is never
-/// repeated: it may be a key typed in the wrong place.
+/// Why a license is refused, or the stored ones cannot be used. A refused
+/// name, email or key is never repeated: it may be a key typed in the wrong
+/// place. Nor is anything a broken license file holds.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LicenseError {
@@ -192,6 +203,77 @@ pub enum LicenseError {
         /// The registered project's name.
         project: String,
     },
+
+    /// No stored license has the name asked for.
+    #[error("no license has that name ({})", stored_text(known))]
+    NotFound {
+        /// The names there are, sorted.
+        known: Vec<String>,
+    },
+
+    /// A license of this name is stored already.
+    #[error("a license named '{name}' exists already")]
+    Exists {
+        /// The name, which is a valid one.
+        name: String,
+    },
+
+    /// The license file, or its lock file, is refused as it is.
+    #[error("license file '{}' {reason}", shown(path))]
+    File {
+        /// The refused file.
+        path: PathBuf,
+        /// What is wrong, following the path. Never quotes the content.
+        reason: String,
+    },
+
+    /// Another apvm held the license file's lock for the whole wait.
+    #[error("license file '{}' is locked: another apvm held it for {} s", shown(path), waited.as_secs())]
+    Locked {
+        /// The license file.
+        path: PathBuf,
+        /// How long apvm waited.
+        waited: Duration,
+    },
+
+    /// The license file, its lock file or its folder could not be read,
+    /// written or created, or the path names no file.
+    #[error("{context} '{}': {source}", shown(path))]
+    Io {
+        /// What was being done, e.g. `cannot read the license file`.
+        context: &'static str,
+        /// The file or folder.
+        path: PathBuf,
+        /// The system's error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl LicenseError {
+    /// The stable code: `invalid_input` for what the user fixes in the
+    /// arguments or the license file.
+    ///
+    /// # Returns
+    ///
+    /// `None` for [`Locked`](Self::Locked) and [`Io`](Self::Io), which have
+    /// no code of their own: the caller uses its fallback (`build_failed` in
+    /// a build).
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Locked { .. } | Self::Io { .. } => None,
+            _ => Some(apvm_sites::Code::InvalidInput.as_str()),
+        }
+    }
+}
+
+/// What [`LicenseError::NotFound`] says about the `known` names.
+fn stored_text(known: &[String]) -> String {
+    if known.is_empty() {
+        "none is stored; add one with 'apvm license add'".to_string()
+    } else {
+        format!("stored: {}", known.join(", "))
+    }
 }
 
 /// Whether `name` is a license name: the same shape as an inventory id.
