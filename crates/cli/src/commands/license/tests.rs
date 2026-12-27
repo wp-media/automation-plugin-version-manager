@@ -11,6 +11,7 @@ use super::*;
 use crate::commands::inventory::Recorder;
 use crate::commands::json::finish;
 
+mod default;
 mod edit;
 
 const EMAIL: &str = "qa@example.test";
@@ -399,6 +400,7 @@ fn an_empty_list_says_how_to_add_one() {
             "schema": 1,
             "file": home.file().display().to_string(),
             "licenses": [],
+            "default": null,
             "notices": [{"kind": "hint", "message": hint}],
         })
     );
@@ -412,8 +414,8 @@ fn show_has_all_of_one_license_but_its_key() {
     assert_eq!(
         home.text("show reseller", none, None),
         format!(
-            "License 'reseller'\n  email  qa@example.test\n  key    stored, never shown\n  \
-             file   {file}\n"
+            "License 'reseller'\n  email    qa@example.test\n  key      stored, never shown\n  \
+             default  no\n  file     {file}\n"
         )
     );
     assert_eq!(
@@ -422,6 +424,7 @@ fn show_has_all_of_one_license_but_its_key() {
             "schema": 1,
             "file": file,
             "license": {"name": "reseller", "email": EMAIL},
+            "default": false,
         })
     );
     assert!(none.asked.is_empty());
@@ -507,7 +510,7 @@ fn remove_ignores_what_happens_to_other_licenses_during_the_question() {
         let other = License::new("agency", EMAIL, "fakekey2").expect("valid");
         store.add(other, false).expect("added");
     });
-    assert!(matches!(outcome, Ok(Outcome::Removed(_))));
+    assert!(matches!(outcome, Ok(Outcome::Removed { .. })));
     let stored = LicenseStore::new(home.file()).list().expect("readable");
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].name(), "agency");
@@ -516,7 +519,7 @@ fn remove_ignores_what_happens_to_other_licenses_during_the_question() {
 #[test]
 fn remove_with_yes_asks_nothing() {
     let run = Home::with_one().run("remove reseller -y", &mut Script::default(), None);
-    assert!(matches!(run.outcome, Ok(Outcome::Removed(_))));
+    assert!(matches!(run.outcome, Ok(Outcome::Removed { .. })));
     assert!(run.questions.is_empty());
 }
 
@@ -564,6 +567,7 @@ fn each_document_has_the_name_and_email_and_no_key() {
             "schema": 1,
             "file": home.file().display().to_string(),
             "licenses": [shown],
+            "default": null,
         })
     );
     let (declined, told) = home.document("remove reseller", none, Some(false));
@@ -574,6 +578,6 @@ fn each_document_has_the_name_and_email_and_no_key() {
     assert_eq!(told, "Aborted. Nothing changed.\n");
     assert_eq!(
         home.document("remove reseller", none, Some(true)).0,
-        json!({"schema": 1, "removed": shown})
+        json!({"schema": 1, "removed": shown, "was_default": false})
     );
 }

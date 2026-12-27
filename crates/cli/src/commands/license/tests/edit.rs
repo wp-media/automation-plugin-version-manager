@@ -6,16 +6,16 @@ use super::*;
 
 /// What [`Input`] answers while another apvm changes the licenses: the key is
 /// typed after `change`.
-struct Meanwhile<'a> {
+pub(super) struct Meanwhile<'a> {
     /// The license file.
-    store: LicenseStore,
+    pub(super) store: LicenseStore,
     /// What the other apvm does.
-    change: Change<'a>,
+    pub(super) change: Change<'a>,
 }
 
 impl Input for Meanwhile<'_> {
     fn ask_email(&mut self) -> io::Result<Option<String>> {
-        panic!("`edit` never asks for the email");
+        panic!("the email is given, or not needed");
     }
 
     fn ask_key(&mut self) -> io::Result<Option<String>> {
@@ -308,6 +308,7 @@ fn each_document_says_what_changed_and_has_no_key() {
             "schema": 1,
             "license": {"name": "shop", "email": EMAIL},
             "changed": ["name", "key"],
+            "default": false,
         })
     );
     assert_eq!(
@@ -316,6 +317,7 @@ fn each_document_says_what_changed_and_has_no_key() {
             "schema": 1,
             "license": {"name": "shop", "email": EMAIL},
             "changed": [],
+            "default": false,
         })
     );
     // No hint: `--replace`, the remedy of `add`, does not exist here.

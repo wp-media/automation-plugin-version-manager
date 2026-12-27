@@ -335,6 +335,28 @@ fn apvm_licenses_names_another_file_unless_it_is_empty() {
     assert!(default.exists());
 }
 
+#[test]
+fn the_default_is_a_private_file_beside_the_licenses_wherever_these_are() {
+    let sandbox = Sandbox::new();
+    let other = sandbox.scratch().join("other/l.json");
+    let env = [("APVM_LICENSES", other.as_os_str())];
+    assert_exit(&run_with(&sandbox, ADD, KEY, &env), 0);
+    let set = "license default reseller";
+    assert_exit(&run_with(&sandbox, set, "", &env), 0);
+    let file = other.with_file_name("l.json.default");
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(content(&file), json!({"version": 1, "name": "reseller"}));
+
+    let elsewhere = run(&sandbox, "license default --json", "");
+    assert_exit(&elsewhere, 0);
+    assert_eq!(document(&elsewhere)["default"], Value::Null);
+    let there = run_with(&sandbox, "license default", "", &env);
+    assert_eq!(
+        stdout(&there),
+        "Default license: 'reseller' (qa@example.test)\n"
+    );
+}
+
 /// Every command, refused before it asks anything, with `expected` in its
 /// message; the file stays as it is.
 #[track_caller]
@@ -347,6 +369,7 @@ fn assert_all_refuse(sandbox: &Sandbox, expected: &str) {
         "license list",
         "license show reseller",
         "license remove reseller -y",
+        "license default reseller",
     ] {
         let out = run(sandbox, line, KEY);
         assert_exit(&out, 1);
@@ -408,8 +431,12 @@ fn a_key_typed_in_the_wrong_place_is_repeated_nowhere() {
         ("license edit reseller --key fakekey1", 2),
         ("license edit reseller --new-key=fakekey1", 2),
         ("license show reseller fakekey1", 2),
+        ("license default reseller fakekey1", 2),
+        ("license default fakekey1 --unset", 2),
+        ("license default --unset=fakekey1", 2),
         // As the name (alone, and with more), the new name, or the email.
         ("license show fakekey1", 1),
+        ("license default fakekey1", 1),
         ("license edit fakekey1 --key-stdin", 1),
         ("license edit reseller --name fakekey1 --key-stdin", 1),
         ("license edit reseller --name FAKEKEY1", 1),

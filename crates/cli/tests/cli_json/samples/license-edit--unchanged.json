@@ -4,5 +4,6 @@
     "name": "reseller",
     "email": "qa@example.test"
   },
-  "changed": []
+  "changed": [],
+  "default": false
 }

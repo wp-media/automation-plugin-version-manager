@@ -144,6 +144,7 @@ The key is absent when there are none.
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
 | `default_license_not_used` | `build`, `wp install` | a default license is set, but not used: never with `--json`, nor for installs. The zip has no license; `--license <NAME>` puts one into it, `--no-license` silences this |
+| `default_license_unusable` | `license add`, `edit`, `list`, `show`, `remove` | the default license can't be used, and why; or this change dropped one that was not stored any more |
 | `reference` | `build`, `wp install` | the text's `Reference:` line without its label (`PR #12 (branch: x) @ a1b2c3d`), when the reference was resolved but no build finished |
 | `unknown_token_prefix` | `config set` | the token does not look like a GitHub token (it is saved) |
 | `config_exposed` | `config set`, `unset` | other users may read the file that holds the token |
@@ -270,15 +271,22 @@ in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 
 ```text
 license add     {license: {name, email}, replaced: bool}
-license edit    {license: {name, email}, changed: ["name"|"email"|"key"]}
-license list    {file, licenses: [{name, email}]}
-license show    {file, license: {name, email}}
-license remove  {removed: {name, email}}
+license edit    {license: {name, email}, changed: ["name"|"email"|"key"], default: bool|null}
+license list    {file, licenses: [{name, email}], default: name|null}
+license show    {file, license: {name, email}, default: bool|null}
+license remove  {removed: {name, email}, was_default: bool|null}
+license default                    {default: {name, email}|null}
+license default <NAME> | --unset   {default: {name, email}|null, changed: bool}
 ```
 
 `replaced`: it took the place of one of the same name. `edit` has the license as it is
 now; `changed` is in this order, `[]` when nothing was new and nothing was written.
 `licenses` is sorted by name; when it is empty, `file` need not exist. No field tells the key.
+`default` of `edit` and `show`, and `was_default`: whether it is, or was, the default
+license; `null` when that can't be told, which a `default_license_unusable` notice explains.
+`list` has the default's name; `null` for none, or with that notice. `license default`:
+`null` for none (exit 0, with a `hint` how to set one), `invalid_input` for one that can't
+be used; `changed` is `false` when all was so already. After a set, a `hint` says where it counts.
 `license edit` and `license remove` fail with `inventory_changed` when the license was
 changed or removed during the question: run it again.
 

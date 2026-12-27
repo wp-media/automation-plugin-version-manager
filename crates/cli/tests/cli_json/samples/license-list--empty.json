@@ -2,6 +2,7 @@
   "schema": 1,
   "file": "<SCRATCH>/licenses.json",
   "licenses": [],
+  "default": null,
   "notices": [
     {
       "kind": "hint",

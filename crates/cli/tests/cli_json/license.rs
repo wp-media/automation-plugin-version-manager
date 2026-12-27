@@ -1,9 +1,10 @@
 //! Samples of `license`. `tests/cli_license.rs` has what a terminal is
 //! needed for.
 
+use std::fs;
 use std::path::Path;
 
-use crate::common::key::KEY;
+use crate::common::key::{KEY, default_file, set_default};
 use crate::common::{APVM, assert_exit};
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::Scene;
@@ -71,6 +72,14 @@ pub const ROWS: &[Row] = &[
                 case: "empty",
                 ..sample(Scene::bare, &[])
             },
+            Sample {
+                case: "default",
+                ..sample(with_default, &[])
+            },
+            Sample {
+                case: "default-unusable",
+                ..sample(default_broken, &[])
+            },
         ],
     ),
     runs(
@@ -102,6 +111,30 @@ pub const ROWS: &[Row] = &[
             },
         ],
     ),
+    runs(
+        "license default",
+        &[
+            sample(stored, &["reseller"]),
+            Sample {
+                case: "shown",
+                ..sample(with_default, &[])
+            },
+            Sample {
+                case: "none",
+                ..sample(stored, &[])
+            },
+            Sample {
+                case: "unset",
+                ..sample(with_default, &["--unset"])
+            },
+            Sample {
+                // A key typed as the name: it is not repeated.
+                case: "unknown",
+                exit: 1,
+                ..sample(stored, &[KEY])
+            },
+        ],
+    ),
 ];
 
 /// Nothing stored; the key comes from a pipe.
@@ -127,5 +160,19 @@ fn stored() -> Option<Scene> {
         let sandbox = scene.sandbox();
         assert_exit(&sandbox.run_binary(Path::new(APVM), &args, KEY), 0);
     }
+    Some(scene)
+}
+
+/// [`stored`], with `reseller` the default.
+fn with_default() -> Option<Scene> {
+    let scene = stored()?;
+    set_default(scene.sandbox());
+    Some(scene)
+}
+
+/// [`with_default`], but the default's file is not valid any more.
+fn default_broken() -> Option<Scene> {
+    let scene = with_default()?;
+    fs::write(default_file(scene.sandbox()), "broken").expect("written");
     Some(scene)
 }

@@ -3,9 +3,10 @@
 use apvm_core::{License, LicenseError, LicenseStore};
 use clap::{ArgGroup, Args};
 
+use super::default::Known;
 use super::input::{self, Input};
 use super::{Outcome, ensure_free, failure};
-use crate::commands::inventory::Failure;
+use crate::commands::inventory::{Console, Failure};
 
 /// Arguments for `apvm license edit`: at least one change. No value parser on
 /// a name or the email: clap would quote a refused value.
@@ -45,6 +46,7 @@ pub struct EditArgs {
 /// * `store` - The licenses
 /// * `args` - The command's arguments
 /// * `input` - Where the new key comes from
+/// * `console` - Where a default license that can't be used is told
 ///
 /// # Errors
 ///
@@ -55,6 +57,7 @@ pub fn edit(
     store: &LicenseStore,
     args: &EditArgs,
     input: &mut impl Input,
+    console: &mut Console<'_>,
 ) -> Result<Outcome, Failure> {
     check_shapes(args).map_err(failure)?;
     let new_name = args.new_name.as_deref().map(str::trim);
@@ -70,14 +73,20 @@ pub fn edit(
     }
     let license = with_changes(&old, args, input)?;
     let changed = changes(&old, &license);
-    // The same values again: nothing to write.
-    if !changed.is_empty() {
+    let default = Known::read_to_change(store);
+    if changed.is_empty() {
+        // The same values again: nothing to write.
+        default.tell(console);
+    } else {
         replace(store, &old, &license)?;
+        default.tell_after_change(store, console);
     }
     Ok(Outcome::Edited {
         license,
         old_name: old.name().to_string(),
         changed,
+        // Read before the change: if `old` was the default, `license` is.
+        is_default: default.is(&old),
     })
 }
 

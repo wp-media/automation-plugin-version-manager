@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "default": {
+    "name": "reseller",
+    "email": "qa@example.test"
+  }
+}

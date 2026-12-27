@@ -1518,7 +1518,7 @@ PLUGINS group): the zips', then the build's.
   later removes it (on Windows until you delete it); and on the server in
   `<remote_tmp_dir>/apvm.XXXXXXXXXX`, only for the plugin files' owner to read,
   until an install on that site 24 h or more later.
-  **A default license is never used:** it could replace or switch off a site's
+  **A default license (`apvm license default`) is never used:** it could replace or switch off a site's
   own. When one is set, an install of `wp-rocket` without a license warns:
   `warn  the default license is not used for installs: pass --license <NAME> …`.
   `--no-license` (needs `<PLUGIN>`) silences it.

@@ -763,6 +763,7 @@ let done = store.update_unchanged(&license, new)?; // likewise, puts `new` there
 store.check_writable()?;               // before asking a user for a license; `add` checks again
 let changed = store.set_default("reseller")?;  // a stored one only
 let default = store.default_license()?; // None: no default is set
+let default = store.default_license_to_change()?; // likewise, as a change will find it: to tell what it does to it
 let is_set = store.has_default();      // reads no file: only to tell that a default is not used
 let was_set = store.clear_default()?;  // also with a broken default or license file
 ```
@@ -783,7 +784,8 @@ let was_set = store.clear_default()?;  // also with a broken default or license 
   the default license, a reader can get `DefaultNotStored` once.
 - **A default file that cannot be used** (broken, a link, open to others, no permission) stops no change of the licenses
   and stays as it is. Its name counts again once the file is repaired and a license has that name, so a front end should
-  tell when `default_license()` fails. Any other error while reading it fails the change: the file may be good.
+  tell when `default_license_to_change()` fails before a change. That refuses also another user's file, which root may read,
+  but does not change. Any other error while reading it fails the change: the file may be good.
 - **No key in errors:** they name the file and the place (`line 3, column 14`, `licenses[1].key`), never the content, and
   `NotFound` does not repeat the name asked for, `DefaultNotStored` the default's, nor `KeyTyped` the value that holds a key. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
   I/O errors, where the caller's own fallback applies.

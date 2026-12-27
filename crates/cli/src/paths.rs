@@ -11,6 +11,7 @@
 //! ├── update-check.json       (update_state_file — background notifier state)
 //! ├── inventory.json          (inventory_file — servers, sites and groups)
 //! ├── licenses.json           (licenses_file — WP Rocket licenses, private)
+//! ├── licenses.json.default   (which one is the default; `LicenseStore` names it)
 //! ├── ssh-mux/                (ssh_control_dir — OpenSSH multiplexing sockets)
 //! ├── logs/sites/             (sites_logs_dir — site operation run logs)
 //! └── cache/                  (cache_dir — the artifact cache store)

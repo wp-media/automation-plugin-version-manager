@@ -3,5 +3,6 @@
   "removed": {
     "name": "reseller",
     "email": "qa@example.test"
-  }
+  },
+  "was_default": false
 }

@@ -10,5 +10,6 @@
       "name": "reseller",
       "email": "qa@example.test"
     }
-  ]
+  ],
+  "default": null
 }

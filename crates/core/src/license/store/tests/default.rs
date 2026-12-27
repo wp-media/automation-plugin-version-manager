@@ -531,13 +531,57 @@ fn an_unusable_license_file_stops_the_default_but_not_clearing_it() {
 fn root_reads_a_users_default_but_does_not_change_it() {
     let (dir, store) = store_of_two();
     write_default(&store, naming("a"));
-    let license = store.default_license_with(&RootReads).unwrap();
+    let license = store
+        .default_license_with(&RootReads, Purpose::Read)
+        .unwrap();
     assert_eq!(license.unwrap().name(), "a");
     let error = store.clear_default_with(&RootReads).unwrap_err();
     assert_eq!(default_reason(&store, error), "is not yours");
     let error = store.set_default_with("b", &RootReads).unwrap_err();
     assert_eq!(reason(&store, error), "is not yours");
     assert_eq!(entries(&dir), ["licenses.json", "licenses.json.default"]);
+}
+
+/// Root with a license file of its own beside a default's file of another
+/// user's: may read that one, but not change it.
+struct RootBesideAnother<'a>(&'a LicenseStore);
+impl Access for RootBesideAnother<'_> {
+    fn refusal(&self, file: &fs::File, purpose: Purpose) -> io::Result<Option<String>> {
+        // An open file has no name: its length tells the short one.
+        let is_default = file.metadata()?.len() == default_file(self.0).metadata()?.len();
+        Ok((is_default && purpose == Purpose::Change).then(|| "is not yours".to_string()))
+    }
+}
+
+#[test]
+fn a_default_that_changes_leave_alone_is_refused_when_read_to_change() {
+    let (_dir, store) = store_of_two();
+    write_default(&store, naming("a"));
+    let access = RootBesideAnother(&store);
+    let read = store.default_license_with(&access, Purpose::Read).unwrap();
+    assert_eq!(read.unwrap().name(), "a");
+    let to_change = || store.default_license_with(&access, Purpose::Change);
+    let error = to_change().unwrap_err();
+    assert_eq!(default_reason(&store, error), "is not yours");
+
+    // That is what a change does: here a rename, which it does not follow.
+    rename_a(&store, &access).unwrap();
+    let text = fs::read_to_string(default_file(&store)).unwrap();
+    assert_eq!(text, naming("a"));
+    let error = to_change().unwrap_err();
+    assert_eq!(default_reason(&store, error), "is not yours");
+}
+
+#[test]
+fn ones_own_default_is_the_same_read_to_change() {
+    let (_dir, store) = store_of_two();
+    assert_eq!(store.default_license_to_change().unwrap(), None);
+    store.set_default("a").unwrap();
+    let found = store.default_license_to_change().unwrap();
+    assert_eq!(found, Some(license("a")));
+    write_default(&store, naming("gone"));
+    let error = store.default_license_to_change().unwrap_err();
+    assert!(matches!(error, LicenseError::DefaultNotStored { .. }));
 }
 
 #[test]

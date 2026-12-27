@@ -4,5 +4,6 @@
   "license": {
     "name": "reseller",
     "email": "qa@example.test"
-  }
+  },
+  "default": false
 }
