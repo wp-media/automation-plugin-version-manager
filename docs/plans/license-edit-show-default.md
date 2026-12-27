@@ -1,6 +1,6 @@
 # `apvm license edit`, `show`, and a default license
 
-Status: **planned** for **3.9.0**, released together with [replace-chrono](replace-chrono.md) (P7 here is the release of both). Builds on [wp-rocket-license](wp-rocket-license.md) ("WL"; its D1–D16, §3 and §4 stay in force but for the changes in §3 below). Paths are under `crates/`. Keys and emails here are fake.
+Status: **released** in **3.9.0** (2026-12-27), with [replace-chrono](replace-chrono.md). The five assets match `checksums.txt`, and `apvm update` from 3.8.0 to 3.9.0 was tested, the refreshed skill included. Builds on [wp-rocket-license](wp-rocket-license.md) ("WL"; its decisions, §3 and §4 stay in force). This file keeps the facts and decisions, what is protected and what not, the rules for later changes, the limits and what was not verified. The behavior is documented once, for users: [commands](../../crates/cli/README.md#license-command), [when the default counts](../../crates/cli/README.md#license-in-the-zip), [`--json`](../../.claude/skills/apvm-cli/references/json.md#license), [Rust](../../crates/core/README.md#licenses). Paths are under `crates/`. Keys and emails here are fake.
 
 ## TL;DR
 
@@ -23,8 +23,8 @@ Status: **planned** for **3.9.0**, released together with [replace-chrono](repla
 | A fresh `wp install` asks no question | `cli/src/commands/wp/lifecycle/confirm.rs` (`Reason`) |
 | `prompt::on_terminal()` checks stdin and stderr only: the rule for the key's prompt. With `out=$(apvm build …)` or `… \| tee` typed in a terminal, both are terminals, stdout is not. `make`, `npm run`, a script started by hand and agents with a pseudo-terminal can have all three | `cli/src/prompt.rs` |
 | A bool option given a value quotes it: `unexpected value 'SECRETx' for '--no-cache' found`; next to `--license` it is `'…'` | run with 3.8.0; `cli/src/usage.rs` |
-| `build … develop –no-license` (a pasted long dash) is accepted: the word becomes `[OUTPUT]`. The same with `–license` is refused | run with 3.8.0; `usage::is_license_option` |
-| What starts with dashes and `license` is matched **by prefix, for every command**: `list --licensefoo` gives `unexpected argument found` without the quote; `list --license` keeps it, thanks to `quotes_no_value` | run with 3.8.0; `is_option_word` in `cli/src/usage.rs` |
+| `build … develop –no-license` (a pasted long dash) is accepted: the word becomes `[OUTPUT]`. The same with `–license` is refused | run with 3.8.0; its `usage::is_license_option` |
+| What starts with dashes and `license` is matched **by prefix, for every command**: `list --licensefoo` gives `unexpected argument found` without the quote; `list --license` keeps it, thanks to `quotes_no_value` | run with 3.8.0; its `is_option_word` in `cli/src/usage.rs` |
 | The remedy of `LicenseError::Exists` is `pass --replace to replace it` | `command_remedy` in `cli/src/commands/inventory.rs` |
 | The temp files of `private_file` are recognized by the exact name of their target, so `licenses.json`'s cleanup does not see those of `licenses.json.default` | `is_temp_name` in `sites/src/private_file.rs` |
 
@@ -41,17 +41,7 @@ Status: **planned** for **3.9.0**, released together with [replace-chrono](repla
 | `edit` asks for every value (Enter keeps) | Two ways to do one thing, and no script can use it. The options are the pattern of `server edit` |
 | `license edit --default` | One command for the default is enough |
 
-## 2. Commands
-
-```text
-apvm license edit <NAME> <OPTION>…      # at least one of:
-     --email <EMAIL>  --name <NEW_NAME>  --new-key  --key-stdin
-apvm license show <NAME>
-apvm license default                    # show it
-apvm license default <NAME>             # set it
-apvm license default --unset            # clear it
-apvm build … --no-license               # also accepted by: apvm wp install <PLUGIN> <GIT_REF>
-```
+## 2. When the default counts
 
 What `apvm build` does (first row that fits; "takes a license" = only `wp-rocket`):
 
@@ -98,48 +88,11 @@ What `apvm build` does (first row that fits; "takes a license" = only `wp-rocket
 | D15 | **Renaming onto another license is refused,** `--replace` does not exist here: `a license named 'agency' exists already: choose another name, or remove that one first` | Two licenses would become one by a typo |
 | D16 | **`add --replace` stays** as it is: it sets everything at once | Compatibility |
 | D17 | **`edit --name` is refused when it holds any stored key** (`KeyTyped`, unrepeated), the email is not searched | Names are shown everywhere. An email with a key in it cannot come from a slip: a key has no `@` (`License::new`) |
-| D18 | **`show` prints name, email, `key  stored, never shown`, default yes/no, file.** Over `list` it adds: one license by name with an exit status for scripts, and the default. Replaces "No `show`" of WL D1 | The user asked for it. No length, no first characters, no hash of the key |
+| D18 | **`show` prints name, email, `key  stored, never shown`, default yes/no, file.** Over `list` it adds: one license by name with an exit status for scripts, and the default. 3.8.0 had left it out on purpose | The user asked for it. No length, no first characters, no hash of the key |
 | D19 | **`list` text is byte for byte as in 3.8.0 without a default;** with one, a line `Default: reseller` before `File:`. A default that cannot be used is a warning (T3), never an error, in `list`, `show`, `add`, `edit` and `remove`; what they cannot tell is `null`, not `false` | They are the commands one looks and repairs with |
 | D20 | **Node.js and the Rust library: no default, no API for edit/show/default in Node.js.** The Rust `LicenseStore` gets the methods; its docs say that a front end must decide and tell | WL D14: nothing becomes licensed silently for a caller. Managing licenses stays the CLI's |
 | D21 | **A default stays unknown to `apvm config`.** A license may itself be called `default` (`apvm license default default`): the name is an argument, never a sub-command | It is no setting of `config.json` |
 | D22 | **What differs from 3.8.0 without a default:** `--json` of `license list` and `remove` has one more field; a value of `build`/`wp install` that starts like `–no-license`, or has `--license` or `--no-license` as a later word, is refused, and errors next to such a word quote nothing (D11); the text of `KeyTyped` names `edit` too; `license add` and `remove` without a name say which argument is missing (`<NAME>`, also in the `problems` of `--json`); on a terminal, `apvm build wp-rocket` is refused when apvm cannot tell whether there is a default (D8): the folder of the license file may not be searched, or `APVM_LICENSES` can name no file: `/`, `.`, a path that ends in `/` or `..`, one below a file, or a name too long once `.default` is added. `--no-license` builds | All needed by the above, none touches a normal build |
-
-**Changes to WL:** D1 (`show`, `edit`, `default`), its TL;DR ("Without it, everything is as in 3.7.0": now "without it and without a default"), §7 (three entries done). All else holds.
-
-**For the user to hear:** D1 (installs still need `--license`), D2 (terminal only, and scripts started by hand need `--no-license`), D6 (a second small file).
-
-### Results
-
-Text (stdout), `--json` documents (all additive; every one has `schema: 1`):
-
-| Command | Text | JSON |
-|---|---|---|
-| `edit` | `Updated license 'reseller': email, key.` Renamed: `Updated license 'agency' (was 'reseller'): name.` and, if it is the default, a second line `It stays the default license.` Same values: `License 'reseller' is unchanged.` | `{license: {name, email}, changed: ["name", "email", "key"], default: bool\|null}`; `changed` in this order, `[]` for none |
-| `show` | see below | `{file, license: {name, email}, default: bool\|null}` |
-| `list` | D19 | `{file, licenses: […], default: "reseller"\|null}` |
-| `remove` | default: `Removed license 'reseller'. It was the default license; there is none now.` Question then: `Remove license 'reseller' (qa@example.test), the default license?` | `{removed: {name, email}, was_default: bool\|null}` |
-| `default` | `Default license: 'reseller' (qa@example.test)` or `No default license. Set one: apvm license default <NAME>` | `{default: {name, email}\|null}`; none: the hint as `hint` notice |
-| `default <NAME>` | `'reseller' (qa@example.test) is now the default license.` / `… is the default license already.`; if now, followed by the paragraph E | `{default: {name, email}, changed: bool}`, E as `hint` |
-| `default --unset` | `There is no default license now.` / `There was no default license.` | `{default: null, changed: bool}` |
-
-`null`: the default file cannot be used, told by T3; in text `show` then has `default  unknown`. A default that is only not stored any more gives `false` (`list`: `null`) with T3b or, where nothing is written, T3.
-
-```text
-License 'reseller'
-  email    qa@example.test
-  key      stored, never shown
-  default  no
-  file     /home/me/.apvm/licenses.json
-```
-
-E: `On a terminal, apvm build wp-rocket now puts it into the zip unless you pass --license or --no-license. That zip holds the key: do not share it. A script you start by hand in a terminal may use it too: put --no-license in it. Without a terminal, with the output in a pipe or file (| tee, > file), with --json, in apvm wp install and in Node.js it is never used.`
-
-New errors (`invalid_input`, exit 1):
-
-- `LicenseError::DefaultNotStored { known }`: `the default license is not stored any more (stored: agency, reseller): set one with 'apvm license default <NAME>', or clear it with 'apvm license default --unset'` (`stored_text(known)` in the parentheses, so `none is stored; …` works too).
-- A default file that is not valid: `license file '….default' is not valid (line 1, column 5): set the default again with 'apvm license default <NAME>', or clear it with 'apvm license default --unset'`.
-
-`KeyTyped` now says `… and its key only to 'apvm license add' or 'apvm license edit'. …`; `NotFound` and `Exists` keep their texts.
 
 ## 4. Security
 
@@ -155,130 +108,52 @@ New errors (`invalid_input`, exit 1):
 | `wp install --dry-run` | D1: nothing; T4 is told there too |
 | Fork code, `--from-repo`, `--uncommitted` | D3. The zip in a clone: WL D15 |
 | The cache | WL "never into the cache" is untouched: the same code runs |
-| A Node.js caller | D20, pinned by a test (P6) |
+| A Node.js caller | D20, pinned by tests (`__tests__/license.test.ts`) |
 | A key typed as default, new name or next to a build with a default | `NotFound` unrepeated; D17; D10 |
 | Someone else writes the default file | Needs your rights (`0600`, owner checked); could only choose among your own licenses |
 
 `licenses.json.default` holds no secret, but a name; it gets the strict rules because it decides where a key goes.
 
-## 5. Risks
+## 5. Rules for later changes
+
+- **The default supplies a name, nothing else.** It must never reach core's build or `apvm wp install` by another way than `--license`'s (`BuildArgs::license_called`, which looks for typed keys).
+- **Who applies it must check for a terminal on all three streams,** and tell it before the build starts. The CLI's check: `View::all_terminals`, made once per run; `--json` is decided before it.
+- **Never read `licenses.json` to find out that there is no default.** `has_default()` reads no file and is `false` when it cannot tell: for the "not used" notes (T2, T4) only. Where the default counts, `default_license()`: `None` only when nothing is at the default's path.
+- **Notes about a default that is not used are best effort** (`View::try_tell`): a stderr that cannot be written must not stop a program (D8). T1 and T1b are not: without them, no licensed zip.
+- **A new option about licenses** follows the one rule of `license_option` in `cli/src/usage.rs` (D11), and `quotes_no_value` if its own name may be quoted.
+- **A new `license` command** that changes something calls `Known::read_to_change` right before the change and after any question, then `tell_after_change()`; one that only looks calls `Known::read` and `tell()` (`cli/src/commands/license/default.rs`). One that fails or is declined tells neither. T3b is left out when a default exists after the change: another apvm was in the middle of renaming it.
+- **The store keeps the default right by itself** (D7, D9; `core/src/license/store/default.rs`) but does not report it: front ends read it before the change. A default file that cannot be used stops no change; any other I/O error while reading it fails the change before anything is written. `set_default` replaces broken, too large or newer content; it and `clear_default` refuse a link, a folder, a file others can read or own.
+- **`default_license()` takes no lock:** during another apvm's rename or removal of the default it can give `DefaultNotStored` once.
+- **`update_unchanged` neither compares nor searches:** `new` equal to `old` is written and gives `true`; "unchanged" (D14) and other licenses' keys in the new name (D17, `get_unless_typed`) are the caller's to check.
+
+## 6. Remaining risks
 
 | # | Risk | Mitigation |
 |---|---|---|
-| R1 | What inherits the whole terminal (a script started by hand, `make`, `npm run`, an agent or CI job with a pseudo-terminal) delivers a licensed zip under another name | Only once a default is set on that machine; T1 and the warning are then on that terminal; paragraph E, README, skill and release notes say: put `--no-license` into scripts. Capturing, piping or `--json` switches the default off (D2). A script that expects the usual name breaks rather than uploading the key; one with `*.zip` does not |
+| R1 | What inherits the whole terminal (a script started by hand, `make`, `npm run`, an agent or CI job with a pseudo-terminal) delivers a licensed zip under another name | Only once a default is set on that machine; T1 and the warning are then on that terminal; the text of `license default`, README and skill say: put `--no-license` into scripts. Capturing, piping or `--json` switches the default off (D2). A script that expects the usual name breaks rather than uploading the key; one with `*.zip` does not |
 | R2 | Someone gets used to the default and shares a zip | Table above; `apvm license default --unset` |
 | R3 | "I set a default and it is not used" (`\| tee`, `> file`, `--json`, installs) | T2 and T4 say it each time, with the option to pass |
 | R4 | Two files drift apart | One lock for both; the order of writes (`LicenseStore::save_both`); a default that names nothing is refused loudly (D8), never guessed |
-| R5 | A change of `LicenseStore::edit` breaks what WL audited | Its tests stay unchanged; P1 and P2 are core only and small |
 | R6 | 3.8.0 removes the default license, and later someone adds one of the same name with 3.8.0: the old choice is alive again | T1 shows it. 3.9.0's own `add` drops it (D7, T3b) |
-| R7 | Collision with replace-chrono | Its files: `storage`, `core/src/maintenance.rs`, `cli/src/update_check.rs`, `cli/src/commands/cache*`, `napi/src/cache*`, `Cargo.toml`/`Cargo.lock`, dependency tables of the READMEs. This plan touches none of them before P7 and adds no dependency. Shared are only README files, in other sections. At most three workers for **both** plans |
 
-## 6. Stack
-
-Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2, `apvm_sites::private_file`; tests with tempfile and the pseudo-terminal of `cli/tests/common/terminal.rs`. No new dependency, no version change.
-
-## 7. Phases
-
-| Phase | Depends on | Parallel with | Effort | Difficulty |
-|---|---|---|---|---|
-| P1 store: change a license (done) | – | – | XS | easy |
-| P2 store: the default (done) | P1 | P3 | M | medium |
-| P3 `license edit`, `show` (done) | P1 | P2, P4, P6 | S | easy |
-| P4 `apvm build` uses the default, `--no-license`, `wp install` tells (done) | P2 | P3, P6 | M | medium |
-| P5 `license default`, and the default in the other `license` commands (done) | P2–P4 | P6 | S | easy |
-| P6 Node.js: proof and docs (done) | P2 | P3–P5 | XS | easy |
-| P7 release 3.9.0 | all, and replace-chrono | – | S | medium |
-
-P1–P6 can run beside all of replace-chrono. P5 comes after P4, so that no merged state tells users of a default that nothing uses.
-
-**Shared files:** whoever merges second merges develop first and repeats the suite. P2 and P3: `core/src/license.rs`. P3 and P4: `cli/src/usage.rs`, AGENTS.md, `SKILL.md`, `references/json.md`, `cli/README.md` (other sections). P3 and P6: `__tests__/license.test.ts`. The other parallel pairs share none.
-
-For every phase: fake keys only, `APVM_CACHE_DIR`, `APVM_INVENTORY`, `APVM_LICENSES` on every run (`Sandbox` sets them); the validation suite of AGENTS.md. Existing tests stay unchanged unless named here; struct literals in them that need a new field (`View`, `SourceArgs`) are no change. Each refusal test also searches the output for the key (`common::key::assert_no_key`).
-
-### P1. Store: change a license (done)
-
-`LicenseStore::update_unchanged(&self, old: &License, new: License) -> Result<bool, LicenseError>` in `core/src/license/store.rs`. For P2 and P3:
-
-- `false`: `old` is not stored exactly so any more; decided before `Exists` (another license has `new`'s name). Neither creates or writes anything when the look without the lock finds it.
-- `new` equal to `old` writes the file and gives `true`: "unchanged" (D14) is the caller's to find out.
-- It does not search `new`'s name for other licenses' keys (D17 is the front end's, through `get_unless_typed`).
-- It and `remove_at` go through `edit_at` (look, lock, look again, change) into `edit`.
-
-### P2. Store: the default (done)
-
-`LicenseStore::{default_license, has_default, set_default, clear_default}` in `core/src/license/store/default.rs`, `LicenseError::DefaultNotStored { known }`, `ProjectRegistry::takes_license(project)`; contracts in their docs. For the next phases:
-
-- `default_license()` is `None` only when nothing is at the default's path. `has_default()` reads no file and is `false` when it cannot tell: only for "not used" notes (T2, T4).
-- **The store keeps the default right by itself:** renamed or replaced, it follows; removed, it is cleared; one that names nothing goes with the next change of the licenses. The methods for that do not report it: P5 reads `default_license()` before the change.
-- **A default file that cannot be used** (broken, open to others, a link, no permission) stops no change and is left alone, so its name can count again once it is repaired (D7): P5 tells it. Any other I/O error while reading it fails the change, before anything is written. `set_default` replaces broken, too large or newer content; it and `clear_default` refuse a link, a folder, a file others can read or own.
-- `set_default` needs a usable `licenses.json`; `clear_default` never reads it.
-- `default_license()` takes no lock: during another apvm's rename or removal of the default it can give `DefaultNotStored` once.
-- The text of a default file that is not valid ends as in §3; one of a newer apvm says `was written by a newer apvm (version 2): update apvm`, without that remedy.
-
-### P3. `apvm license edit` and `show` (done)
-
-In `cli/src/commands/license/edit.rs` (`edit`) and `license.rs` (`show`), without anything about the default. For P5:
-
-- `Outcome::Edited { license, old_name, changed }` and `Outcome::Shown(license)`; texts in `edited_text` and `show_text` (columns widen by themselves with the `default` row), documents `json::Edited` and `json::Shown`. `changed` empty: nothing was written.
-- `edit` calls `check_writable` once it has found the license, so that root in a user's folder reads `none is stored`, as with `show` (no test: it takes two users); a taken new name is `Failure::Usage` (D15), before and under the lock.
-- Tests: `license/tests/edit.rs` (`Meanwhile`: another apvm changes the file during the question). Samples `license-edit`, `--unchanged`, `--refused`, `license-show`, `--unknown`.
-- No option given: exit 2, naming the options there are (`usage.rs` keeps clap's list of missing arguments, which quotes nothing typed).
-
-### P4. `apvm build` uses the default (done)
-
-The table of §2, in `cli/src/commands/build/default_license.rs` (`use_of`: the rows; `name`: gives `BuildArgs::license` the default's name and tells T1, T1b, T2) and, for `wp install`, `InstallArgs::leaves_default_out` (T4). For P5 and later changes:
-
-- `name` calls `default_license()` where the default counts, `has_default()` only for notes. The name then goes the way of `--license`'s value (`BuildArgs::license_called`), which looks for typed keys.
-- `View::all_terminals` is the terminal check, made once per run; `--json` is decided before it.
-- `usage::license_option` is the one rule for both options (D11); `pasted_option` finds one in a value.
-- Notes about a default that is **not** used are best effort (`View::try_tell`): a stderr that cannot be written must not stop a program (D8). T1 and T1b are not: without them, no licensed zip.
-- Tests: `common::key::set_default` makes `reseller` the default; `common::terminal::Terminal::run_on` with `Streams` says which streams are the terminal, `then_at` answers a question that drops what was typed before it (the one about untrusted code). `cli_license_build.rs`, `cli_license_install.rs`; samples `build--default-license-not-used`, `wp-install--default-license-not-used`.
-
-### P5. `apvm license default` (done)
-
-The rows of §3 "Results", in `cli/src/commands/license/default.rs`: the command, `Known` (what the other `license` commands know and tell about the default) and `WHERE_IT_COUNTS` (paragraph E; a test holds the help of `license default` to the same words). For later changes:
-
-- `Known::read_to_change` (core's `default_license_to_change`) comes right before a change and after any question (`remove`: once more for its question). `Known::read` is for commands that only look: root may read another user's default file, but its changes leave that alone. `is()` gives the three-valued `default`/`was_default`; `tell()` is T3, `tell_after_change()` T3b, or T3 for a file that was left alone. A command that fails or is declined tells neither.
-- T3b is left out when a default exists after the change: another apvm was in the middle of renaming it.
-- A new `license` command that changes something calls both; one that only looks calls `tell()`.
-- E stands after an empty line in the text.
-- Tests: `license/tests/default.rs` (`COMMANDS`: every command, over a default file that can't be used and one left over); on the terminal `license_default_decides_what_a_build_at_a_terminal_delivers` in `cli_license_build.rs`. Samples `license-default*`, `license-list--default`, `--default-unusable`.
-- Docs: when the default counts is told in `cli/README.md` ("License in the zip") and `SKILL.md` (`--license` section, with the rule for agents); the command in "License Command" and `apvm license`. The skill's `apvm build wp-rocket` examples have `--no-license` or `--license`.
-
-### P6. Node.js: proof and docs (done)
-
-No code of apvm changed. Tests: `a default license of the CLI` and the last `installBuild` one in `__tests__/license.test.ts` (the terminal one on Linux only), `the_default_license_never_stands_in_for_the_name` in `napi/src/license.rs`.
-
-### P7. Release 3.9.0
-
-The one release of this plan and replace-chrono; authorized by the user with the request (2026-12-27). Depends on every phase of both, each audited and merged. One person or worker, nothing in parallel.
-
-1. **Final audit** of `v3.8.0..develop` by someone who wrote none of it: code between the phases, compatibility, notes.
-2. **Version bump** (`chore: release 3.9.0`): `Cargo.toml` (workspace), `Cargo.lock` (`cargo update -w`: only workspace crates change), `package.json` and `package-lock.json` (root fields), both version mentions in `SKILL.md` (a test requires it). Not the generated napi files.
-3. **Skill gate** on the binary of exactly this commit: walk `--help` of every command recursively (3.8.0 had 60; expected 63: `license default`, `edit`, `show`), compare commands and options with `SKILL.md`, `references/*.md` and AGENTS.md **in both directions** (every option is documented for its command; every `--option` and `apvm …` line in them exists), then run what changed since `v3.8.0` and compare texts, codes and `--json` with the skill. A later change of code repeats it.
-4. **3.8.0 and 3.9.0 on the same files** (throwaway `HOME`, released 3.8.0 binary): with a default set by 3.9.0, 3.8.0 lists, adds, removes and builds; after 3.8.0 removed the default license, 3.9.0 behaves as D9 and D8 say. And the counterpart for the cache, as replace-chrono asks.
-5. **Release notes** (plain language, as 3.8.0's): edit, show, default; "Worth knowing": the default counts only for `apvm build` with stdin, stdout and stderr on a terminal and without `--json`; a script started by hand in a terminal may use it, so put `--no-license` into it; installs and Node.js need the name; the other differences of D22; `wp install` can have one more warning; a default set with 3.9.0 is unknown to 3.8.0. Rust: new methods and an error variant; the changed types of replace-chrono.
-6. **Push, CI green on all three systems** (about 20 min; no push meanwhile). Then fast-forward to CI's commit `chore: update NAPI binaries` and **tag that one**: `git tag -a v3.9.0 -m "apvm v3.9.0"`; pushing the tag starts `release-cli.yml`.
-7. **After it:** five assets against `checksums.txt`; notes set; `apvm update` from 3.8.0 to 3.9.0 in a throwaway `HOME`, with the global skill refreshed; this plan, replace-chrono and WL (§7, D1) marked released and trimmed to facts, decisions, rules, risks, not verified, later; worktrees and builds removed.
-
-**Done:** the release is public, the update works, the plans say so.
-
-## 8. Rules for later changes
-
-- **The default supplies a name, nothing else.** It must never reach core's build or `apvm wp install` by another way than `--license`'s.
-- **Who applies it must check for a terminal on all three streams,** and tell it before the build starts.
-- **Never read `licenses.json` to find out that there is no default.**
-- **A new option about licenses** follows the one rule of `usage::is_option_word`, and `quotes_no_value` if its own name may be quoted.
-
-## 9. Not verified
+## 7. Not verified
 
 - 3.8.0's behavior with the new file was run on Linux (arm64) only; the code has no system-dependent part there.
-- The terminal rule on Windows, by reading only: consoles and Windows Terminal are terminals, and `is_terminal` is documented to recognize msys/cygwin pseudo-terminals, so Git Bash's mintty is expected to count too. There is no automated terminal test on Windows.
+- The terminal rule on Windows, by reading only: consoles and Windows Terminal are terminals, and `is_terminal` is documented to recognize msys/cygwin pseudo-terminals, so Git Bash's mintty is expected to count too. There is no automated terminal test on Windows; the end-to-end tests of licenses (`cli/tests/cli_license*.rs`, real builds in `__tests__/license.test.ts`) run on Linux and macOS only.
 - Which agents and CI services give their jobs a pseudo-terminal: with a default set on such a machine it would apply (R1).
 - Whether the user wants the default for installs too (D1).
 
-## 10. Later, if wanted
+## 8. Later, if wanted
 
 - **The default for `apvm wp install`,** as a confirmation of its own: a new `Reason` in `confirm.rs` (`puts the default license 'reseller' on them; a site's own license may be replaced`), so that it always asks, `-y` answers, and it is never used without a terminal. T4 then stays only there.
 - A license per site or group in the inventory: a better answer than a default for many sites.
 - Managing licenses from Node.js.
+
+**Found during 3.9.0 and left alone,** neither is about licenses:
+
+- A text `apvm wp install` that builds aborts when its build tells something on stderr (a warning, `Build failed: …`, with `--verbose` every line) and stderr cannot be written: `status::print_line` panics. So since 3.8.0 or before; with `--json` such a write is ignored.
+- Node.js accepts `outputDir: ''` and writes into the current directory. The test `rejects with error for empty outputDir` (`__tests__/apvm.test.ts`) passes only because its pull request does not exist.
+
+## 9. Phases
+
+Done: P1 (store: change a license), P2 (store: the default), P3 (`license edit`, `show`), P4 (`apvm build` uses the default, `--no-license`, the note of `wp install`), P5 (`license default`, and the default in the other `license` commands), P6 (Node.js: proof and docs), P7 (release 3.9.0, for this plan and replace-chrono; notes in the [GitHub release](https://github.com/wp-media/automation-plugin-version-manager/releases/tag/v3.9.0)).

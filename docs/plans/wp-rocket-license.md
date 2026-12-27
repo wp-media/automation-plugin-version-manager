@@ -4,7 +4,7 @@ Status: **released** in **3.8.0** (2026-12-27), with the [time limits for the bu
 
 ## TL;DR
 
-- **Store once:** `apvm license add reseller --email qa@example.test` asks for the key without showing it (scripts: `--key-stdin`). `reseller` is a name you choose. Also `license list` and `license remove`. File: `~/.apvm/licenses.json`, private (`0600`).
+- **Store once:** `apvm license add reseller --email qa@example.test` asks for the key without showing it (scripts: `--key-stdin`). `reseller` is a name you choose. Also `license list` and `remove`; since 3.9.0 `edit`, `show` and `default`. File: `~/.apvm/licenses.json`, private (`0600`).
 - **Use by name:** `apvm build wp-rocket pr:12 ./out --license reseller`, and the same option on `apvm wp install` and in Node.js (`license: 'reseller'`). Without it and without a [default license](license-edit-show-default.md) (3.9.0), everything is as in 3.7.0.
 - **How:** WP Rocket is built and cached without a license, in a private folder. Only the copy handed to you gets the key, in a new zip `wp-rocket-<version>-licensed-<name>.zip` (`0600`). The part of apvm that builds and caches never receives the key.
 - **The key is never printed**, not even masked, and never accepted as an argument.
@@ -54,7 +54,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 | D13 | **`apvm uninstall`** keeps `~/.apvm`, licenses included, as it keeps the token. Its text does not change | Removing the last license deletes `licenses.json` |
 | D14 | **Library:** the caller gives a `License` value; the core reads no default path. **napi takes a stored name only** | Same rule as config and inventory. One way in means one place where a key can come from |
 | D15 | **`--uncommitted` leaves out licensed zips:** untracked files, and files newly added to the index, whose name matches `*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder). A committed one is built as committed, with a warning if it changed. One that appears while the changes are read refuses the build. One warning per file. The rule is wider than apvm's own names, so a copy such as `… (1).zip` is caught too | `apvm build` delivers to `.` by default, and WP Rocket's `.gitignore` has no `*.zip`: the next `--uncommitted` build of that clone would pack the key into a normal zip. A name is all there is to go by; a file left out by mistake is told |
-| D16 | **An unknown license name is never repeated**, and refused arguments of `apvm license` or next to `--license` are not quoted, on stderr either. **With `--license`, a value that contains any stored key** (ASCII case ignored) **is refused** before anything is done or shown (`LicenseStore::get_unless_typed`). Also when a branch such as `features/x` contains the key `features`: real keys look random, and the error names the way out (the commit, a group instead of a site, another name). Compared as typed: a key in the working directory's path refuses nothing | It may be the key, typed in the wrong place |
+| D16 | **An unknown license name is never repeated**, and refused arguments of `apvm license` or next to `--license` (since 3.9.0 also [`--no-license`](license-edit-show-default.md#3-decisions), D11) are not quoted, on stderr either. **With `--license`, a value that contains any stored key** (ASCII case ignored) **is refused** before anything is done or shown (`LicenseStore::get_unless_typed`). Also when a branch such as `features/x` contains the key `features`: real keys look random, and the error names the way out (the commit, a group instead of a site, another name). Compared as typed: a key in the working directory's path refuses nothing | It may be the key, typed in the wrong place |
 
 ## 3. Security: what this protects, and what not
 
@@ -82,7 +82,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 - **A new option that takes text** next to `--license` belongs in the command's `typed()` list (napi: `StoredLicense::beside`), or a key typed there is shown (D16).
 - **Never pass on a message that quotes input:** serde's (license file) and clap's (`cli/src/usage.rs`) do.
 - **`private_file` has no `From` into the inventory's error,** on purpose: a plain `?` would turn the error of any private file into an inventory error.
-- **The store's lock is never held while a user is asked something;** `add` and `remove_unchanged` check again under it.
+- **The store's lock is never held while a user is asked something;** `add`, `update_unchanged` and `remove_unchanged` check again under it.
 
 ## 5. Remaining risks
 
@@ -102,7 +102,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 
 ## 7. Later, if wanted
 
-Managing licenses from Node.js, or passing the values there; licenses of other plugins (add an optional `plugin` field to the file); a random comment in `licence-data.php` against the SHA-256 guess of §3; the system keychain.
+Managing licenses from Node.js, or passing the values there; licenses of other plugins (add an optional `plugin` field to the file); a random comment in `licence-data.php` against the SHA-256 guess of §3; the system keychain. Done in 3.9.0: changing and showing a license, and a default ([license-edit-show-default](license-edit-show-default.md); what is left of that is in [its §8](license-edit-show-default.md#8-later-if-wanted)).
 
 ## 8. Phases
 
