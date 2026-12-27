@@ -49,8 +49,12 @@ const CONTEXT: [&str; 4] = [
     "context",
     "inspect",
     "--format",
-    "{{.Name}} {{.Endpoints.docker.Host}}",
+    "apvm-context {{.Name}} {{.Endpoints.docker.Host}}",
 ];
+
+/// Starts the one line of the answer to [`CONTEXT`] that counts: a wrapper
+/// around Docker may print others.
+const CONTEXT_MARK: &str = "apvm-context ";
 
 /// The cheapest question only a running engine that this user may use can
 /// answer: no container has this label.
@@ -79,23 +83,23 @@ impl Kind {
         }
     }
 
-    /// The engine behind a program, from what its `--version` prints:
-    /// `Docker version 29.…` or `podman version 5.…`. The program's name only
-    /// decides when it says neither.
+    /// The engine behind a program, from the first line of its `--version`
+    /// that is `Docker version 29.…` or `podman version 5.…`. The program's
+    /// name only decides when none is.
     ///
     /// # Arguments
     ///
     /// * `name` - The engine the program is named after
     /// * `version` - Its stdout
     fn of(name: Self, version: &[u8]) -> Self {
-        let says = |kind: Self| {
-            let start = version.trim_ascii_start().get(..kind.name().len());
-            start.is_some_and(|start| start.eq_ignore_ascii_case(kind.name().as_bytes()))
+        let version = String::from_utf8_lossy(version).to_lowercase();
+        let said = |line: &str| {
+            let (program, _) = line.trim_start().split_once(" version ")?;
+            // `podman-remote` too
+            let named = |kind: &Self| program.split('-').next() == Some(kind.name());
+            Self::ALL.into_iter().find(named)
         };
-        Self::ALL
-            .into_iter()
-            .find(|&kind| says(kind))
-            .unwrap_or(name)
+        version.lines().find_map(said).unwrap_or(name)
     }
 }
 
@@ -204,10 +208,8 @@ impl Engine {
     }
 
     /// Where it listens, such as `unix:///var/run/docker.sock` or
-    /// `ssh://qa@example.test`; `None` if that is not known, which for Podman
-    /// is the usual case.
-    ///
-    /// Not for messages: it may hold a user's name, even a password.
+    /// `ssh://[REDACTED]@example.test`, always without the user; `None` if
+    /// that is not known, which for Podman is the usual case.
     #[must_use]
     pub const fn address(&self) -> Option<&Shown> {
         self.address.as_ref()
@@ -413,7 +415,10 @@ impl<'a> Search<'a> {
 ///
 /// The context only if it is not `default`, and what was not told as `None`.
 fn parse_context(answer: &str) -> (Option<Shown>, Option<Shown>) {
-    let answer = answer.trim();
+    let line = answer
+        .lines()
+        .find_map(|line| line.strip_prefix(CONTEXT_MARK));
+    let answer = line.unwrap_or_default().trim();
     let (name, address) = answer.split_once(' ').unwrap_or((answer, ""));
     let filled = |text: &str| (!text.is_empty()).then(|| Shown::line(text));
     (
@@ -429,12 +434,11 @@ fn parse_context(answer: &str) -> (Option<Shown>, Option<Shown>) {
 /// * `engine` - The engine
 /// * `detail` - What it said
 fn refused(engine: Kind, detail: Shown) -> Error {
-    let text = detail.as_str().to_lowercase();
-    let its_socket = ["docker api", "docker daemon socket"];
-    if engine == Kind::Docker
-        && text.contains("permission denied")
-        && its_socket.iter().any(|socket| text.contains(socket))
-    {
+    // Docker's own words, before and since 29, for a socket that refuses the
+    // user. "permission denied" alone may be about any file, and the advice
+    // for this error is to join a group as powerful as root
+    const REFUSED: &str = "permission denied while trying to connect to the docker ";
+    if engine == Kind::Docker && detail.as_str().to_lowercase().contains(REFUSED) {
         return Error::NoPermission { detail };
     }
     Error::NotRunning { engine, detail }

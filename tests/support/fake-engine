@@ -82,7 +82,7 @@ case $name in
 	*) echo 'Docker version 29.10.2, build 57d3ebd' ;;
 	esac
 	;;
-context-inspect) echo 'default unix:///var/run/docker.sock' ;;
+context-inspect) echo 'apvm-context default unix:///var/run/docker.sock' ;;
 ps) ;;
 run) hold ready ;;
 *) fail "no answer for: $*" 125 ;;

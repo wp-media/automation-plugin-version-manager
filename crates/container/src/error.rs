@@ -47,10 +47,8 @@ pub enum Error {
 
     /// Docker runs, and this user may not use it.
     #[error(
-        "your user may not use Docker (no access to its socket): {detail}\n\
-         Add yourself to the 'docker' group (sudo usermod -aG docker \"$USER\", \
-         then log in again; members of it can become root), \
-         or use rootless Docker or Podman"
+        "your user may not use Docker (no access to its socket): {detail}\n{}",
+        access_advice(std::env::consts::OS)
     )]
     NoPermission {
         /// What Docker said.
@@ -257,6 +255,29 @@ fn no_engine(wanted: Option<Kind>) -> String {
     }
 }
 
+/// What to do about [`Error::NoPermission`].
+///
+/// # Arguments
+///
+/// * `system` - The operating system, as in [`std::env::consts::OS`]
+fn access_advice(system: &str) -> &'static str {
+    match system {
+        "windows" => {
+            "Ask an administrator to add you to the 'docker-users' group, \
+             then log in again, or use Podman"
+        }
+        "macos" => {
+            "Docker Desktop, OrbStack and Colima serve the user who started them: \
+             start yours, or use Podman"
+        }
+        _ => {
+            "Add yourself to the 'docker' group (sudo usermod -aG docker \"$USER\", \
+             then log in again; members of it can become root), \
+             or use rootless Docker or Podman"
+        }
+    }
+}
+
 /// The text of [`Error::DiskFull`].
 ///
 /// # Arguments
@@ -384,7 +405,7 @@ mod tests {
                 Some(docker),
                 with_detail(
                     "your user may not use Docker (no access to its socket): ",
-                    "\nAdd yourself to the 'docker' group (sudo usermod -aG docker \"$USER\", then log in again; members of it can become root), or use rootless Docker or Podman",
+                    &format!("\n{}", access_advice(std::env::consts::OS)),
                 ),
             ),
             (
@@ -486,6 +507,26 @@ mod tests {
             assert_eq!(error.to_string(), text);
             assert_eq!(error.reason(), reason, "{error}");
             assert_eq!(error.engine(), engine, "{error}");
+        }
+    }
+
+    #[test]
+    fn the_advice_about_dockers_socket_fits_the_system() {
+        for (system, advice) in [
+            (
+                "linux",
+                "Add yourself to the 'docker' group (sudo usermod -aG docker \"$USER\", then log in again; members of it can become root), or use rootless Docker or Podman",
+            ),
+            (
+                "macos",
+                "Docker Desktop, OrbStack and Colima serve the user who started them: start yours, or use Podman",
+            ),
+            (
+                "windows",
+                "Ask an administrator to add you to the 'docker-users' group, then log in again, or use Podman",
+            ),
+        ] {
+            assert_eq!(access_advice(system), advice);
         }
     }
 

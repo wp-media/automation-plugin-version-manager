@@ -228,7 +228,7 @@ fn a_program_that_cannot_run_is_an_engine_that_does_not_answer() {
 fn a_context_that_cannot_be_read_is_left_to_the_next_question() {
     let folder = folder();
     let docker = FakeEngine::install(folder.path(), "docker");
-    docker.answer("context-inspect", "echo half; exit 1");
+    docker.answer("context-inspect", "echo apvm-context half; exit 1");
     let engine = find(&folder, None).expect("an engine");
     assert_eq!((engine.context(), engine.address()), (None, None));
 }
@@ -410,7 +410,10 @@ fn the_environment_of_an_engine_has_no_credentials() {
     for (address, agent) in [("unix:///x.sock", false), ("ssh://qa@example.test", true)] {
         let folder = folder();
         let docker = FakeEngine::install(folder.path(), "docker");
-        docker.answer("context-inspect", &format!("echo 'prod {address}'"));
+        docker.answer(
+            "context-inspect",
+            &format!("echo 'apvm-context prod {address}'"),
+        );
         let path = std::env::var_os("PATH").unwrap_or_default();
         let paths =
             std::iter::once(folder.path().to_path_buf()).chain(std::env::split_paths(&path));

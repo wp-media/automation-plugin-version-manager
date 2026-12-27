@@ -80,6 +80,10 @@ async fn left(engine: &Engine) -> (String, String) {
     (containers, volumes.expect("the volumes"))
 }
 
+/// How long an engine may take until all is gone: a busy one has been seen to
+/// need more than 10 s for 40 containers at once.
+const GONE: Duration = Duration::from_secs(90);
+
 /// Waits until no container and no volume is left.
 async fn nothing_is_left(engine: &Engine, after: &str) {
     let started = Instant::now();
@@ -89,10 +93,7 @@ async fn nothing_is_left(engine: &Engine, after: &str) {
             println!("{after}: gone after {:?}", started.elapsed());
             return;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "{after}: {left:?}"
-        );
+        assert!(started.elapsed() < GONE, "{after}: {left:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -173,4 +174,58 @@ async fn a_start_that_is_given_up_at_any_moment_leaves_no_container() {
         let _ = tokio::time::timeout(limit, start(&engine, HOLD)).await;
     }
     nothing_is_left(&engine, "given up").await;
+}
+
+/// Set for the process that stands in for apvm: how it ends, and after how
+/// many milliseconds.
+const APVM: &str = "APVM_TEST_ENDING";
+
+/// apvm may end in the middle of a start: the CLI after a time limit (its
+/// runtime waits 2 s for blocking tasks), Node.js with `process.exit()` (the
+/// scope is killed, nothing is dropped).
+#[test]
+#[ignore = "needs a real engine"]
+fn an_apvm_that_ends_at_any_moment_leaves_no_container() {
+    let runtime = || {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all().build().expect("a runtime")
+    };
+    if let Ok(ending) = std::env::var(APVM) {
+        let (how, delay) = ending.split_once(' ').expect("how and when");
+        let delay = Duration::from_millis(delay.parse().expect("a number"));
+        let apvm = runtime();
+        let engine = apvm.block_on(engine()).expect("an engine");
+        let scope = apvm_process::ProcessScope::new();
+        let work = scope.run(start(&engine, HOLD));
+        apvm.block_on(async {
+            let work = tokio::time::timeout(delay, work);
+            tokio::pin!(work);
+            let _ = work.as_mut().await;
+            if how == "node" {
+                scope.kill_all();
+                std::process::exit(0);
+            }
+        });
+        apvm.shutdown_timeout(Duration::from_secs(2));
+        std::process::exit(0);
+    }
+    let Some(engine) = runtime().block_on(engine()) else {
+        return;
+    };
+    let mut slowest = Duration::ZERO;
+    for how in ["cli", "node"] {
+        for delay in (0..300).step_by(10) {
+            let started = Instant::now();
+            let name = "an_apvm_that_ends_at_any_moment_leaves_no_container";
+            let ended = std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args([name, "--exact", "--ignored"])
+                .env(APVM, format!("{how} {delay}"))
+                .output()
+                .expect("it runs");
+            assert!(ended.status.success(), "{ended:?}");
+            slowest = slowest.max(started.elapsed());
+        }
+        runtime().block_on(nothing_is_left(&engine, how));
+    }
+    println!("the slowest ended after {slowest:?}");
 }

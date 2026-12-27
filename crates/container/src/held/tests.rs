@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use apvm_process::test_support::{
-    assert_all_gone, during, exists, jump, lines_written, must_end, recorded_pids, runtime,
+    assert_all_gone, during, exists, jump, lines, lines_written, must_end, recorded_pids, runtime,
 };
 use tempfile::TempDir;
 
@@ -66,6 +66,21 @@ fn test<F: Future<Output = ()>>(run: impl FnOnce() -> F + Send + 'static) {
 fn daemon(file: &Path) -> String {
     let file = file.display();
     format!("sh -c '(cat >/dev/null; echo let go >>\"{file}\") <&3 3<&- >/dev/null 2>&1 &' 3<&0")
+}
+
+/// Shell script of an engine that needs time to start a container: it writes
+/// `begun` to `log`, waits for the file `go`, writes whether stdin was still
+/// held then, is ready, and writes `gone` once stdin is closed.
+fn slow(log: &Path, go: &Path) -> String {
+    let (log, go) = (log.display(), go.display());
+    let early = format!("{log}.early");
+    format!(
+        "{}; echo begun >>'{log}'; until [ -e '{go}' ]; do sleep 0.02; done; sleep 0.1; \
+         if [ -e '{early}' ]; then echo let go too early >>'{log}'; \
+         else echo held till ready >>'{log}'; fi; \
+         hold ready; echo gone >>'{log}'",
+        daemon(Path::new(&early))
+    )
 }
 
 #[test]
@@ -177,31 +192,54 @@ fn one_that_is_ready_and_ends_at_once_was_started() {
 }
 
 #[test]
-fn one_that_never_gets_ready_is_given_up_and_killed_later() {
+fn one_that_is_ready_too_late_is_ended() {
+    test(|| async {
+        let setup = Setup::new("");
+        let (begun, go) = (setup.path("begun"), setup.path("go"));
+        setup
+            .fake
+            .answer("run", &format!("echo slow >&2; {}", slow(&begun, &go)));
+        let clock = async {
+            lines_written(&begun, 1).await;
+            jump(WAIT);
+            std::fs::write(&go, "").expect("the file");
+        };
+        let error = during(setup.start(), clock).await;
+        let detail = Shown::text("it was not ready within 60 s\nslow");
+        let engine = Kind::Docker;
+        assert_eq!(
+            error.expect_err("too late"),
+            Error::Start { engine, detail }
+        );
+        // No waiting here: the error came after the end
+        assert_eq!(lines(&begun)[1..], ["held till ready", "gone"]);
+    });
+}
+
+#[test]
+fn one_that_never_gets_ready_and_hangs_is_killed_ten_seconds_later() {
     test(|| async {
         let setup = Setup::new("");
         let (pids, let_go) = (setup.path("pids"), setup.path("let-go"));
         let script = format!(
-            "{}; echo slow >&2; echo $$ >>'{}'; exec sleep 60",
+            "{}; echo $$ >>'{}'; exec sleep 60",
             daemon(&let_go),
             pids.display()
         );
         setup.fake.answer("run", &script);
         let clock = async {
             lines_written(&pids, 1).await;
-            // Its message, written before, is read meanwhile
-            tokio::time::sleep(Duration::from_millis(50)).await;
             jump(WAIT);
+            // The next limit has to begin before it can pass
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(recorded_pids(&pids).iter().all(|&pid| exists(pid)));
+            assert!(!let_go.exists(), "nothing runs yet that would see it");
+            jump(FINISH_LIMIT);
         };
-        let error = during(setup.start(), clock).await.expect_err("never ready");
-        let detail = Shown::text("it was not ready within 60 s\nslow");
-        let engine = Kind::Docker;
-        assert_eq!(error, Error::Start { engine, detail });
-
-        lines_written(&let_go, 1).await;
-        assert!(recorded_pids(&pids).iter().all(|&pid| exists(pid)));
-        jump(FINISH_LIMIT);
+        let error = during(setup.start(), clock).await;
+        assert_eq!(error.expect_err("never ready").reason(), "start");
         assert_all_gone(recorded_pids(&pids), "the engine's program").await;
+        lines_written(&let_go, 1).await;
     });
 }
 
@@ -335,60 +373,54 @@ fn dropped_it_kills_the_program_and_lets_go_of_stdin() {
 }
 
 #[test]
-fn dropped_while_it_starts_it_may_undo_what_it_began() {
+fn dropped_while_it_starts_it_is_let_go_of_once_it_runs() {
     test(|| async {
-        // The engine's program made the container and is about to start it:
-        // it must live to see it end and be removed
         let setup = Setup::new("");
-        let (begun, gone) = (setup.path("begun"), setup.path("gone"));
-        let script = format!(
-            "echo x >>'{}'; hold up; sleep 0.2; echo gone >>'{}'",
-            begun.display(),
-            gone.display()
-        );
-        setup.fake.answer("run", &script);
+        let (begun, go) = (setup.path("begun"), setup.path("go"));
+        setup.fake.answer("run", &slow(&begun, &go));
         tokio::select! {
             _ = setup.start() => panic!("it is never ready"),
             () = lines_written(&begun, 1) => {}
         }
-        lines_written(&gone, 1).await;
+        std::fs::write(&go, "").expect("the file");
+        lines_written(&begun, 3).await;
+        assert_eq!(lines(&begun)[1..], ["held till ready", "gone"]);
     });
 }
 
 #[test]
-fn dropped_while_it_starts_a_program_that_hangs_is_killed() {
+fn a_program_that_does_not_undo_its_work_in_time_is_killed() {
     test(|| async {
         let setup = Setup::new("");
         let pids = setup.path("pids");
-        let script = format!("echo $$ >>'{}'; exec sleep 60", pids.display());
+        let script = format!("echo $$ >>'{}'; echo ready; exec sleep 60", pids.display());
         setup.fake.answer("run", &script);
-        tokio::select! {
-            _ = setup.start() => panic!("it is never ready"),
-            () = lines_written(&pids, 1) => {}
-        }
-        // The background work has to begin before its time can pass
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        jump(FINISH_LIMIT);
+        let held = setup.held().await;
+        let undone = tokio::task::spawn_blocking(|| undo(held, Duration::from_millis(50)));
+        undone.await.expect("it returns");
         assert_all_gone(recorded_pids(&pids), "the engine's program").await;
     });
 }
 
+/// As the CLI ends: it waits a moment for blocking tasks, then its process is
+/// gone, and with it everything that could still kill the program.
 #[test]
-fn a_runtime_that_ends_kills_what_was_given_up() {
+fn the_end_of_the_runtime_neither_waits_for_the_undoing_nor_stops_it() {
     must_end(|| {
         let setup = Setup::new("");
-        let pids = setup.path("pids");
-        let script = format!("echo $$ >>'{}'; exec sleep 60", pids.display());
-        setup.fake.answer("run", &script);
-        runtime().block_on(async {
+        let (begun, go) = (setup.path("begun"), setup.path("go"));
+        setup.fake.answer("run", &slow(&begun, &go));
+        let apvm = runtime();
+        apvm.block_on(async {
             tokio::select! {
                 _ = setup.start() => panic!("it is never ready"),
-                () = lines_written(&pids, 1) => {}
+                () = lines_written(&begun, 1) => {}
             }
         });
-        // Killed, but nobody is left to reap it
-        let pid = recorded_pids(&pids)[0].as_raw_nonzero().to_string();
-        assert!(apvm_process::test_support::stops_soon(&pid));
+        apvm.shutdown_timeout(Duration::from_millis(100));
+        std::fs::write(&go, "").expect("the file");
+        runtime().block_on(lines_written(&begun, 3));
+        assert_eq!(lines(&begun)[1..], ["held till ready", "gone"]);
     });
 }
 
@@ -410,18 +442,31 @@ fn a_terminals_interrupt_does_not_reach_it() {
     });
 }
 
+/// Node.js kills the scope at `process.exit()`, where the end of the process
+/// closes the pipe, and at the end of a worker, where the work is dropped.
 #[test]
-fn a_scope_that_is_killed_ends_it() {
+fn a_scope_does_not_kill_it_but_starts_none_once_it_is_closed() {
     test(|| async {
         let setup = Setup::new("");
-        let pids = setup.path("pids");
-        let script = format!("echo $$ >>'{}'; echo ready; exec sleep 60", pids.display());
+        let (begun, go) = (setup.path("begun"), setup.path("go"));
+        let script = format!(
+            "echo $$ >>'{}'; until [ -e '{}' ]; do sleep 0.02; done; hold ready",
+            begun.display(),
+            go.display()
+        );
         setup.fake.answer("run", &script);
         let scope = apvm_process::ProcessScope::new();
-        let mut held = scope.run(setup.held()).await;
-        // What Node.js does at `process.exit()`
-        scope.kill_all();
-        assert_eq!(held.ended(WAIT).await.expect("it ended").code, None);
-        assert_all_gone(recorded_pids(&pids), "the engine's program").await;
+        let exit = async {
+            lines_written(&begun, 1).await;
+            scope.kill_all();
+            std::fs::write(&go, "").expect("the file");
+        };
+        let held = during(scope.run(setup.start()), exit).await;
+        drop(held.expect("it was not killed while it started"));
+        assert_all_gone(recorded_pids(&begun), "the engine's program").await;
+
+        let refused = scope.run(setup.start()).await;
+        assert_eq!(refused.expect_err("a closed scope").reason(), "start");
+        assert_eq!(setup.fake.calls().len(), 1);
     });
 }
