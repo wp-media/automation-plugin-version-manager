@@ -1434,8 +1434,11 @@ export interface BuildOptions {
   /**
    * With `repoPath`, add the repository's staged, unstaged and untracked
    * (not ignored) changes on top of `HEAD` (defaults to `false`);
-   * `gitRef` must then resolve to `HEAD`'s commit. `true` without
-   * `repoPath` rejects with `InvalidArg`. `null` is absent.
+   * `gitRef` must then resolve to `HEAD`'s commit. Files named
+   * `*-licensed-*.zip` or `.apvm-licensed-*.tmp` hold a license key and
+   * are left out, a committed one is built as committed (a `warning`
+   * event). `true` without `repoPath` rejects with `InvalidArg`. `null`
+   * is absent.
    */
   includeUncommitted?: boolean | null
   /**

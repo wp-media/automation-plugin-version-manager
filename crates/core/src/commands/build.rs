@@ -16,6 +16,7 @@ use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
 use crate::commands::deadline::{BuildLimits, step, within};
 use crate::commands::from_repo;
+use crate::commands::licensed::{self, HoldSuccess, Stage};
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::commands::turn::{self, Turn, take_turn};
@@ -25,6 +26,7 @@ use crate::git::{
 };
 use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
+use crate::license::License;
 use crate::projects::{Project, ProjectRegistry};
 use apvm_config::Config;
 use apvm_storage::{ArtifactStore, BuildKey, BuildLocks, ReleaseMetadata, StoredArtifact};
@@ -81,6 +83,15 @@ pub struct BuildRequest {
     /// How long the build may take (see [`BuildLimits`]). Default: 1 h, and
     /// 30 min for each step.
     pub limits: BuildLimits,
+    /// Put this license into the delivered zip, which is then named
+    /// `<name>-licensed-<license's name>.zip` and, on Unix, readable by its
+    /// owner only. Only for a project whose plugin takes one (`wp-rocket`;
+    /// else [`LicenseError::NotSupported`](crate::LicenseError::NotSupported)
+    /// before any work), and not with an [`Self::output_dir`] in the cache
+    /// directory ([`Error::Cache`]). The build and the cache never see the
+    /// license, so it changes neither what is built nor what is reused.
+    /// Default `None`.
+    pub license: Option<License>,
 }
 
 impl BuildRequest {
@@ -103,6 +114,7 @@ impl BuildRequest {
             local: None,
             from_repo: None,
             limits: BuildLimits::default(),
+            license: None,
         }
     }
 
@@ -155,6 +167,14 @@ impl BuildRequest {
     #[must_use]
     pub fn limits(mut self, limits: BuildLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Put a license into the delivered zip (`None`: none). See
+    /// [`BuildRequest::license`](Self::license).
+    #[must_use]
+    pub fn license(mut self, license: Option<License>) -> Self {
+        self.license = license;
         self
     }
 
@@ -283,6 +303,8 @@ impl WarmRequest {
             local: None,
             from_repo: None,
             limits: self.limits,
+            // Nothing is delivered that could carry one.
+            license: None,
         }
     }
 }
@@ -297,7 +319,8 @@ impl WarmRequest {
 /// This type provides conversion methods to transform build output into
 /// storage-compatible formats. The build pipeline uses them itself to warm
 /// the artifact cache after a build; they remain public for consumers that
-/// maintain their own [`apvm_storage::ArtifactStore`]:
+/// maintain their own [`apvm_storage::ArtifactStore`]. A licensed build
+/// ([`Self::license`]) holds a key and must not be stored, so check that first:
 ///
 /// ```ignore
 /// let output = apvm
@@ -305,11 +328,13 @@ impl WarmRequest {
 ///     .await?;
 ///
 /// // Convert for a consumer-owned store (the built-in cache already did this)
-/// let store = ArtifactStore::open("/my/own/store")?;
-/// store.store(
-///     &output.to_build_metadata("backwpup"),
-///     &output.to_source_artifacts(),
-/// )?;
+/// if output.license.is_none() {
+///     let store = ArtifactStore::open("/my/own/store")?;
+///     store.store(
+///         &output.to_build_metadata("backwpup"),
+///         &output.to_source_artifacts(),
+///     )?;
+/// }
 /// ```
 #[derive(Debug)]
 pub struct BuildOutput {
@@ -337,6 +362,10 @@ pub struct BuildOutput {
     /// ([`BuildRequest::from_repo`]): its canonical `owner/repo`, as
     /// GitHub names it (after renames and transfers). `None` otherwise.
     pub from_repo: Option<String>,
+    /// The name of the license in the delivered zip
+    /// ([`BuildRequest::license`]); `None` without one. When set, the zip
+    /// holds the license's key.
+    pub license: Option<String>,
 }
 
 impl BuildOutput {
@@ -419,7 +448,9 @@ impl BuildOutput {
     /// # Returns
     ///
     /// A vector of [`SourceArtifact`] structs. Returns an empty vector if
-    /// no artifacts were produced.
+    /// no artifacts were produced, and for a licensed build
+    /// ([`Self::license`]): its zip holds a key and must never be stored.
+    /// Storing the empty vector fails, so check [`Self::license`] first.
     ///
     /// # Example
     ///
@@ -432,15 +463,13 @@ impl BuildOutput {
     /// }
     /// ```
     pub fn to_source_artifacts(&self) -> Vec<SourceArtifact> {
-        self.result
-            .artifacts
-            .iter()
-            .map(|a| SourceArtifact {
-                variant_id: a.variant_id.clone(),
-                path: a.path.clone(),
-                target_name: a.filename.clone(),
-            })
-            .collect()
+        self.storable_artifacts().map(source_artifact).collect()
+    }
+
+    /// The artifacts a store may keep: all, or none of a licensed build.
+    fn storable_artifacts(&self) -> impl Iterator<Item = &ProducedArtifact> {
+        let artifacts = self.result.artifacts.iter();
+        artifacts.filter(|_| self.license.is_none())
     }
 
     /// Check if a build at this commit already exists in storage.
@@ -523,6 +552,7 @@ impl BuildOutput {
     ///
     /// Returns [`SourceArtifact`]s for variants that don't exist in storage.
     /// This enables incremental storage where only new variants are copied.
+    /// Empty for a licensed build, as [`Self::to_source_artifacts`].
     ///
     /// # Arguments
     ///
@@ -547,18 +577,21 @@ impl BuildOutput {
             store.get_existing_variants(project, &self.result.version, &self.commit_short)?;
 
         let filtered: Vec<SourceArtifact> = self
-            .result
-            .artifacts
-            .iter()
+            .storable_artifacts()
             .filter(|a| !existing.contains(&a.variant_id))
-            .map(|a| SourceArtifact {
-                variant_id: a.variant_id.clone(),
-                path: a.path.clone(),
-                target_name: a.filename.clone(),
-            })
+            .map(source_artifact)
             .collect();
 
         Ok(filtered)
+    }
+}
+
+/// `artifact` in the form [`apvm_storage::ArtifactStore::store()`] takes.
+fn source_artifact(artifact: &ProducedArtifact) -> SourceArtifact {
+    SourceArtifact {
+        variant_id: artifact.variant_id.clone(),
+        path: artifact.path.clone(),
+        target_name: artifact.filename.clone(),
     }
 }
 
@@ -828,6 +861,7 @@ fn output_of_hit(hit: FastPathHit, request: &BuildRequest, resolved: &ResolvedRe
         local: None,
         // Another repository has no key (`BuildCommand::readable_commit`).
         from_repo: None,
+        license: None,
     }
 }
 
@@ -1233,6 +1267,12 @@ impl<'a> BuildCommand<'a> {
     /// `false`; only `warm_cache()` passes `true`, so the delivering behavior of
     /// `build()` can never be turned off through a [`BuildRequest`].
     ///
+    /// # Licenses
+    ///
+    /// The steps above never see [`BuildRequest::license`]: it is taken out
+    /// first, they deliver into a private folder, and the licensed copy goes
+    /// from there to `request.output_dir` (`commands::licensed`).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::PrivateRepoNoToken`] if the project's repository is
@@ -1245,7 +1285,10 @@ impl<'a> BuildCommand<'a> {
     /// [`Error::InvalidSourceRepo`], [`Error::SourceRepoNotFound`],
     /// [`Error::SourceRepoNotTrusted`], [`Error::SourceRepoApprovalStale`],
     /// [`Error::Cache`] (warming), [`Error::GitHub`] (a metadata lookup
-    /// GitHub refused other than with 404). Limits ([`BuildRequest::limits`]):
+    /// GitHub refused other than with 404). A license: [`Error::License`] for
+    /// a project that takes none, [`Error::Cache`] when warming, both before
+    /// any work, and [`Error::Sites`] when the build made no valid plugin zip
+    /// to put it in. Limits ([`BuildRequest::limits`]):
     /// [`Error::BuildTimedOut`], and [`Error::Config`] for one of zero.
     ///
     /// # Panics
@@ -1280,10 +1323,43 @@ impl<'a> BuildCommand<'a> {
     /// As [`execute`](Self::execute); nothing is left to store then.
     pub(crate) async fn produce(
         &self,
+        mut request: BuildRequest,
+        reporter: &dyn ProgressReporter,
+        warm_cache: bool,
+    ) -> Result<Produced> {
+        // Taken out: what builds and caches never sees the key.
+        let Some(license) = request.license.take() else {
+            return self.produce_plain(request, reporter, warm_cache).await;
+        };
+        licensed::refuse_warm(warm_cache)?;
+        let file = self.registry.license_file(&request.project, &license)?;
+        let hints = self.registry.plugin_hints()?;
+        let limit = request.limits.step;
+        let stage = Stage::replacing_output_of(&mut request, &self.config.cache_dir)?;
+        let mut produced = self
+            .produce_plain(request, &HoldSuccess(reporter), warm_cache)
+            .await?;
+        let inspect = stage.inspect(&produced.output, hints);
+        let package = within(limit, Some(step::ADD_LICENSE), inspect).await?;
+        // Nothing may be awaited from here on.
+        stage.deliver(&mut produced.output, &package, &license, &file, reporter)?;
+        Ok(produced)
+    }
+
+    /// [`produce`](Self::produce) without a license: the whole pipeline, the
+    /// same whether a license is added to its zip afterwards or not.
+    ///
+    /// # Errors
+    ///
+    /// As [`execute`](Self::execute); nothing is left to store then.
+    async fn produce_plain(
+        &self,
         request: BuildRequest,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<Produced> {
+        debug_assert!(request.license.is_none(), "the key must stay in `produce`");
+
         // 1. Look up project in registry.
         let project_info = self.registry.get(&request.project)?;
 
@@ -2068,6 +2144,7 @@ impl<'a> BuildCommand<'a> {
             version_override,
             local: None,
             from_repo: target.other_repo_name(),
+            license: None,
         };
 
         // Best-effort warm: record the full delivered set under its
@@ -2752,6 +2829,7 @@ impl<'a> BuildCommand<'a> {
             local: None,
             // Never another repository's (`from_repo::refuse_release_ref`).
             from_repo: None,
+            license: None,
         };
 
         // Best-effort warm: cache the full delivered asset set under this tag.
@@ -2832,6 +2910,9 @@ mod step_limit_tests;
 
 #[cfg(all(test, unix))]
 mod stop_tests;
+
+#[cfg(all(test, unix))]
+mod license_tests;
 
 #[cfg(all(test, unix))]
 mod turn_tests;
@@ -4087,6 +4168,7 @@ mod tests {
             version_override: None,
             local: None,
             from_repo: None,
+            license: None,
         }
     }
 

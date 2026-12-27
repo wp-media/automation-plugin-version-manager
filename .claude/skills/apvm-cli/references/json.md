@@ -175,7 +175,7 @@ there is no report (`error`, `aborted`).
  artifacts: [{variant: id|null, filename, path: str|null, size,
               origin: "built"|"cache"|"downloaded"}],
  local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null,
- output_dir: str|null}
+ license: name|null, output_dir: str|null}
 ```
 
 - `input` is the reference as typed, trimmed and without the `#` of `#123`.
@@ -192,6 +192,8 @@ there is no report (`error`, `aborted`).
 - With `--warm-cache`, `output_dir` is `null` and each `path` is in the cache,
   or `null` when the file could not be cached (exit 0; a `build` notice says why).
 - `local` is set with `--repo`, `from_repo` with `--from-repo`.
+- `license` is the name of the license in the zip: `null`, as no command puts one
+  in yet.
 
 ## list and info
 

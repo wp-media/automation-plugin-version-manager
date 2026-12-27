@@ -11,17 +11,7 @@
 //! ([`Builder::license_file`](crate::build::plugins::Builder::license_file));
 //! ask through [`ProjectRegistry::license_file`](crate::projects::ProjectRegistry::license_file).
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called once builds can be licensed")
-)]
 pub(crate) mod embed;
-// For the writer, the filter and the delivery of licensed zips, which come
-// later: whoever adds the last missing caller is told to remove this.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called once licensed zips are written")
-)]
 pub(crate) mod names;
 mod store;
 #[cfg(test)]

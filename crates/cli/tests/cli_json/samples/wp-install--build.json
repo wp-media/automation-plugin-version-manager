@@ -233,7 +233,8 @@
       "repo_dir": "<SCRATCH>/repo",
       "uncommitted": false
     },
-    "from_repo": null
+    "from_repo": null,
+    "license": null
   },
   "notices": [
     {

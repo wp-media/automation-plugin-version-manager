@@ -1,13 +1,13 @@
 //! A bounded-memory scan of the patch [`super::tracked`] wrote: the paths
-//! it changes and the symlinks it creates, read back from the file itself so
+//! it changes, and the symlinks and regular files it leaves, read back from the file itself so
 //! the overlay can check exactly what `git apply` will do.
 //!
 //! Only header lines matter. With `--no-renames` each file section starts
 //! with `diff --git a/<path> b/<path>` (the same path twice, C-quoted by git
-//! when it holds special bytes). A section leaves a symlink when it has a
-//! `new mode 120000` or `new file mode 120000` line, or, for a link that
-//! stays a link (retargeted), an `index <old>..<new> 120000` line. No other
-//! patch line can start like these: content lines start with ` `, `+`, `-`
+//! when it holds special bytes). What a section leaves is told by the mode in
+//! its `new mode <mode>` or `new file mode <mode>` line or, when the mode
+//! stays the same, at the end of its `index <old>..<new> <mode>` line, for
+//! binary files too; a deletion has none of these. No other patch line can start like these: content lines start with ` `, `+`, `-`
 //! or `\`, and base85 binary lines contain no space.
 
 use std::collections::HashSet;
@@ -21,15 +21,18 @@ use crate::{Error, Result};
 /// The start of a file section's header.
 const DIFF_HEADER: &[u8] = b"diff --git ";
 
-/// The mode lines that make the current file a symlink.
-const SYMLINK_MODE_LINES: [&[u8]; 2] = [b"new mode 120000", b"new file mode 120000"];
+/// The start of the lines that give the current file a mode.
+const MODE_LINES: [&[u8]; 2] = [b"new mode ", b"new file mode "];
 
 /// The start of a blob-id line; it ends with the mode when the mode is
 /// unchanged.
 const INDEX_LINE: &[u8] = b"index ";
 
-/// The end of an `index` line of a link that stays a link.
-const SYMLINK_INDEX_SUFFIX: &[u8] = b" 120000";
+/// git's mode for a symbolic link.
+const SYMLINK_MODE: &[u8] = b"120000";
+
+/// How git's modes for regular files start (`100644`, `100755`).
+const REGULAR_MODE_PREFIX: &[u8] = b"100";
 
 /// Longest header line accepted (a path is far shorter); longer content
 /// lines are only skipped.
@@ -46,6 +49,8 @@ pub(super) struct PatchScan {
     pub paths: HashSet<PathBuf>,
     /// Paths the patch leaves as symlinks (created, or retargeted).
     pub symlinks: HashSet<PathBuf>,
+    /// Paths the patch leaves as regular files (created or changed).
+    pub files: HashSet<PathBuf>,
 }
 
 /// A line-by-line scanner fed arbitrary chunks; keeps at most [`MAX_LINE`]
@@ -121,22 +126,34 @@ impl Scanner {
                 })?;
             self.scan.paths.insert(path.clone());
             self.current = Some(path);
-        } else if is_symlink_line(line) {
+        } else if let Some(mode) = mode_left(line) {
             let path = self
                 .current
                 .clone()
-                .ok_or("a symlink mode line before any file header")?;
-            self.scan.symlinks.insert(path);
+                .ok_or("a mode line before any file header")?;
+            if mode == SYMLINK_MODE {
+                self.scan.symlinks.insert(path);
+            } else if mode.starts_with(REGULAR_MODE_PREFIX) {
+                self.scan.files.insert(path);
+            }
         }
         Ok(())
     }
 }
 
-/// Whether `line` says the current section leaves a symlink (see the
+/// The mode `line` says the current section leaves its file with (see the
 /// module docs).
-fn is_symlink_line(line: &[u8]) -> bool {
-    SYMLINK_MODE_LINES.contains(&line)
-        || (line.starts_with(INDEX_LINE) && line.ends_with(SYMLINK_INDEX_SUFFIX))
+///
+/// # Returns
+/// `None` for a line that names no such mode.
+fn mode_left(line: &[u8]) -> Option<&[u8]> {
+    if let Some(ids) = line.strip_prefix(INDEX_LINE) {
+        let space = ids.iter().position(|byte| *byte == b' ')?;
+        return Some(&ids[space + 1..]);
+    }
+    MODE_LINES
+        .iter()
+        .find_map(|start| line.strip_prefix(*start))
 }
 
 /// Scans the patch file at `path`.
@@ -296,16 +313,43 @@ mod tests {
                 set(&["m", "sp ace\u{e9}\t", "l"]),
                 "{size}"
             );
+            assert_eq!(scanned.files, set(&["f", "s.sh"]), "{size}");
+        }
+    }
+
+    #[test]
+    fn finds_what_each_kind_of_section_leaves() {
+        let binary = "GIT binary patch\nliteral 2\nJcmZSh001\n\nliteral 0\nHcmV?d00001\n\n";
+        for (section, is_file, is_link) in [
+            ("new file mode 100644\nindex 0000..ab12\n", true, false),
+            ("new file mode 100755\nindex 0000..ab12\n", true, false),
+            ("index ab12..cd34 100644\n", true, false),
+            (
+                "old mode 100644\nnew mode 100755\nindex ab12..cd34\n",
+                true,
+                false,
+            ),
+            ("new file mode 120000\nindex 0000..ab12\n", false, true),
+            ("index ab12..cd34 120000\n", false, true),
+            ("deleted file mode 100644\nindex ab12..0000\n", false, false),
+            ("index ab12..cd34 160000\n", false, false),
+        ] {
+            let patch = format!("diff --git a/x b/x\n{section}{binary}");
+            let scanned = scan(patch.as_bytes(), 5).expect("scan");
+            assert_eq!(scanned.files.len(), usize::from(is_file), "{section}");
+            assert_eq!(scanned.symlinks.len(), usize::from(is_link), "{section}");
         }
     }
 
     #[test]
     fn content_lines_are_never_headers() {
         let patch = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n\
-                      -diff --git a/x b/x\n+new file mode 120000\n new mode 120000\n";
+                      -diff --git a/x b/x\n+new file mode 120000\n new mode 120000\n\
+                      +new mode 100644\n-index a..b 100644\n";
         let scanned = scan(patch, 5).expect("scan");
         assert_eq!(scanned.paths, set(&["f"]));
         assert!(scanned.symlinks.is_empty());
+        assert!(scanned.files.is_empty());
     }
 
     #[test]
@@ -330,6 +374,7 @@ mod tests {
             b"diff --git \"a/x\" b/x\n",
             b"diff --git \"a/x\\q\" \"b/x\\q\"\n",
             b"new file mode 120000\n",
+            b"index a..b 100644\n",
         ] {
             assert!(
                 scan(patch, 3).is_err(),

@@ -69,7 +69,7 @@ fn assert_stopped_in(step: &str, error: &Error) {
 /// # Returns
 ///
 /// The limited steps, in order, without repetitions.
-async fn limited_steps(
+pub(super) async fn limited_steps(
     fixture: &Fixture,
     github: &GitHubClient,
     request: BuildRequest,

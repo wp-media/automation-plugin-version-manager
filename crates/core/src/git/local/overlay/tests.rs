@@ -1447,6 +1447,16 @@ fn warnings_name_the_path_with_control_characters_escaped() {
             "Skipped untracked 'pipe' (not a regular file)",
         ),
         (
+            OverlayWarning::LicensedZip(PathBuf::from("o/a\u{1b}-licensed-b.zip")),
+            "Skipped 'o/a\\u{1b}-licensed-b.zip' (its name says that it holds a license key, \
+             which must not end up in a build)",
+        ),
+        (
+            OverlayWarning::LicensedZipChange(PathBuf::from("a\n-licensed-b.zip")),
+            "Built 'a\\u{a}-licensed-b.zip' as committed, without any change to it (its name \
+             says that it holds a license key, which must not end up in a build)",
+        ),
+        (
             OverlayWarning::InvalidPath("x\u{fffd}".into()),
             "Skipped untracked path 'x\u{fffd}' (not valid UTF-8)",
         ),
@@ -1525,4 +1535,311 @@ async fn the_users_fsmonitor_hook_never_runs() {
         .expect("git");
     assert!(out.status.success());
     assert!(marker.exists(), "control: git without the override runs it");
+}
+
+/// Content no build may hold: a stand-in for a zip with a key.
+const LICENSED: &[u8] = b"PK fakekey1";
+
+/// The [`OverlayWarning::LicensedZip`]s of `paths`.
+fn licensed_zips(paths: &[&str]) -> Vec<OverlayWarning> {
+    let warning = |path: &&str| OverlayWarning::LicensedZip(PathBuf::from(path));
+    paths.iter().map(warning).collect()
+}
+
+/// Fails when a file under `root`, `.git` aside, holds [`LICENSED`].
+fn assert_no_licensed_content(root: &Path) {
+    let entries = walkdir::WalkDir::new(root).into_iter();
+    for entry in entries.filter_entry(|e| e.file_name() != ".git") {
+        let entry = entry.expect("walk");
+        if entry.file_type().is_file() {
+            let bytes = std::fs::read(entry.path()).expect("read");
+            assert_ne!(bytes, LICENSED, "{}", entry.path().display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn untracked_licensed_zips_are_left_out_wherever_they_are() {
+    let src = source();
+    let zips = [
+        ".apvm-licensed-Ab3dEf.tmp",
+        "a-licensed-b (1).zip",
+        "a-licensed-b.zip",
+        "out/A-LICENSED-B.ZIP",
+        "out/deep/er/a-licensed-b.zip",
+    ];
+    for zip in zips {
+        write(src.path(), zip, LICENSED);
+    }
+    // Ignored as before, so not worth a warning.
+    write(src.path(), "logs/.gitignore", b"*\n");
+    write(src.path(), "logs/a-licensed-b.zip", LICENSED);
+    write(src.path(), "out/a.zip", b"plain");
+    write(src.path(), "m", b"changed\n");
+    let r = replay(src.path()).await;
+    assert_eq!(r.overlay.warnings(), licensed_zips(&zips));
+    assert_no_licensed_content(&r.clone);
+    assert_eq!(read(&r.clone, "out/a.zip"), b"plain");
+    assert_eq!(read(&r.clone, "m"), b"changed\n");
+    assert_eq!((r.stats.modified, r.stats.untracked), (1, 1));
+}
+
+#[tokio::test]
+async fn licensed_zips_added_to_the_index_are_left_out() {
+    let src = source();
+    let zips = [
+        "changed-licensed-b.zip",
+        "intent-licensed-b.zip",
+        "out/STAGED-licensed-b.ZIP",
+        "out/glob[x]-licensed-b.zip",
+        "sp ace-licensed-\u{fc}.zip",
+    ];
+    for zip in zips {
+        write(src.path(), zip, LICENSED);
+    }
+    write(src.path(), "changed-licensed-b.zip", b"first");
+    write(src.path(), "new", b"added\n");
+    git(src.path(), &["add", "-N", "intent-licensed-b.zip"], DATE);
+    git(src.path(), &["add", "new", "out", zips[0], zips[4]], DATE);
+    write(src.path(), "changed-licensed-b.zip", LICENSED);
+    let r = replay(src.path()).await;
+    assert_eq!(r.overlay.warnings(), licensed_zips(&zips));
+    assert_no_licensed_content(&r.clone);
+    assert!(!r.clone.join("changed-licensed-b.zip").exists());
+    assert_eq!(read(&r.clone, "new"), b"added\n");
+    assert_eq!(r.stats.modified, 1, "only 'new'");
+}
+
+/// A path git quotes, with bytes that are not UTF-8 (which macOS refuses).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn licensed_zips_with_odd_bytes_in_their_path_are_left_out() {
+    use std::os::unix::ffi::OsStrExt;
+    let src = source();
+    let name = |bytes| std::ffi::OsStr::from_bytes(bytes);
+    let staged = Path::new(name(b"d\xe9\n")).join(name(b"a\xff\t-licensed-\"b.zip"));
+    let untracked = Path::new(name(b"e\xe9\n")).join(name(b"a\xff\t-licensed-\"b.zip"));
+    for path in [&staged, &untracked] {
+        let path = src.path().join(path);
+        std::fs::create_dir(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, LICENSED).expect("write");
+    }
+    // `git add d*`: a glob, since the helper takes text only.
+    git(src.path(), &["add", "d*"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(
+        r.overlay.warnings(),
+        [staged, untracked].map(OverlayWarning::LicensedZip)
+    );
+    assert_no_licensed_content(&r.clone);
+    assert!(r.overlay.is_empty());
+}
+
+#[tokio::test]
+async fn a_clone_whose_only_change_is_a_licensed_zip_has_nothing_to_apply() {
+    for is_staged in [false, true] {
+        let src = source();
+        write(src.path(), "a-licensed-b.zip", LICENSED);
+        if is_staged {
+            git(src.path(), &["add", "."], DATE);
+        }
+        let r = replay(src.path()).await;
+        assert!(r.overlay.is_empty(), "staged: {is_staged}");
+        assert_eq!(r.overlay.warnings(), licensed_zips(&["a-licensed-b.zip"]));
+        assert_eq!(status(&r.clone), "", "staged: {is_staged}");
+    }
+}
+
+#[tokio::test]
+async fn licensed_zips_are_left_out_of_a_repository_given_by_a_subdirectory() {
+    let src = source();
+    write(src.path(), "root-licensed-b.zip", LICENSED);
+    write(src.path(), "sub/a-licensed-b.zip", LICENSED);
+    write(src.path(), "sub/f", b"kept");
+    git(src.path(), &["add", "sub"], DATE);
+    let repo = LocalRepo::open(&src.path().join("sub"))
+        .await
+        .expect("open");
+    let overlay = repo.snapshot_head().await.expect("snapshot");
+    let (_holder, clone) = clone_of(src.path());
+    overlay.apply(&clone).await.expect("apply");
+    assert_eq!(
+        overlay.warnings(),
+        licensed_zips(&["sub/a-licensed-b.zip", "root-licensed-b.zip"])
+    );
+    assert_no_licensed_content(&clone);
+    assert_eq!(read(&clone, "sub/f"), b"kept");
+}
+
+#[tokio::test]
+async fn a_licensed_zip_staged_and_then_deleted_is_no_change() {
+    let src = source();
+    write(src.path(), "a-licensed-b.zip", LICENSED);
+    git(src.path(), &["add", "."], DATE);
+    std::fs::remove_file(src.path().join("a-licensed-b.zip")).expect("rm");
+    let r = replay(src.path()).await;
+    assert_eq!(r.overlay.warnings(), []);
+    assert!(r.overlay.is_empty());
+    assert_eq!(status(&r.clone), "");
+}
+
+/// [`source`] with `c-licensed-b.zip` committed, holding `committed`.
+fn source_with_committed_zip() -> TempDir {
+    let src = source();
+    write(src.path(), "c-licensed-b.zip", b"committed");
+    git(src.path(), &["add", "."], DATE);
+    git(src.path(), &["commit", "-qm", "c2"], DATE);
+    src
+}
+
+#[tokio::test]
+async fn a_committed_licensed_zip_stays_without_a_warning() {
+    let src = source_with_committed_zip();
+    write(src.path(), "m", b"changed\n");
+    let r = replay(src.path()).await;
+    assert_eq!(r.overlay.warnings(), []);
+    assert_eq!(read(&r.clone, "c-licensed-b.zip"), b"committed");
+}
+
+/// Its new content, and the key in it, is in no commit.
+#[tokio::test]
+async fn a_committed_licensed_zip_written_again_is_built_as_committed() {
+    for is_staged in [false, true] {
+        let src = source_with_committed_zip();
+        write(src.path(), "c-licensed-b.zip", LICENSED);
+        if is_staged {
+            git(src.path(), &["add", "."], DATE);
+        }
+        let r = replay(src.path()).await;
+        assert_eq!(
+            r.overlay.warnings(),
+            [OverlayWarning::LicensedZipChange(PathBuf::from(
+                "c-licensed-b.zip"
+            ))]
+        );
+        assert_eq!(read(&r.clone, "c-licensed-b.zip"), b"committed");
+        assert!(r.overlay.is_empty(), "staged: {is_staged}");
+    }
+}
+
+#[tokio::test]
+async fn a_committed_licensed_zip_removed_is_removed_from_the_build() {
+    // Deleted, or no longer tracked (`rm --cached`) but still there.
+    for is_kept in [false, true] {
+        let src = source_with_committed_zip();
+        git(
+            src.path(),
+            &["rm", "-q", "--cached", "c-licensed-b.zip"],
+            DATE,
+        );
+        if !is_kept {
+            std::fs::remove_file(src.path().join("c-licensed-b.zip")).expect("rm");
+        }
+        let r = replay(src.path()).await;
+        assert!(!r.clone.join("c-licensed-b.zip").exists());
+        let warned: &[&str] = if is_kept { &["c-licensed-b.zip"] } else { &[] };
+        assert_eq!(r.overlay.warnings(), licensed_zips(warned));
+    }
+}
+
+/// Fails unless the snapshot of `src` is refused when its
+/// `c-licensed-b.zip` is written after the changed paths were listed.
+async fn assert_late_zip_refused(src: TempDir) {
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+    let base = repo.head_sha().await.expect("head");
+    let listed = tracked::list(&repo.root, &base).await.expect("list");
+    let unchanged = tracked::capture_listed(&repo.root, &base, &listed).await;
+    unchanged.expect("nothing written yet");
+
+    // A link is replaced, not followed.
+    let _ = std::fs::remove_file(src.path().join("c-licensed-b.zip"));
+    write(src.path(), "c-licensed-b.zip", LICENSED);
+
+    match tracked::capture_listed(&repo.root, &base, &listed).await {
+        Err(Error::LocalRepo { reason, .. }) => assert_eq!(
+            reason,
+            "changed while it was being read: 'c-licensed-b.zip' appeared; run the build again"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_committed_licensed_zip_written_while_the_changes_are_read_is_refused() {
+    assert_late_zip_refused(source_with_committed_zip()).await;
+
+    // Listed as a deletion.
+    let src = source_with_committed_zip();
+    std::fs::remove_file(src.path().join("c-licensed-b.zip")).expect("rm");
+    assert_late_zip_refused(src).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_made_a_licensed_zip_while_the_changes_are_read_is_refused() {
+    for src in [source_with_committed_zip(), source()] {
+        let zip = src.path().join("c-licensed-b.zip");
+        let _ = std::fs::remove_file(&zip);
+        std::os::unix::fs::symlink("m", zip).expect("symlink");
+        git(src.path(), &["add", "c-licensed-b.zip"], DATE);
+        assert_late_zip_refused(src).await;
+    }
+}
+
+#[tokio::test]
+async fn a_rename_is_judged_by_its_new_name() {
+    let src = source();
+    git(src.path(), &["mv", "r", "r-licensed-b.zip"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(r.overlay.warnings(), licensed_zips(&["r-licensed-b.zip"]));
+    assert!(!r.clone.join("r").exists());
+    assert!(!r.clone.join("r-licensed-b.zip").exists());
+
+    // Away from such a name: a plain file like any other (documented).
+    let src = source_with_committed_zip();
+    git(src.path(), &["mv", "c-licensed-b.zip", "c.zip"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(r.overlay.warnings(), []);
+    assert_eq!(read(&r.clone, "c.zip"), b"committed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_folders_and_submodules_named_like_a_licensed_zip_are_handled_as_such() {
+    let src = source();
+    std::os::unix::fs::symlink("m", src.path().join("l-licensed-b.zip")).expect("symlink");
+    std::os::unix::fs::symlink("m", src.path().join("staged-licensed-b.zip")).expect("symlink");
+    write(src.path(), "f-licensed-b.zip/f", b"in a folder");
+    git(src.path(), &["add", "staged-licensed-b.zip"], DATE);
+    for repository in ["n-licensed-b.zip", "s-licensed-b.zip"] {
+        let nested = src.path().join(repository);
+        std::fs::create_dir(&nested).expect("mkdir");
+        git(&nested, &["init", "--quiet"], DATE);
+        git(&nested, &["commit", "-q", "--allow-empty", "-m", "s"], DATE);
+    }
+    git(src.path(), &["add", "s-licensed-b.zip"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(
+        r.overlay.warnings(),
+        [
+            OverlayWarning::Submodule(PathBuf::from("s-licensed-b.zip")),
+            OverlayWarning::Symlink(PathBuf::from("l-licensed-b.zip")),
+            OverlayWarning::NestedRepository(PathBuf::from("n-licensed-b.zip")),
+        ]
+    );
+    assert_eq!(read(&r.clone, "f-licensed-b.zip/f"), b"in a folder");
+    let staged = std::fs::read_link(r.clone.join("staged-licensed-b.zip"));
+    assert_eq!(staged.expect("a link"), Path::new("m"));
+}
+
+/// A link to a zip that is left out leads nowhere in the clone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_link_to_a_licensed_zip_refuses_the_build() {
+    let src = source();
+    write(src.path(), "a-licensed-b.zip", LICENSED);
+    std::os::unix::fs::symlink("a-licensed-b.zip", src.path().join("latest.zip")).expect("symlink");
+    git(src.path(), &["add", "latest.zip"], DATE);
+    let refusal = apply_refusal(src.path()).await;
+    assert!(refusal.contains("nowhere: 'latest.zip'"), "{refusal}");
 }

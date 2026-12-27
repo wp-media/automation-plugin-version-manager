@@ -53,13 +53,20 @@ const RELEASE_ROUTE: &str = "/repos/test/repo/releases/tags/v1.0.0";
 // ---- the stage --------------------------------------------------------------
 
 /// Run `test`, the body of this module's test `name`, in a process of its own
-/// with an empty temp directory; a hanging test fails.
+/// ([`in_own_temp_of`]).
 fn in_own_temp(name: &str, test: impl FnOnce() + Send + 'static) {
+    in_own_temp_of(module_path!(), name, test);
+}
+
+/// Run `test`, the body of the test `name` in the module `path`
+/// (`module_path!()`), in a process of its own with an empty temp directory; a
+/// hanging test fails.
+pub(super) fn in_own_temp_of(path: &str, name: &str, test: impl FnOnce() + Send + 'static) {
     if std::env::var_os(CHILD_ENV).is_some() {
         return must_end(test);
     }
     let temp = TempDir::new().unwrap();
-    let (_, module) = module_path!().split_once("::").unwrap();
+    let (_, module) = path.split_once("::").unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
         .env(CHILD_ENV, "1")
@@ -404,9 +411,9 @@ fn stopped_in_a_build_step() {
 /// it handed work to a blocking thread. The first number varies a little
 /// between runs, with the timing of processes; the second does not.
 #[derive(Default)]
-struct Reached {
-    pauses: usize,
-    blocking: usize,
+pub(super) struct Reached {
+    pub(super) pauses: usize,
+    pub(super) blocking: usize,
 }
 
 /// Keeps blocking threads that start waiting while it is shut.
@@ -443,7 +450,10 @@ impl Gate {
 ///
 /// The output of work that was not stopped, or `None` once all that stopped
 /// work left to blocking threads is done.
-fn stop_when<T>(stop: impl Fn(&Reached) -> bool, work: impl Future<Output = T>) -> Option<T> {
+pub(super) fn stop_when<T>(
+    stop: impl Fn(&Reached) -> bool,
+    work: impl Future<Output = T>,
+) -> Option<T> {
     let gate = Arc::new(Gate::default());
     let (starts, ends) = (Arc::clone(&gate), Arc::clone(&gate));
     // One thread is kept busy and an idle one ends at once, so every task

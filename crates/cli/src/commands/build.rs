@@ -108,7 +108,10 @@ const MAX_LIMIT_SECS: u64 = 24 * 60 * 60;
     --uncommitted     Adds staged, unstaged and untracked (not ignored)
                       changes on top of HEAD (<GIT_REF> must be HEAD's commit)
 
-  --uncommitted: untracked symlinks are skipped (warning); it refuses
+  --uncommitted: untracked symlinks are skipped (warning), and so are
+  files named *-licensed-*.zip or .apvm-licensed-*.tmp (any case), staged
+  ones too: they hold a license key (a committed one is built as
+  committed; warning if changed); it refuses
   symlinks that resolve outside the repository, including committed ones;
   files marked assume-unchanged/skip-worktree are built as committed
   (warning); only committed .gitattributes rules apply to line endings.
@@ -278,8 +281,10 @@ pub struct OriginArgs {
     /// changes on top of HEAD
     ///
     /// <GIT_REF> must resolve to HEAD's commit. Untracked symlinks are
-    /// skipped; symlinks that resolve outside the repository, committed
-    /// ones included, refuse the build; assume-unchanged/skip-worktree
+    /// skipped, and so are files that hold a license key by their name
+    /// (`*-licensed-*.zip`, `.apvm-licensed-*.tmp`; a committed one is built
+    /// as committed); symlinks that resolve outside the repository,
+    /// committed ones included, refuse the build; assume-unchanged/skip-worktree
     /// files are built as committed (warning); only committed
     /// `.gitattributes` rules apply to line endings.
     #[arg(long, requires = "repo")]
@@ -2168,6 +2173,7 @@ mod tests {
             version_override: None,
             local,
             from_repo: None,
+            license: None,
         }
     }
 

@@ -4,7 +4,7 @@
 //! Checked for every way to deliver but a real asset download (its URL is
 //! GitHub's own). Hermetic: the repository is a `file://` one, GitHub a fake.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use crate::commands::{ForkApproval, LocalSource};
 use crate::error::{Error, Result};
 use crate::git::testutil::{file_url, make_remote_repo};
 use crate::github::ReleaseAsset;
+use crate::license::{License, LicenseFile};
 use crate::projects::{Project, ProjectRegistry};
 
 /// The JSON of release `v1.0.0` of `test/repo`, with the asset `plugin.zip`.
@@ -49,6 +50,10 @@ pub(super) struct SourceBuilder {
     pub(super) setup: Option<String>,
     /// Shell code run first by its build step.
     pub(super) before_package: String,
+    /// The plugin zip its build step copies, in place of packaging `f`.
+    pub(super) plugin_zip: Option<PathBuf>,
+    /// Whether it takes a license, as WP Rocket does.
+    pub(super) license_file: bool,
 }
 
 impl Builder for SourceBuilder {
@@ -72,7 +77,12 @@ impl Builder for SourceBuilder {
             .collect()
     }
     fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
-        let script = format!("{}\ncp f plugin.zip", self.before_package);
+        let packaged = self.plugin_zip.as_deref().unwrap_or(Path::new("f"));
+        let script = format!(
+            "{}\ncp '{}' plugin.zip",
+            self.before_package,
+            packaged.display()
+        );
         vec![BuildStep::new("package", script)]
     }
     fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
@@ -84,6 +94,12 @@ impl Builder for SourceBuilder {
     }
     fn matches_release_asset(&self, asset_name: &str) -> bool {
         asset_name.starts_with("plugin")
+    }
+    fn license_file(&self, license: &License) -> Option<LicenseFile> {
+        self.license_file.then(|| LicenseFile {
+            name: "licence-data.php",
+            content: format!("<?php // {} {}", license.email(), license.expose_key()),
+        })
     }
 }
 
@@ -181,7 +197,7 @@ impl Fixture {
 }
 
 /// Run `work`, checking at each of its pauses that `out` is still empty.
-async fn never_waits_after_delivery<T>(out: &Path, work: impl Future<Output = T>) -> T {
+pub(super) async fn never_waits_after_delivery<T>(out: &Path, work: impl Future<Output = T>) -> T {
     let mut work = pin!(work);
     std::future::poll_fn(|context| {
         let polled = work.as_mut().poll(context);

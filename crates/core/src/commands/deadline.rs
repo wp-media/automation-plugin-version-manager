@@ -48,6 +48,7 @@ pub struct BuildLimits {
     /// - the builder's own name of a step: each tool install, setup or build
     ///   command;
     /// - `download the release`: all assets together;
+    /// - `add the license`: inspecting the built zip, with a license only;
     /// - `write the cache`: of a warm only.
     ///
     /// Two of them do not end the build: an optional tool that is not
@@ -71,6 +72,9 @@ pub(crate) mod step {
     pub(crate) const CLAIM: &str = "look for another build";
     /// All assets of a release.
     pub(crate) const DOWNLOAD: &str = "download the release";
+    /// Inspecting the zip a license goes into. Writing the licensed one is not
+    /// awaited.
+    pub(crate) const ADD_LICENSE: &str = "add the license";
     /// The cache write of a warm.
     pub(crate) const WRITE_CACHE: &str = "write the cache";
 }

@@ -2147,6 +2147,7 @@ mod tests {
             version_override: None,
             local: None,
             from_repo: None,
+            license: None,
         };
         Built::new("imagify", &output, |_| false)
     }

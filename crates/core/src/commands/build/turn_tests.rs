@@ -96,10 +96,13 @@ impl Builder for MarkedBuilder {
     }
     fn build_commands(&self, _: &BuildContext, _: &str, variants: &[&str]) -> Vec<BuildStep> {
         let variants = Self::chosen(variants).join(" ");
+        // A stall fails after some 2 minutes, so that the script of a killed
+        // test run does not live on.
         let script = format!(
             "marks='{}'\n\
              echo \"$$\" >> \"$marks/{RUNS}\"\n\
-             while [ -e \"$marks/{STALL}\" ]; do sleep 0.02; done\n\
+             i=0; while [ -e \"$marks/{STALL}\" ]; do\n\
+             i=$((i + 1)); [ $i -lt 6000 ] || exit 9; sleep 0.02; done\n\
              if [ -e \"$marks/{FAIL}\" ]; then exit 3; fi\n\
              for variant in {variants}; do echo \"run $$\" > \"$variant.zip\"; done",
             self.marks.display()

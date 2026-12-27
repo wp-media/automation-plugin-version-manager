@@ -20,6 +20,10 @@
 //!   repositories, special files and paths with a `.git` component; each
 //!   skip is an [`OverlayWarning`]. Hard links are copied as regular files
 //!   (the same content `git add` would commit).
+//! - zips that hold a license key, going by their name
+//!   ([`names::may_hold_license`]): never taken from the work tree, or a key
+//!   would end up in a normal build. An untracked or newly added one is left
+//!   out, a committed one is built as committed; each with a warning.
 //! - tracked files marked assume-unchanged or skip-worktree: git reports no
 //!   changes to them, so they are built as committed and listed in one
 //!   [`OverlayWarning::HiddenFromGit`].
@@ -47,6 +51,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use super::{LocalRepo, git_at, git_in, local_error, source_git};
+use crate::license::names;
 use crate::{Error, Result};
 
 mod clone_links;
@@ -101,6 +106,13 @@ pub enum OverlayWarning {
     NestedRepository(PathBuf),
     /// Neither a regular file, a directory nor a symlink (FIFO, socket, …).
     SpecialFile(PathBuf),
+    /// A file, untracked or newly added to the index, whose name says that
+    /// it holds a license key (`*-licensed-*.zip` or apvm's temporary
+    /// `.apvm-licensed-*.tmp`, any case).
+    LicensedZip(PathBuf),
+    /// A committed file with such a name that differs from its commit (or
+    /// was only touched): built as committed.
+    LicensedZipChange(PathBuf),
     /// A path that is not valid UTF-8 where the platform requires it
     /// (shown lossily).
     InvalidPath(String),
@@ -129,7 +141,9 @@ impl LocalRepo {
     /// Captures the work tree's uncommitted changes against the commit
     /// `base` (the full SHA the build checks out; the caller checks it is
     /// `HEAD`'s, right before): staged and unstaged edits, deletions, mode
-    /// changes and binaries (as a patch), and untracked, non-ignored files.
+    /// changes and binaries (as a patch), and untracked, non-ignored files;
+    /// never the content of a file whose name says that it holds a license
+    /// key ([`OverlayWarning::LicensedZip`]).
     /// The index is never written; the only possible write is by a clean
     /// filter the user configured (e.g. git-lfs under `.git/lfs`, see the
     /// module docs).
@@ -351,6 +365,18 @@ impl fmt::Display for OverlayWarning {
             Self::SpecialFile(path) => {
                 write!(f, "Skipped untracked {} (not a regular file)", shown(path))
             }
+            Self::LicensedZip(path) => write!(
+                f,
+                "Skipped {} (its name says that it holds a license key, which must not end \
+                 up in a build)",
+                shown(path)
+            ),
+            Self::LicensedZipChange(path) => write!(
+                f,
+                "Built {} as committed, without any change to it (its name says that it \
+                 holds a license key, which must not end up in a build)",
+                shown(path)
+            ),
             Self::InvalidPath(path) => write!(
                 f,
                 "Skipped untracked path '{}' (not valid UTF-8)",
@@ -386,6 +412,12 @@ fn write_hidden(f: &mut fmt::Formatter<'_>, paths: &[PathBuf]) -> fmt::Result {
 /// `path` in single quotes with control characters escaped, for messages.
 fn shown(path: &Path) -> String {
     format!("'{}'", apvm_sites::printable(&path.to_string_lossy()))
+}
+
+/// Whether `path`'s last component says that the file holds a license key
+/// ([`names::may_hold_license`]).
+fn may_hold_license(path: &Path) -> bool {
+    path.file_name().is_some_and(names::may_hold_license)
 }
 
 /// `path` when it is safe to join under a work-tree root: relative, only
@@ -458,10 +490,12 @@ async fn classify_untracked(root: &Path, raw: &[u8]) -> Result<Untracked> {
         Untracked::Skipped(OverlayWarning::Symlink(path))
     } else if kind.is_dir() {
         Untracked::Skipped(OverlayWarning::NestedRepository(path))
-    } else if kind.is_file() {
-        Untracked::File(path)
-    } else {
+    } else if !kind.is_file() {
         Untracked::Skipped(OverlayWarning::SpecialFile(path))
+    } else if may_hold_license(&path) {
+        Untracked::Skipped(OverlayWarning::LicensedZip(path))
+    } else {
+        Untracked::File(path)
     })
 }
 

@@ -70,7 +70,7 @@ Status: **planned** for **3.8.0** ([issue #1](https://github.com/wp-media/automa
 | D12 | **What results show:** the license's name. `apvm build` also warns not to share the zip. Email only in `apvm license` output | |
 | D13 | **`apvm uninstall`** keeps `~/.apvm`, licenses included, as it keeps the token. Its text does not change | Removing the last license deletes `licenses.json` |
 | D14 | **Library:** the caller gives a `License` value; the core reads no default path. **napi takes a stored name only** | Same rule as config and inventory. One way in means one place where a key can come from |
-| D15 | **`--uncommitted` leaves out licensed zips:** untracked files, and files newly added to the index, whose name matches `*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder). One warning per file. The rule is wider than apvm's own names, so a copy such as `… (1).zip` is caught too | §1, first trap. A name is all there is to go by; a file left out by mistake is told |
+| D15 | **`--uncommitted` leaves out licensed zips:** untracked files, and files newly added to the index, whose name matches `*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder). A committed one is built as committed, with a warning if it changed. One that appears while the changes are read refuses the build. One warning per file. The rule is wider than apvm's own names, so a copy such as `… (1).zip` is caught too | §1, first trap. A name is all there is to go by; a file left out by mistake is told |
 | D16 | **An unknown license name is never repeated**, and refused arguments of `apvm license` are not quoted, on stderr either | It may be the key, typed in the wrong place |
 
 ## 3. Security: what this protects, and what not
@@ -312,7 +312,7 @@ A `tempfile` in the target's folder (`TEMP_PREFIX`, `TEMP_SUFFIX`; mode `0600`, 
 - New `OverlayWarning::LicensedZip(PathBuf)`: `Skipped '{path}' (its name says that it holds a license key, which must not end up in a build)`.
 - `classify_untracked`: a **regular file** whose last component is `names::may_hold_license` → `Skipped(LicensedZip)`. Links, folders and special files keep their own warnings. `git ls-files --others` lists every file, so an output directory inside the clone is covered.
 
-**`core/src/git/local/overlay/tracked.rs`, `capture`:** the same for files newly added to the index (`git add .`): entries with old mode `000000` and such a name join `submodules` in the excluded pathspecs, and give the new warning. A file that is in the base commit stays: the clone holds it anyway, and so does everyone who can read the repository (§3).
+**`core/src/git/local/overlay/tracked.rs`, `capture`:** the same for files newly added to the index (`git add .`): entries with old mode `000000` and such a name join `submodules` in the excluded pathspecs, and give the new warning. A committed one is built as committed, with a warning (`LicensedZipChange`) if it changed: its new content, and a key in it, is in no commit. If the patch still leaves a regular file with such a name (written after the changed paths were listed), the build is refused.
 
 **Nothing else to do:** the build reports each `OverlayWarning` as `BuildEvent::Warning`, which already reaches the text output (`⚠ …`), `--json` (a `build` notice; `apvm wp install` too) and napi's progress events (`warning`). There is no "dirty clone" check in apvm that such a file could trip.
 
@@ -342,10 +342,13 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
     licensed::refuse_warm(warm_cache)?;
     let file = self.registry.license_file(&request.project, &license)?; // before any work
     let hints = self.registry.plugin_hints()?;
-    let stage = licensed::Stage::replacing(&mut request.output_dir)?; // keeps the real one
-    let held = licensed::HoldSuccess::new(reporter);
-    let mut produced = self.produce_plain(request, &held, warm_cache).await?;
-    stage.deliver(&mut produced.output, &license, &file, &hints, reporter).await?;
+    let limit = request.limits.step;
+    // Keeps the real output directory; refuses one in the cache.
+    let stage = Stage::replacing_output_of(&mut request, &self.config.cache_dir)?;
+    let mut produced = self.produce_plain(request, &HoldSuccess(reporter), warm_cache).await?;
+    let inspect = stage.inspect(&produced.output, hints);
+    let package = within(limit, Some(step::ADD_LICENSE), inspect).await?; // the last await
+    stage.deliver(&mut produced.output, &package, &license, &file, reporter)?;
     Ok(produced)
 }
 ```
@@ -354,7 +357,9 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
 
 - `Stage`: a temporary folder (`apvm-license-`, `0700` set at creation as in `private_dir.rs`) and the real output directory. It only ever holds unlicensed zips.
 - `HoldSuccess`: a `ProgressReporter` that passes every event on but `BuildSucceeded`, whose paths are the stage's.
-- `Stage::deliver`: (a) exactly one artifact, else `Error::Build`: WP Rocket has no variants, and with several a failure could leave half of them delivered; (b) `apvm_sites::ops::staging::inspect` the staged zip (the last await; a refusal names the file, not the temporary folder); (c) then **without any await**: `create_output_dir`, `embed` to `licensed_name(filename, license.name())`; (d) set `output.license`, `result.build_dir` and the artifact's `path`, `filename`, `size` (`origin` stays: `cache` or `built` is still true); (e) report `StepCompleted` with the label `Added license '<name>'` (command text: `licence-data.php`), then `BuildSucceeded` with the final paths. The root folder comes from `package.slug()`.
+- **Not into the cache:** an output directory in the cache directory is refused (`Error::Cache`, naming both) before any work, and again right before the zip is written. In a cached build's own folder, `ArtifactStore::repair` would take the licensed zip for that build after the database is lost. Real paths are compared (`build::fs::real_path`: missing folders, links, `..`), with the cache off too.
+- `Stage::inspect`, in the limited step `add the license`: (a) exactly one artifact, else `Error::Build`: WP Rocket has no variants, and with several a failure could leave half of them delivered; (b) `apvm_sites::ops::staging::inspect` the staged zip (a refusal names the file, not the temporary folder).
+- `Stage::deliver`, **not async**, so nothing can be awaited in it: (c) `create_output_dir`, `embed` to `licensed_name(filename, license.name())`; (d) set `output.license`, `result.build_dir` and the artifact's `path`, `filename`, `size` (`origin` stays: `cache` or `built` is still true); (e) report `StepCompleted` with the label `Added license '<name>'` (command text: `licence-data.php`), then `BuildSucceeded` with the final paths. The root folder comes from `package.slug()`.
 - `refuse_warm`: `Error::Cache`, as `local_build::refuse_warm` (kept total; no request can ask for it).
 
 4. `to_source_artifacts*`: empty when `license` is set; say so in the docs (D9).

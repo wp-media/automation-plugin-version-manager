@@ -222,10 +222,14 @@ top of `HEAD` (`<GIT_REF>` must resolve to `HEAD`'s commit), reported as
 `⚠ Building with uncommitted changes: N modified (P MB patch), M untracked
 files (U MB); this build is not reproducible and is not cached`. Untracked
 symlinks, nested git repositories and changed submodules are skipped with a
-warning; symlinks that resolve outside the repository (or into `.git`) refuse
-the build, **committed ones included**; files marked assume-unchanged or
-skip-worktree are built as committed (warning); only committed
-`.gitattributes` rules apply to line endings.
+warning, and so are files whose name says that they hold a license key,
+untracked or staged: `*-licensed-*.zip` (any case, any folder; apvm's own
+temporary `.apvm-licensed-*.tmp` too). A committed file with such a name is
+built as committed, with a warning if it changed. Only the name counts: one
+that you rename, unpack or commit is packed. Symlinks that resolve outside the
+repository (or into `.git`) refuse the build, **committed ones included**; files
+marked assume-unchanged or skip-worktree are built as committed (warning); only
+committed `.gitattributes` rules apply to line endings.
 
 **Trust:** building runs the clone's npm/composer scripts with your
 permissions, so a clone that may not hold code of the registry repository's
