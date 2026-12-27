@@ -647,7 +647,7 @@ SSH flags (shared by `defaults`, `add`, `edit`): `[--user] [--port] [--key]
 |------------|-----------|
 | `defaults` | `[SSH flags] [--ssh-binary] [--unset <FIELD>]…` — no change flags = show; `--key` is the one main key |
 | `add <ID>` | `--host <HOST> [SSH flags] [--name] [--notes] [--no-test \| --trust-new-host-key]` — tests SSH first (see below) |
-| `edit <ID>` | the `add` SSH flags, `--name`, `--notes` + `[--unset <FIELD>]…` (at least one change; `<FIELD>` is the flag's name, e.g. `--unset key,jump`); never connects |
+| `edit <ID>` | `[--host <HOST>] [SSH flags] [--name] [--notes]` + `[--unset <FIELD>]…` (at least one change; `<FIELD>` is the flag's name, e.g. `--unset key,jump`); never connects |
 | `list` / `show <ID>` | `show` prints the effective (merged) SSH settings and where each comes from |
 | `remove <ID>` | `[--cascade] [-y\|--yes]` — refused while sites use it unless `--cascade`; asks first, and **needs `-y` when stdin is not a terminal** |
 | `test <ID>…` | `[--trust-new-host-key]` — logs in to each server (repeats once, up to 4 at a time) and shows the login user, its groups, and where `sudo`, `runuser`, a checksum tool and `wp` are; exit 1 if any failed |
@@ -1343,7 +1343,7 @@ token never breaks a public build's clone.
 | `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
 | `<argument> contains a stored license key, which is not repeated here: …` (`--license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If the value really contains it by chance, pass it another way (the commit instead of a branch, a group instead of a site) or rename it. Never ask for the key or read the license file. |
 | `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
-| `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. A path that starts so: `./–license`. |
+| `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. With nothing missing (`… ./out –license reseller`) the error is `unexpected argument found`. A path that starts so: `./–license`. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |
