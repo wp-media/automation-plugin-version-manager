@@ -22,7 +22,7 @@ use serde_json::Value;
 use common::key::{self, KEY, assert_no_key, find_key, unzipped};
 use common::rocket::{self, DEVELOP, EMPTY_LICENSE};
 use common::terminal::{Streams, Terminal};
-use common::{APVM, Sandbox, assert_exit, spawn_retrying_busy, stderr, stdout};
+use common::{APVM, Sandbox, assert_exit, spawn_retrying_busy, stderr, stdout, unwritable};
 
 /// What a build delivers without a license, and with `reseller`.
 const PLAIN: &str = "wp-rocket-3.23.5.zip";
@@ -59,17 +59,22 @@ impl Lab {
         Some(lab)
     }
 
-    /// `apvm --verbose <args>` that logs everything, ready to run.
-    fn command(&self, args: &[&str]) -> Command {
+    /// `apvm <args>`, ready to run.
+    fn quiet(&self, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_for(Path::new(APVM));
         command
             .env("PATH", rocket::path(&self.sandbox))
             .env("TMPDIR", self.sandbox.scratch().join("tmp"))
-            .env("RUST_LOG", "trace")
             // Nothing listens there: a download fails.
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .arg("--verbose")
             .args(args);
+        command
+    }
+
+    /// `apvm --verbose <args>` that logs everything, ready to run.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.quiet(&[&["--verbose"], args].concat());
+        command.env("RUST_LOG", "trace");
         command
     }
 
@@ -765,6 +770,28 @@ fn a_build_with_any_stream_redirected_does_not_use_the_default() {
             shown.told += &fs::read_to_string(log).expect("a log");
         }
         assert_not_used(shown, line);
+    }
+}
+
+#[test]
+fn a_default_not_used_stops_no_build_whose_stderr_can_not_be_written() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (dir, out) = lab.out("out");
+    for more in [&[][..], &["--json"]] {
+        for (what, broken) in unwritable() {
+            // Without `--verbose`, which needs its stderr.
+            let mut command = lab.quiet(&[&["build"], &DEVELOP[..], &[&*out], more].concat());
+            let ran = command.stdin(Stdio::null()).stderr(broken).output();
+            let ran = ran.expect("apvm runs");
+            assert_exit(&ran, 0);
+            assert_eq!(names_in(&dir), [PLAIN], "{what} {more:?}");
+            fs::remove_file(dir.join(PLAIN)).expect("removed");
+            if !more.is_empty() {
+                let told = notices(&document(&ran), "default_license_not_used");
+                assert_eq!(told, [NOT_WITH_JSON], "{what}");
+            }
+        }
     }
 }
 

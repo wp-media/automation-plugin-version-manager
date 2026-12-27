@@ -407,6 +407,26 @@ impl View {
     /// * `message` - What to tell
     fn tell(&self, label: &str, kind: &'static str, message: &str) {
         status::print_line(&format!("{label}: {message}"));
+        self.note(kind, message);
+    }
+
+    /// [`Self::tell`], but a stderr that can't be written stops nothing: for
+    /// what must not change how the build ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `label`, `kind`, `message` - As there
+    fn try_tell(&self, label: &str, kind: &'static str, message: &str) {
+        status::try_print_line(&format!("{label}: {message}"));
+        self.note(kind, message);
+    }
+
+    /// Keep a notice for the document, if there is one.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind`, `message` - As for [`Self::tell`]
+    fn note(&self, kind: &'static str, message: &str) {
         if let Some(notes) = &self.notes {
             notes.add(kind, message);
         }

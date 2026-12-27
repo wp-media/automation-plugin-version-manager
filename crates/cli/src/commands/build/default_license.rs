@@ -106,7 +106,8 @@ pub(super) fn name(
         DefaultUse::NoTerminal => NO_TERMINAL,
     };
     if store.has_default() {
-        view.tell("Note", NOT_USED, why_not);
+        // Best effort: a default that is not used must not stop a program.
+        view.try_tell("Note", NOT_USED, why_not);
     }
     Ok(None)
 }

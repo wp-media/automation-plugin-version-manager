@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use common::key::{self, KEY, assert_no_key, find_key, unzipped};
 use common::rocket::{self, EMPTY_LICENSE};
 use common::terminal::{Streams, Terminal};
-use common::{APVM, assert_exit, spawn_retrying_busy, stderr, stdout};
+use common::{APVM, assert_exit, spawn_retrying_busy, stderr, stdout, unwritable};
 use lab::{Lab, set_mode};
 
 /// Installing the stand-in from GitHub, as git here has it. 1.0 is the only
@@ -392,4 +392,28 @@ fn a_default_license_never_reaches_a_site_and_is_told_so() {
     assert_eq!(shop.uploaded_license(), EMPTY_LICENSE);
     assert_eq!(shop.holding_the_key(), [""; 0].map(PathBuf::from));
     assert!(!shop.logs().contains("license"), "{}", shop.logs());
+}
+
+#[test]
+fn a_default_not_used_stops_no_install_whose_stderr_can_not_be_written() {
+    let Some(shop) = Shop::new() else { return };
+    key::set_default(&shop.lab.sandbox);
+    // A build shown as text ends without a stderr, whatever licenses there are.
+    for more in [&["--dry-run"][..], &["--force", "-y", "--json"]] {
+        for (what, broken) in unwritable() {
+            let sandbox = &shop.lab.sandbox;
+            let mut command = sandbox.command_for(Path::new(APVM));
+            command
+                .env("PATH", rocket::path(sandbox))
+                .env("TMPDIR", sandbox.scratch().join("tmp"))
+                .args(["wp", "install"])
+                .args([ROCKET, more].concat());
+            let ran = command.stdin(Stdio::null()).stderr(broken).output();
+            assert_exit(&ran.expect("apvm runs"), 0);
+            if more[0] != "--dry-run" {
+                assert_eq!(shop.uploaded_license(), EMPTY_LICENSE, "{what}");
+                fs::remove_file(shop.uploaded()).expect("removed");
+            }
+        }
+    }
 }
