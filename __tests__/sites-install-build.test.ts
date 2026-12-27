@@ -14,7 +14,7 @@ import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle
 // the refusals, a dry run and plans no site acts on, none of which may build
 // (the instance's cache directory is removed after create(): a build would
 // make it again), and `repoPath` builds the build rejects offline (unusable,
-// untrusted). The build itself needs the network: the gated E2Es at the
+// untrusted, or stopped at a time limit). The build itself needs the network: the gated E2Es at the
 // end (APVM_E2E_BUILD=1 with the E2E harness and a GitHub token), including
 // ConfirmationRequired: a reason only binding the built package reveals (a
 // network-only build on a multisite: network_restore). napi has no hook to
@@ -102,6 +102,27 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
     return lab.wpCalls(name).filter((call) => verbs.some((verb) => call.startsWith(`plugin ${verb} `)));
   }
 
+  /** The run log's last line, without its timestamp: a failed call's `failed: <code>: <message>`. */
+  function lastLine(log: string): string {
+    return (readFileSync(log, 'utf8').trimEnd().split('\n').at(-1) ?? '').replace(/^\S+ /, '');
+  }
+
+  /** A git repository `name` in the lab with one commit (`head`) and no `origin`. */
+  async function commitRepo(name: string): Promise<{ repoPath: string; head: string }> {
+    const repoPath = lab.path(name);
+    await mkdir(repoPath);
+    const git = (...args: string[]): string => {
+      const run = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: repoPath, encoding: 'utf8' });
+      if (run.status !== 0) throw new Error(`git ${args.join(' ')}: ${run.stderr}`);
+      return run.stdout.trim();
+    };
+    git('init', '-q');
+    await writeFile(join(repoPath, 'backwpup.php'), '<?php\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+    return { repoPath, head: git('rev-parse', 'HEAD') };
+  }
+
   it('rejects bad input (InvalidArg) and a variant conflict (VariantConflict) before any build, connection or log', async () => {
     // Every ssh call this server gets is logged: there must be none.
     const sshLog = lab.path('refusals-ssh.log');
@@ -121,7 +142,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['empty gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: '' }), /`options\.gitRef` must not be empty$/],
       ['empty version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '' }), /`options\.version` must not be empty$/],
       ['unsafe version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '1; touch x' }), /^apvm\.installBuild\(\): `options\.version` must use letters, digits, '\.', '_', '\+' or '-' \(max 64 characters\), got '1; touch x'$/],
-      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted, fromRepo\)$/],
+      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted, fromRepo, buildTimeoutMs, buildStepTimeoutMs\)$/],
       ['variants not a list', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: 'free' } as never), /`options\.variants` must be an array of strings/],
       ['non-boolean noCache', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, noCache: 1 } as never), /`options\.noCache` must be a boolean/],
       ['non-boolean allowBindConfirmations', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, allowBindConfirmations: 'yes' } as never), /`options\.allowBindConfirmations` must be a boolean/],
@@ -156,6 +177,16 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['fromRepo with a release gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 'o/r' }), /^apvm\.installBuild\(\): `fromRepo` can't build a `release:` `gitRef`/],
       ['non-string fromRepo', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 1 } as never), /`options\.fromRepo` must be a string/],
       ['null fromRepo beside a release gitRef', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], fromRepo: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      // The build's time limits: build()'s range, but a wrong type rejects too. `null` and `undefined` are the default.
+      ['buildTimeoutMs 0', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, buildTimeoutMs: 0 }), /^apvm\.installBuild\(\): `buildTimeoutMs` must be a whole number of milliseconds from 1 to 86400000 \(24 h\), got 0$/],
+      ['fractional buildStepTimeoutMs', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, buildStepTimeoutMs: 1.5 }), /^apvm\.installBuild\(\): `buildStepTimeoutMs` must be a whole number of milliseconds from 1 to 86400000 \(24 h\), got 1\.5$/],
+      // @ts-expect-error — a string is not a number of milliseconds.
+      ['string buildTimeoutMs', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, buildTimeoutMs: '1000' }), /^apvm\.installBuild\(\): `options\.buildTimeoutMs` must be a number, got a string$/],
+      // @ts-expect-error — nor for a step.
+      ['string buildStepTimeoutMs', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, buildStepTimeoutMs: '1000' }), /^apvm\.installBuild\(\): `options\.buildStepTimeoutMs` must be a number, got a string$/],
+      ['build()’s timeoutMs', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, timeoutMs: 1000 } as never), /unknown field `options\.timeoutMs`/],
+      ['null time limits', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], buildTimeoutMs: null, buildStepTimeoutMs: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      ['undefined time limits', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], buildTimeoutMs: undefined, buildStepTimeoutMs: undefined }, undefined, onBuild), /all install to 'backwpup-pro'/],
     ];
     for (const [label, code, call, message] of refused) {
       const error = await rejection(call());
@@ -241,13 +272,54 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
     expect(readdirSync(tmp)).toStrictEqual([]);
   }, PLAN_CALL_WORST_MS);
 
+  it('dryRun with time limits records them and builds nothing', async () => {
+    const { name, tmp, manager } = await fresh('');
+    const { builds, onBuild } = buildRecorder();
+    const plan: JsPlanReport = await apvm.installBuild(
+      manager,
+      { sites: ['shop'] },
+      { ...BACKWPUP_FREE, variants: ['free'], dryRun: true, buildTimeoutMs: 7_200_000, buildStepTimeoutMs: 1500 },
+      undefined,
+      onBuild,
+    );
+    expect(plan).toMatchObject({ operation: 'install', dryRun: true, ok: true, packages: [] });
+    expect(readFileSync(plan.log!, 'utf8')).toContain('version - no-cache no build-timeout 2 h build-step-timeout 1500 ms\n');
+    await settle();
+    expect(builds).toStrictEqual([]);
+    expect(existsSync(cacheDir)).toBe(false);
+    expect(changes(name)).toStrictEqual([]);
+    expect(readdirSync(tmp)).toStrictEqual([]);
+  }, PLAN_CALL_WORST_MS);
+
+  it('a build stopped at a time limit rejects with BuildTimedOut, naming the option to raise, no site changed', async () => {
+    const { name, tmp, manager } = await fresh('');
+    // Offline: a local repository, approved. 1 ms ends its build at once.
+    const { repoPath } = await commitRepo('time-limit-repo');
+    const local = { project: 'backwpup', gitRef: 'HEAD', variants: ['free'], repoPath, trustFork: true };
+    for (const option of ['buildTimeoutMs', 'buildStepTimeoutMs'] as const) {
+      const stopped = (await rejection(
+        apvm.installBuild(manager, { sites: ['shop'] }, { ...local, [option]: 1 }),
+      )) as { code?: string; message: string; log?: string; timeoutMs?: number; step?: string | null };
+      expect(stopped.code, option).toBe('BuildTimedOut');
+      expect(stopped.timeoutMs, option).toBe(1);
+      // Which step was stopped depends on the machine.
+      if (option === 'buildTimeoutMs') expect(stopped.step).toBeNull();
+      else expect(stopped.step).toEqual(expect.any(String));
+      const hint = `. To give it longer, raise the option \`${option}\` (milliseconds) of \`installBuild()\``;
+      expect(stopped.message.endsWith(hint), stopped.message).toBe(true);
+      expect(lastLine(stopped.log!)).toBe(`failed: build_timed_out: ${stopped.message}`);
+    }
+    await settle();
+    expect(changes(name)).toStrictEqual([]);
+    expect(lab.wpPlugins(name)).toBe('');
+    expect(readdirSync(tmp)).toStrictEqual([]);
+  }, 2 * PLAN_CALL_WORST_MS);
+
   it('a repoPath build rejects when the build opens the repository (unusable: InvalidArg; no origin: LocalRepoNotTrusted), no site changed', async () => {
     // A site with steps, so the call plans, then builds: offline, as a local build needs no network.
     const { name, tmp, manager } = await fresh('');
     const shop = { sites: ['shop'] };
     const local = { project: 'backwpup', gitRef: 'HEAD', variants: ['free'] };
-    // The run log's last line, without its timestamp: the call's `failed: <code>: <message>`.
-    const lastLine = (log: string): string => (readFileSync(log, 'utf8').trimEnd().split('\n').at(-1) ?? '').replace(/^\S+ /, '');
 
     // Absolute, but no repository there.
     const unusable = (await rejection(
@@ -258,17 +330,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
     expect(lastLine(unusable.log!)).toBe(`failed: invalid_input: ${unusable.message}`);
 
     // A repository with a commit but no `origin`: untrusted, rejected before anything is cloned or run.
-    const repoPath = lab.path('no-origin-repo');
-    await mkdir(repoPath);
-    const git = (...args: string[]): void => {
-      const run = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: repoPath });
-      if (run.status !== 0) throw new Error(`git ${args.join(' ')}: ${run.stderr}`);
-    };
-    git('init', '-q');
-    await writeFile(join(repoPath, 'backwpup.php'), '<?php\n');
-    git('add', '.');
-    git('commit', '-q', '-m', 'init');
-    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, encoding: 'utf8' }).stdout.trim();
+    const { repoPath, head } = await commitRepo('no-origin-repo');
     const untrusted = (await rejection(apvm.installBuild(manager, shop, { ...local, repoPath }))) as {
       code?: string;
       message: string;

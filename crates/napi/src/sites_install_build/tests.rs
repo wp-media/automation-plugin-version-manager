@@ -501,13 +501,14 @@ fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
 }
 
 #[test]
-fn a_build_stopped_at_a_limit_says_how_to_install_one_that_needs_longer() {
+fn a_build_stopped_at_a_limit_says_how_to_give_it_longer() {
     for (step, option) in [
-        (Some("npm ci".to_string()), "`stepTimeoutMs`"),
-        (None, "`timeoutMs`"),
+        (Some("npm ci".to_string()), "buildStepTimeoutMs"),
+        (None, "buildTimeoutMs"),
     ] {
         let limit = std::time::Duration::from_secs(1800);
         let err = apvm_core::Error::BuildTimedOut { limit, step };
+        let told = err.to_string();
         let lines = std::cell::RefCell::new(Vec::new());
         let noted = noted(Failure::Core(err), |line| {
             lines.borrow_mut().push(line.to_string());
@@ -520,20 +521,97 @@ fn a_build_stopped_at_a_limit_says_how_to_install_one_that_needs_longer() {
             message.contains("did not finish within 30 min"),
             "{message}"
         );
-        // The cache comes first: it needs no zips to handle.
-        let warm = format!("first with `warmCache()` and a higher {option} (milliseconds; same");
-        assert!(message.contains(&warm), "{message}");
-        assert!(message.contains("`build()` and that option"), "{message}");
-        assert!(!message.contains("apvm build"), "{message}");
-        assert!(
-            message.ends_with("then pass the zips to `install()`"),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "{told}. To give it longer, raise the option `{option}` (milliseconds) of \
+                 `installBuild()`"
+            )
         );
         assert_eq!(
             lines.into_inner(),
             [format!("failed: build_timed_out: {message}")]
         );
     }
+}
+
+#[test]
+fn a_build_stopped_at_the_longest_limit_gets_no_advice() {
+    for step in [Some("npm ci".to_string()), None] {
+        let limit = std::time::Duration::from_secs(24 * 60 * 60);
+        let err = apvm_core::Error::BuildTimedOut { limit, step };
+        assert_eq!(retry_hint(&err), None);
+        assert_eq!(core(&err), Rejection::core(&err));
+    }
+}
+
+#[test]
+fn the_time_limits_are_whole_milliseconds_up_to_a_day_each_its_default_when_absent() {
+    let defaults = BuildLimits::default();
+    let millis = |ms| Some(std::time::Duration::from_millis(ms));
+    assert_eq!(install_limits(None, None), Ok(defaults));
+    for (given, limit) in [(1.0, 1), (1_500.0, 1_500), (86_400_000.0, 86_400_000)] {
+        assert_eq!(
+            install_limits(Some(given), None),
+            Ok(BuildLimits {
+                build: millis(limit),
+                ..defaults
+            })
+        );
+        assert_eq!(
+            install_limits(None, Some(given)),
+            Ok(BuildLimits {
+                step: millis(limit),
+                ..defaults
+            })
+        );
+    }
+    // Both; a step limit above the build's is fine.
+    assert_eq!(
+        install_limits(Some(1.0), Some(86_400_000.0)),
+        Ok(BuildLimits {
+            build: millis(1),
+            step: millis(86_400_000),
+        })
+    );
+}
+
+#[test]
+fn a_time_limit_out_of_range_is_refused_naming_the_call_and_the_option() {
+    for (value, shown) in [
+        (0.0, "0"),
+        (-1.0, "-1"),
+        (1.5, "1.5"),
+        (f64::NAN, "NaN"),
+        (f64::INFINITY, "Infinity"),
+        (86_400_001.0, "86400001"),
+        // As a 32-bit integer this would wrap to 1.
+        (4_294_967_297.0, "4294967297"),
+    ] {
+        let refused = |option: &str| {
+            Err(format!(
+                "apvm.installBuild(): `{option}` must be a whole number of milliseconds from 1 \
+                 to 86400000 (24 h), got {shown}"
+            ))
+        };
+        assert_eq!(install_limits(Some(value), None), refused("buildTimeoutMs"));
+        assert_eq!(
+            install_limits(None, Some(value)),
+            refused("buildStepTimeoutMs")
+        );
+    }
+}
+
+#[test]
+fn the_time_limits_are_this_call_s_keys() {
+    let all = keys();
+    for key in [INSTALL_LIMITS.build, INSTALL_LIMITS.step] {
+        assert!(all.contains(&key), "{key}");
+        // install() builds nothing.
+        assert!(!KEYS.contains(&key), "{key}");
+    }
+    // build()'s names are not this call's: they would read as the install's.
+    assert!(!all.contains(&"timeoutMs") && !all.contains(&"stepTimeoutMs"));
 }
 
 #[test]

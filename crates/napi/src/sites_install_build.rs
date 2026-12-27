@@ -42,6 +42,11 @@
 //! `repoPath` and a `release:` `gitRef` are refused when the call is read;
 //! the repository is looked up when the build starts.
 //!
+//! `buildTimeoutMs` / `buildStepTimeoutMs` limit the build only, never the
+//! work on the sites ([`install_limits`]: `build()`'s range and defaults,
+//! refused when the call is read). A build stopped at one rejects with
+//! `BuildTimedOut`, no site changed, its message naming the option to raise.
+//!
 //! A failure after the run log started is noted in it (`failed: <code>:
 //! <message>`, the §4.5 snake_case code, as the CLI's), and the rejection
 //! carries the log's path as `err.log` when it was written whole, else
@@ -56,7 +61,7 @@ use std::sync::Arc;
 
 use apvm_core::deploy::{error_code, runs_steps, unapplied};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildOutput, BuildPackageRequest, BuiltPackages, DeployError};
+use apvm_core::{BuildLimits, BuildOutput, BuildPackageRequest, BuiltPackages, DeployError};
 use apvm_sites::Targets;
 use apvm_sites::ops::model::PackageSource;
 use apvm_sites::ops::plan::{BatchPlan, Unbound};
@@ -67,7 +72,7 @@ use napi::bindgen_prelude::{Either, Null, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
-use crate::error::{approval_hint, limit_option};
+use crate::error::{approval_hint, longer_hint, named_limit_option};
 use crate::progress::JsProgressReporter;
 use crate::sites::{
     Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
@@ -78,7 +83,9 @@ use crate::sites_lifecycle::Operation;
 use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
 use crate::sites_progress::JsSiteEvent;
 use crate::sites_query::read_targets;
-use crate::types::{JsBuildEvent, JsBuildOutput, build_sources, fork_approval};
+use crate::types::{
+    INSTALL_LIMITS, JsBuildEvent, JsBuildOutput, build_sources, fork_approval, named_limits,
+};
 
 /// The method, for messages.
 pub const INSTALL_BUILD: &str = "apvm.installBuild()";
@@ -97,6 +104,8 @@ const BUILD_KEYS: &[&str] = &[
     "repoPath",
     "includeUncommitted",
     "fromRepo",
+    "buildTimeoutMs",
+    "buildStepTimeoutMs",
 ];
 
 /// What `apvm.installBuild()` resolves with: a `dryRun`'s plan, else the
@@ -176,6 +185,25 @@ pub struct JsInstallBuildOptions {
     /// `build()`'s properties, when the build starts unless
     /// `approvedForkCommit` / `trustFork` approves it. `null` is absent.
     pub from_repo: Option<Either<String, Null>>,
+    /// The longest time for the whole build, in **milliseconds**, as
+    /// `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);
+    /// anything else rejects with `InvalidArg` before anything is reached.
+    /// Defaults to 3600000 (1 h). It limits the build only, not the plan or
+    /// the work on the sites. A build that reaches it rejects with
+    /// `BuildTimedOut` (`err.timeoutMs`, `err.step`: `null`), no site
+    /// changed. `null` is the default.
+    ///
+    /// Time spent waiting for another build of the same artifacts counts: at
+    /// most a quarter of `buildTimeoutMs`, or `buildStepTimeoutMs` if shorter
+    /// (15 min by default).
+    pub build_timeout_ms: Option<Either<f64, Null>>,
+    /// The longest time for each step of the build, in **milliseconds**, as
+    /// `build()`'s `stepTimeoutMs`, with the range of `buildTimeoutMs`.
+    /// Defaults to 1800000 (30 min). A step that reaches it rejects with
+    /// `BuildTimedOut` (`err.timeoutMs`, `err.step`: its name), no site
+    /// changed. `buildTimeoutMs` still ends the whole build: raise both for a
+    /// step that needs longer. `null` is the default.
+    pub build_step_timeout_ms: Option<Either<f64, Null>>,
     /// Where the plugin is already installed. Default `fail`.
     pub if_installed: Option<JsIfInstalled>,
     /// Activate each plugin after installing it, then check that WordPress
@@ -316,9 +344,25 @@ impl OriginFields {
 ///
 /// # Arguments
 ///
-/// * `message` - A shared helper's refusal ([`fork_approval`], [`build_sources`])
+/// * `message` - A shared helper's refusal ([`fork_approval`],
+///   [`build_sources`], [`named_limits`])
 fn named(message: String) -> String {
     format!("{INSTALL_BUILD}: {message}")
+}
+
+/// The build's time limits (pure): `build()`'s range and defaults, under
+/// this call's names ([`INSTALL_LIMITS`]).
+///
+/// # Arguments
+///
+/// * `build` - `buildTimeoutMs` (`None`: absent or `null`)
+/// * `step` - `buildStepTimeoutMs` (`None`: absent or `null`)
+///
+/// # Errors
+///
+/// A message naming the call and the first option out of range.
+fn install_limits(build: Option<f64>, step: Option<f64>) -> Result<BuildLimits, String> {
+    named_limits(&INSTALL_LIMITS, build.map(Either::A), step.map(Either::A)).map_err(named)
 }
 
 /// The keys `apvm.installBuild()`'s options may have.
@@ -342,7 +386,8 @@ fn keys() -> Vec<&'static str> {
 /// included), a wrong type, an empty `project` / `gitRef` / `version`,
 /// both fork approvals, a relative `repoPath`, `includeUncommitted: true`
 /// without `repoPath`, an invalid `fromRepo` (or one with `repoPath` or a
-/// `release:` `gitRef`), or one of `install()`'s flag refusals.
+/// `release:` `gitRef`), a time limit out of range, or one of `install()`'s
+/// flag refusals.
 pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCall, String> {
     let value =
         present(options)?.ok_or_else(|| format!("{INSTALL_BUILD}: `options` is required"))?;
@@ -355,6 +400,9 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
         no_cache: fields.bool("noCache")?.unwrap_or(false),
     };
     let origin = OriginFields::read(&fields)?;
+    // Any number here: `install_limits` checks the range, in `build()`'s words.
+    let build_timeout = fields.number("buildTimeoutMs")?;
+    let step_timeout = fields.number("buildStepTimeoutMs")?;
     let allow = fields.bool("allowBindConfirmations")?.unwrap_or(false);
     let install = call_in(
         INSTALL_BUILD,
@@ -362,7 +410,9 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
         read_flags(&fields, INSTALL_BUILD)?,
     )?;
     Ok(InstallBuildCall {
-        build: origin.apply(build_request(build)?)?,
+        build: origin
+            .apply(build_request(build)?)?
+            .limits(install_limits(build_timeout, step_timeout)?),
         install,
         allow_bind_confirmations: allow,
     })
@@ -424,9 +474,8 @@ fn core(error: &apvm_core::Error) -> Rejection {
 /// What ends the message of `error`'s rejection (pure): for
 /// `ConfirmationRequired`, the option that applies it; for an approval
 /// rejection, how to approve through this call's options
-/// ([`approval_hint`]); for a build stopped at a time limit, how to install
-/// one that needs longer, as this call has no option for it: from the cache,
-/// or from its zips where the cache cannot serve it.
+/// ([`approval_hint`]); for a build stopped at a time limit, this call's
+/// option that raises it ([`named_limit_option`]).
 ///
 /// # Arguments
 ///
@@ -434,23 +483,16 @@ fn core(error: &apvm_core::Error) -> Rejection {
 ///
 /// # Returns
 ///
-/// The text; `None` for any other error.
+/// The text; `None` for any other error, and for a limit that cannot be
+/// raised.
 fn retry_hint(error: &apvm_core::Error) -> Option<String> {
     match error {
         apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }) => {
             Some(". Pass `allowBindConfirmations: true` to apply it".to_string())
         }
         _ => approval_hint(error, "installBuild()").or_else(|| {
-            limit_option(error).map(|option| {
-                format!(
-                    ". `installBuild()` cannot give it longer: put the build in the cache first \
-                     with `warmCache()` and a higher `{option}` (milliseconds; same `project`, \
-                     `gitRef`, `variants` and `version`), then call `installBuild()` again. If \
-                     the cache cannot serve it (`noCache`, `repoPath`, `fromRepo`, another \
-                     owner's fork, caching off), build it with `build()` and that option, then \
-                     pass the zips to `install()`"
-                )
-            })
+            named_limit_option(error, &INSTALL_LIMITS)
+                .map(|option| longer_hint(option, "`installBuild()`"))
         }),
     }
 }
