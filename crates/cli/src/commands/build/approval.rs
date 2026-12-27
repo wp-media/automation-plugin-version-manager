@@ -229,7 +229,10 @@ fn discard_typed_ahead() {
     }
     #[cfg(unix)]
     {
-        let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
+        use rustix::termios::{QueueSelector, tcflush};
+        // Repeated, as macOS interrupts it in a background job, once that is
+        // resumed: what was typed after `fg` would then answer the question.
+        let _ = rustix::io::retry_on_intr(|| tcflush(&stdin, QueueSelector::IFlush));
     }
 }
 

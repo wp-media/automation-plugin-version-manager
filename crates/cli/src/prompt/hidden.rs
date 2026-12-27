@@ -14,6 +14,7 @@
 use std::io::{self, BufRead, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 
+use rustix::io::retry_on_intr;
 use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group, kill_process};
 use rustix::termios::{
     LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
@@ -131,48 +132,88 @@ fn interrupt(terminal: BorrowedFd<'_>) {
     };
 }
 
+/// What [`HiddenMode`] asks of a terminal: a trait only for the tests, which
+/// interrupt it.
+trait Terminal {
+    /// Drop what was typed but not read yet.
+    fn drop_typed(&self) -> rustix::io::Result<()>;
+
+    /// The terminal's mode.
+    fn mode(&self) -> rustix::io::Result<Termios>;
+
+    /// Change the terminal's mode to `mode`, as `when` says.
+    fn set_mode(&self, when: OptionalActions, mode: &Termios) -> rustix::io::Result<()>;
+}
+
+impl Terminal for BorrowedFd<'_> {
+    fn drop_typed(&self) -> rustix::io::Result<()> {
+        tcflush(self, QueueSelector::IFlush)
+    }
+
+    fn mode(&self) -> rustix::io::Result<Termios> {
+        tcgetattr(self)
+    }
+
+    fn set_mode(&self, when: OptionalActions, mode: &Termios) -> rustix::io::Result<()> {
+        tcsetattr(self, when, mode)
+    }
+}
+
 /// The terminal in the mode for a hidden line (see the module docs), put
 /// back as it was on drop, whatever ends the question.
-struct HiddenMode<'a> {
+///
+/// A background job that drops input or sets the mode is stopped until it is
+/// resumed. Linux then repeats the call, macOS fails it with `EINTR`
+/// (`ttioctl_locked` of XNU's `bsd/kern/tty.c`), so each call is repeated
+/// here. Never without end: a job still in the background is stopped again,
+/// and one that no shell can resume gets `EIO`.
+struct HiddenMode<T: Terminal> {
     /// The terminal typed on.
-    terminal: BorrowedFd<'a>,
+    terminal: T,
     /// Its mode before.
     before: Termios,
 }
 
-impl<'a> HiddenMode<'a> {
+impl<T: Terminal> HiddenMode<T> {
     /// Drop what was typed on `terminal` already, then hide what is typed.
     ///
     /// # Errors
     ///
     /// The terminal's mode cannot be read or changed.
-    fn start(terminal: BorrowedFd<'a>) -> io::Result<Self> {
+    fn start(terminal: T) -> io::Result<Self> {
         // First, as a background job is stopped here until it is resumed: the
         // mode read before would be the one of the shell's own line editor.
-        tcflush(terminal, QueueSelector::IFlush)?;
-        let before = tcgetattr(terminal)?;
+        retry_on_intr(|| terminal.drop_typed())?;
+        let before = retry_on_intr(|| terminal.mode())?;
         let mut hidden = before.clone();
         hidden.local_modes -= LocalModes::ECHO | LocalModes::ISIG;
         hidden.special_codes[SpecialCodeIndex::VEOL] = INTERRUPT;
         // `Flush` drops what was typed since, which was shown.
-        tcsetattr(terminal, OptionalActions::Flush, &hidden)?;
+        retry_on_intr(|| terminal.set_mode(OptionalActions::Flush, &hidden))?;
         Ok(Self { terminal, before })
     }
 }
 
-impl Drop for HiddenMode<'_> {
+impl<T: Terminal> Drop for HiddenMode<T> {
     /// Put the mode back. Input not read (the rest of a pasted text) is
     /// dropped first: it may be the secret, and would be shown.
     fn drop(&mut self) {
         // Best effort. `Now` rather than `Flush`, which waits for the output:
         // it may be stopped by a Ctrl-S.
-        let _ = tcflush(self.terminal, QueueSelector::IFlush);
-        let _ = tcsetattr(self.terminal, OptionalActions::Now, &self.before);
+        let _ = retry_on_intr(|| self.terminal.drop_typed());
+        let _ = retry_on_intr(|| self.terminal.set_mode(OptionalActions::Now, &self.before));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::fs::File;
+
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
     use super::*;
 
     /// Input that comes in these pieces, each `Err` failing one read.
@@ -272,6 +313,98 @@ mod tests {
         let mut input = io::BufReader::new(gone);
         let error = ask("Key: ", &mut input, &mut Vec::new()).expect_err("not read");
         assert_eq!(error.to_string(), "Failed to read user input: gone");
+    }
+
+    /// A terminal that fails calls before it does them, and notes each call.
+    struct Failing<'a> {
+        /// The terminal that does the calls.
+        terminal: BorrowedFd<'a>,
+        /// The error of each call to come, by turns with doing it.
+        error: Errno,
+        /// The calls so far, a failed one with a `!`.
+        calls: &'a RefCell<Vec<String>>,
+    }
+
+    impl Failing<'_> {
+        /// Fail `call` when it was not the last one to fail, else let it be
+        /// done.
+        fn attempt(&self, call: &str) -> rustix::io::Result<()> {
+            let mut calls = self.calls.borrow_mut();
+            let failed = format!("{call}!");
+            if calls.last() == Some(&failed) {
+                calls.push(call.to_string());
+                return Ok(());
+            }
+            calls.push(failed);
+            Err(self.error)
+        }
+    }
+
+    impl Terminal for Failing<'_> {
+        fn drop_typed(&self) -> rustix::io::Result<()> {
+            self.attempt("drop")?;
+            self.terminal.drop_typed()
+        }
+
+        fn mode(&self) -> rustix::io::Result<Termios> {
+            self.attempt("mode")?;
+            self.terminal.mode()
+        }
+
+        fn set_mode(&self, when: OptionalActions, mode: &Termios) -> rustix::io::Result<()> {
+            let shown = mode.local_modes.contains(LocalModes::ECHO);
+            self.attempt(if shown { "show" } else { "hide" })?;
+            self.terminal.set_mode(when, mode)
+        }
+    }
+
+    /// A pseudo-terminal: its master, to keep open, and its slave.
+    fn pseudo_terminal() -> (impl AsFd, File) {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a terminal");
+        grantpt(&master).expect("access to the slave");
+        unlockpt(&master).expect("an unlocked slave");
+        let name = ptsname(&master, Vec::new()).expect("the slave's name");
+        let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let slave = rustix::fs::open(name, flags, Mode::empty()).expect("the slave");
+        (master, slave.into())
+    }
+
+    #[test]
+    fn each_call_to_the_terminal_is_repeated_after_a_signal() {
+        let (_master, slave) = pseudo_terminal();
+        let calls = RefCell::new(Vec::new());
+        let modes = || tcgetattr(&slave).expect("the mode").local_modes;
+        let before = modes();
+        assert!(before.contains(LocalModes::ECHO | LocalModes::ISIG));
+
+        let mode = HiddenMode::start(Failing {
+            terminal: slave.as_fd(),
+            error: Errno::INTR,
+            calls: &calls,
+        });
+        assert!(!modes().intersects(LocalModes::ECHO | LocalModes::ISIG));
+        // The mode is read only once the input is dropped: see `start`.
+        assert_eq!(
+            calls.take(),
+            ["drop!", "drop", "mode!", "mode", "hide!", "hide"]
+        );
+        drop(mode.expect("hidden"));
+        assert_eq!(modes(), before);
+        assert_eq!(calls.take(), ["drop!", "drop", "show!", "show"]);
+    }
+
+    #[test]
+    fn a_job_that_nobody_can_resume_is_refused_at_once() {
+        let (_master, slave) = pseudo_terminal();
+        let calls = RefCell::new(Vec::new());
+        let started = HiddenMode::start(Failing {
+            terminal: slave.as_fd(),
+            error: Errno::IO,
+            calls: &calls,
+        });
+        let error = started.err().expect("refused");
+        assert_eq!(error.raw_os_error(), Some(Errno::IO.raw_os_error()));
+        assert_eq!(calls.take(), ["drop!"]);
     }
 
     #[test]
