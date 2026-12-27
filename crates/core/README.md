@@ -47,7 +47,9 @@ apvm-core/src/
 ├── license/
 │   ├── names.rs        The names of zips that hold a key
 │   ├── store.rs        LicenseStore: the private file of stored licenses
-│   └── store/access.rs Who may use that file (mode, owner)
+│   └── store/
+│       ├── access.rs   Who may use that file (mode, owner)
+│       └── default.rs  The default license, in a file of its own
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
 ├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
@@ -324,7 +326,8 @@ Current implementations:
 - **`ImagifyBuilder`** (`imagify.rs`) — single output, version optional (detected from or rewritten into `imagify.php`)
 
 `ProjectRegistry::license_file(project, &license)` returns that file, or `LicenseError::NotSupported`. Its
-`content` holds the key: never log it. [Licensed builds](#licensed-builds) put it into the zip.
+`content` holds the key: never log it. [Licensed builds](#licensed-builds) put it into the zip. `takes_license(project)`
+tells without a license at hand whether the plugin takes one (`false` for an unknown project).
 
 ### Plugin hints (site deployment)
 
@@ -758,6 +761,10 @@ let removed = store.remove("reseller")?; // the last one deletes the file
 let done = store.remove_unchanged(&license)?; // only while stored exactly so: after asking a user; false: it is not
 let done = store.update_unchanged(&license, new)?; // likewise, puts `new` there, also under another name that is free
 store.check_writable()?;               // before asking a user for a license; `add` checks again
+let changed = store.set_default("reseller")?;  // a stored one only
+let default = store.default_license()?; // None: no default is set
+let is_set = store.has_default();      // reads no file: only to tell that a default is not used
+let was_set = store.clear_default()?;  // also with a broken default or license file
 ```
 
 - **Private:** the file is `0600` and new folders `0700` (Unix). A file with any access for others, a symbolic link or
@@ -769,8 +776,16 @@ store.check_writable()?;               // before asking a user for a license; `a
 - **Safe:** a change happens under a lock (`<file>.lock`, which stays) and replaces the file in one rename. The
   temp file of a killed apvm, which may hold keys, is deleted by the next change. Calls block, up to 10 s for the lock:
   use `spawn_blocking` in async code.
+- **The default is only kept, never applied:** a front end decides where it counts, and must tell the user when it uses
+  it. It is a name in `<license file>.default`, under the same rules and the same lock. It follows its license when that
+  is renamed or replaced, and ends when it is removed, unless its file cannot be used (next point). One whose license is gone (removed by apvm 3.8.0) is
+  `DefaultNotStored`, never `None`, and the next change of the licenses drops it. While another apvm renames or removes
+  the default license, a reader can get `DefaultNotStored` once.
+- **A default file that cannot be used** (broken, a link, open to others, no permission) stops no change of the licenses
+  and stays as it is. Its name counts again once the file is repaired and a license has that name, so a front end should
+  tell when `default_license()` fails. Any other error while reading it fails the change: the file may be good.
 - **No key in errors:** they name the file and the place (`line 3, column 14`, `licenses[1].key`), never the content, and
-  `NotFound` does not repeat the name asked for, nor `KeyTyped` the value that holds a key. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
+  `NotFound` does not repeat the name asked for, `DefaultNotStored` the default's, nor `KeyTyped` the value that holds a key. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
   I/O errors, where the caller's own fallback applies.
 
 ## Child Processes
@@ -821,7 +836,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Json(serde_json::Error)`  | JSON parse errors                              |
 | `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
 | `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
-| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), a project that takes no license, a name that is not stored or is taken, a value beside it that holds a stored key, or an unusable [license file](#licenses) |
+| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), a project that takes no license, a name that is not stored or is taken, a default that is not stored any more, a value beside it that holds a stored key, or an unusable [license file](#licenses) |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 

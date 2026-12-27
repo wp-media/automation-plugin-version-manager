@@ -70,6 +70,13 @@ fn values_are_kept_as_typed_but_for_the_white_space_around_them() {
 }
 
 #[test]
+fn the_placeholder_is_a_valid_license() {
+    let placeholder = License::placeholder();
+    let License { name, email, key } = &placeholder;
+    assert_eq!(License::new(name, email, key).unwrap(), placeholder);
+}
+
+#[test]
 fn names_follow_their_rule_at_its_limits() {
     for name in ["a", "0", "a.b_c-d", "a-", "reseller", &"a".repeat(64)] {
         assert!(accepts_name(name), "{name:?}");
