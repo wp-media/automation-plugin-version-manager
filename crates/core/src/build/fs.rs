@@ -510,6 +510,27 @@ pub(crate) fn naming(what: &str, path: &Path, error: &io::Error) -> io::Error {
 }
 
 // =============================================================================
+// Private Files
+// =============================================================================
+
+/// Create the file `path`, which must not exist, readable on Unix by its
+/// owner only.
+///
+/// # Errors
+///
+/// The system's error; `AlreadyExists` when there is something at `path`.
+pub(crate) fn create_private(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -1030,5 +1051,33 @@ mod tests {
             named.to_string(),
             format!("Failed to write artifact 'a\\u{{a}}\\u{{1b}}[31m': {error}")
         );
+    }
+
+    // =========================================================================
+    // create_private
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_takes_no_existing_name_and_lets_only_the_owner_read() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let [planted, link, dangling, target, new] =
+            ["planted", "link", "dangling", "target", "new"].map(|name| dir.path().join(name));
+        std::fs::write(&planted, b"theirs")?;
+        symlink(&planted, &link)?;
+        symlink(&target, &dangling)?;
+
+        for taken in [&planted, &link, &dangling] {
+            let refused = create_private(taken).map(drop).map_err(|e| e.kind());
+            assert_eq!(refused, Err(io::ErrorKind::AlreadyExists), "{taken:?}");
+        }
+        assert_eq!(std::fs::read(&planted)?, b"theirs");
+        assert!(!target.exists(), "created through the dangling link");
+
+        let mode = create_private(&new)?.metadata()?.permissions().mode();
+        assert_eq!(mode & 0o077, 0, "others have access: {mode:o}");
+        Ok(())
     }
 }
