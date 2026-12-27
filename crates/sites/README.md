@@ -210,7 +210,9 @@ marker file then means an unknown layout, never another variant).
 `PluginPackage::inspect(path, &hints)` reads a plugin zip in memory (never
 extracting it) and returns its slug, main file, headers, variant, SHA-256,
 sizes and warnings, or refuses it with `package_invalid` and the rule it
-breaks (`PackageDefect`):
+breaks (`PackageDefect`). `holding_secret()` marks a package with a secret that
+its hash could give away (a license key): events and run logs then leave the
+hash out. The rules:
 
 | Rule | Detail |
 |---|---|

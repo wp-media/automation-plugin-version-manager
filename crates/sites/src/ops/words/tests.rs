@@ -1067,6 +1067,12 @@ fn a_package_record_quotes_its_path_and_lists_every_field() {
             zip.sha256()
         )
     );
+    // The hash of one that holds a secret could give it away.
+    let secret = zip.clone().holding_secret();
+    assert_eq!(
+        format!("{} sha256 {}", package_record(&secret), zip.sha256()),
+        package_record(&zip)
+    );
     // Escaped: a version header with a control character cannot forge
     // another log field or line.
     let odd = package(

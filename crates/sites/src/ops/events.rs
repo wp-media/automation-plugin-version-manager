@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::inventory::ResolvedSite;
 use crate::ops::runner::{Retries, retrying};
+use crate::package::PluginPackage;
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
 use crate::remote::call::{call, framed_stdout};
 use crate::remote::steps::{StepOutput, Steps, StepsError, split};
@@ -446,7 +447,10 @@ impl<'r> SiteCommands<'r> {
         Recorder {
             inner: transport,
             commands: self,
-            label: Mutex::new(label),
+            label: Mutex::new(Label {
+                text: label,
+                hides_stdout: false,
+            }),
         }
     }
 
@@ -457,10 +461,21 @@ impl<'r> SiteCommands<'r> {
     /// * `label` - What ran
     /// * `execution` - The call's result
     fn executed(&self, label: &str, execution: &Execution) {
+        self.executed_telling(label, execution, execution.stdout().bytes());
+    }
+
+    /// [`executed`](Self::executed), telling `stdout` as the call's.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What ran
+    /// * `execution` - The call's result
+    /// * `stdout` - Its stdout, or what stands in for it
+    fn executed_telling(&self, label: &str, execution: &Execution, stdout: &[u8]) {
         let event = CommandEvent::new(
             label,
             execution.exit(),
-            execution.stdout().bytes(),
+            stdout,
             execution.stderr().bytes(),
             execution.elapsed(),
         )
@@ -481,6 +496,19 @@ impl<'r> SiteCommands<'r> {
     }
 }
 
+/// What an event has in place of a stdout it hides ([`Label::hides_stdout`]).
+pub(crate) const HIDDEN_STDOUT: &str =
+    "(not shown: it has the hash of a package that holds a license key)";
+
+/// What a [`Recorder`]'s calls are reported as.
+#[derive(Debug, Clone, Copy)]
+struct Label {
+    /// What ran.
+    text: &'static str,
+    /// Whether [`HIDDEN_STDOUT`] is reported instead of the stdout.
+    hides_stdout: bool,
+}
+
 /// A transport that reports each call it passes on under its current
 /// label (the probe's scripts, the site lock's; staging relabels it before
 /// each kind of call).
@@ -490,7 +518,7 @@ pub(crate) struct Recorder<'a> {
     /// Where the calls are reported.
     commands: &'a SiteCommands<'a>,
     /// What the next calls are reported as.
-    label: Mutex<&'static str>,
+    label: Mutex<Label>,
 }
 
 impl Recorder<'_> {
@@ -500,11 +528,33 @@ impl Recorder<'_> {
     ///
     /// * `label` - What they are reported as
     pub(crate) fn relabel(&self, label: &'static str) {
-        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = label;
+        self.set(label, false);
+    }
+
+    /// [`relabel`](Self::relabel), for calls whose stdout has the hash of
+    /// `package`: not reported when the package holds a secret
+    /// ([`PluginPackage::holds_secret`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What they are reported as
+    /// * `package` - The package they read
+    pub(crate) fn relabel_hashing(&self, label: &'static str, package: &PluginPackage) {
+        self.set(label, package.holds_secret());
+    }
+
+    /// Set the label of the next calls.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - What they are reported as
+    /// * `hides_stdout` - Whether their stdout is not reported
+    fn set(&self, text: &'static str, hides_stdout: bool) {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = Label { text, hides_stdout };
     }
 
     /// What the next calls are reported as.
-    fn label(&self) -> &'static str {
+    fn label(&self) -> Label {
         *self.label.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -514,7 +564,13 @@ impl Transport for Recorder<'_> {
         Box::pin(async move {
             let label = self.label();
             let execution = self.inner.execute(request).await?;
-            self.commands.executed(label, &execution);
+            let stdout = if label.hides_stdout {
+                HIDDEN_STDOUT.as_bytes()
+            } else {
+                execution.stdout().bytes()
+            };
+            self.commands
+                .executed_telling(label.text, &execution, stdout);
             Ok(execution)
         })
     }

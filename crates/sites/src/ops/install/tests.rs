@@ -17,6 +17,7 @@ use crate::ops::apply::Executor;
 use crate::ops::apply::tests::{
     Events, FakeSite, FakeState, Fault, STAGING_DIR, hints, item, list, probed, result, slug,
 };
+use crate::ops::events::HIDDEN_STDOUT;
 use crate::ops::model::{
     Activation, IfInstalled, OperationRequest, PackageSource, PlanFacts, PlanOptions, SiteInput,
 };
@@ -443,6 +444,55 @@ async fn a_fresh_install_stages_installs_verifies_checks_ownership_and_cleans_up
         "{commands:?}"
     );
     assert!(commands.contains(&format!("wp plugin install {}", zip_path(1))));
+}
+
+/// The events of installing `akismet`, verified by its hash, whether its
+/// upload arrived whole or `corrupt`; and the hash.
+async fn install_events(secret: bool, corrupt: bool) -> (Vec<SiteEvent>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut zip = package(dir.path(), "akismet", "5.0");
+    let hash = zip.sha256().to_string();
+    if secret {
+        zip = zip.holding_secret();
+    }
+    let req = install_req(vec![zip], IfInstalled::Fail, None);
+    let (executed, _, events) = apply(req, &[], |state| {
+        if corrupt {
+            state.staging.corrupt = vec![1];
+        }
+    })
+    .await;
+    let expected = if corrupt {
+        (Outcome::Blocked, Some(Code::UploadCorrupted))
+    } else {
+        (Outcome::Done, None)
+    };
+    assert_eq!(result(&executed.report, "akismet"), expected);
+    (events.all(), hash)
+}
+
+#[tokio::test]
+async fn the_hash_of_a_package_with_a_secret_is_in_no_event() {
+    for corrupt in [false, true] {
+        let (events, hash) = install_events(true, corrupt).await;
+        assert!(!format!("{events:?}").contains(&hash), "{events:?}");
+        // Only the output of the call that reads the hash is hidden.
+        let stdouts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SiteEvent::Command { command, .. } => Some(command),
+                _ => None,
+            })
+            .filter(|command| command.stdout.text == HIDDEN_STDOUT)
+            .map(|command| command.command.as_str())
+            .collect();
+        assert_eq!(stdouts, [VERIFY]);
+    }
+    // Any other package's is told, as the server printed it.
+    let (events, hash) = install_events(false, false).await;
+    let events = format!("{events:?}");
+    assert!(events.contains(&hash), "{events}");
+    assert!(!events.contains(HIDDEN_STDOUT), "{events}");
 }
 
 #[tokio::test]

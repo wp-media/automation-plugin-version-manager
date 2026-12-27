@@ -387,7 +387,9 @@ packages are built, is not in the cache directory (`Error::Config`, naming
 `APVM_CACHE_DIR` and `TMPDIR`; `TMP` on Windows). Without a license it does
 nothing. `install_build` and `build_package` call it first; a front end that
 runs the steps itself calls it before it contacts any site. On this machine the licensed zip is only in the private directory,
-and is removed with it.
+and is removed with it. Its package is marked `PluginPackage::holding_secret`: no
+site event or run log has its SHA-256, from which the key could be guessed
+(`package.sha256()` and the message of `upload_corrupted` still have it).
 Its `log_line()` is the run log's `build: …` line. It has
 ` approval any` / ` approval commit <sha7>` only when approved, then
 ` local '<dir>'[ +uncommitted]` only for a local build (the directory as
