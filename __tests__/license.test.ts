@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,8 +12,9 @@ import { FAKES, Lab, missingTool, which } from './sites-lab.js';
 
 // The `license` option of build() and installBuild(), fully offline: what is
 // refused, and that no error repeats what was given; then real builds of a
-// stand-in for WP Rocket, one of them installed on the lab's fake site. The
-// refusals of installBuild(): sites-install-build.test.ts. Every key is fake.
+// stand-in for WP Rocket, some of them installed on the lab's fake sites, also
+// with a default license of the CLI, which must never count here. The refusals
+// of installBuild(): sites-install-build.test.ts. Every key is fake.
 
 /** The stored licenses' keys: no output may hold one. */
 const KEYS = { reseller: 'fakekey1', agency: 'fakekey2' };
@@ -26,6 +27,14 @@ const LICENSES = JSON.stringify({
   version: 1,
   licenses: Object.entries(KEYS).map(([name, key]) => ({ name, email: EMAIL, key })),
 });
+
+/**
+ * Child-script code that makes `name` the CLI's default license: its file, as
+ * apvm writes it, beside `STAGE`'s `licenses.json`.
+ */
+const setDefault = (name: keyof typeof KEYS): string => `
+  fs.writeFileSync(at('licenses.json.default'), ${JSON.stringify(JSON.stringify({ version: 1, name }))}, { mode: 0o600 });
+`;
 
 /** What `text` holds of the keys and the email. */
 function secretsIn(text: string): string[] {
@@ -455,6 +464,103 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0)('a licensed 
   }, TEST_TIMEOUT_MS);
 });
 
+describe.skipIf(process.platform === 'win32' || missing.length > 0)('a default license of the CLI', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'apvm-default-license-')));
+  });
+
+  afterEach(() => removeBestEffort(dir, 'license.test'));
+
+  /** Child-script code: `seen`, what a build's output says of its license and its zip's name. */
+  const SEEN = 'const seen = ({ license, result }) => [license, result.artifacts[0].filename];';
+
+  /** What `seen` gives for a build without a license. */
+  const PLAIN = [null, 'wp-rocket-1.0.zip'];
+
+  it('never licenses a build or the cache', () => {
+    const { told, ...rest } = staged(
+      dir,
+      {},
+      `
+      ${setDefault('reseller')}
+      ${SEEN}
+      const outputDir = at('out');
+      const builds = [
+        seen(await apvm.build({ ...rocket, outputDir }, onEvent)),
+        seen(await apvm.build({ ...rocket, outputDir, license: null }, onEvent)),
+        seen(await apvm.build({ ...rocket, outputDir, license: undefined }, onEvent)),
+        seen(await apvm.buildFromBranch('wp-rocket', 'develop', outputDir, '1.0', undefined, onEvent)),
+      ];
+      const warm = (await apvm.warmCache(rocket, onEvent)).license;
+      console.log(JSON.stringify({ builds, warm, holding: holding(), told }));
+    `,
+    );
+    expect(rest).toStrictEqual({ builds: [PLAIN, PLAIN, PLAIN, PLAIN], warm: null, holding: ['licenses.json'] });
+    expect((told as object[]).length).toBeGreaterThan(0);
+  }, TEST_TIMEOUT_MS);
+
+  // On a terminal `apvm build` uses the default. Linux only: the `script` of
+  // macOS takes other options.
+  it.skipIf(process.platform !== 'linux' || which('script') === undefined)(
+    'never licenses a build of a process whose stdin, stdout and stderr are a terminal',
+    () => {
+      const printed = staged(
+        dir,
+        {},
+        `
+        ${setDefault('reseller')}
+        fs.writeFileSync(at('build.js'), \`
+          const [addon, options, answer] = JSON.parse(process.env.BUILD);
+          const terminals = [process.stdin, process.stdout, process.stderr].map((stream) => stream.isTTY === true);
+          ${SEEN}
+          require(addon).Apvm.create({}).then((apvm) => apvm.build(options))
+            .then((output) => require('node:fs').writeFileSync(answer, JSON.stringify({ terminals, build: seen(output) })));
+        \`);
+        const answer = at('answer.json');
+        execFileSync('script', ['-qec', '"$NODE" "$SCRIPT"', '/dev/null'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env, SHELL: '/bin/sh', NODE: process.execPath, SCRIPT: at('build.js'),
+            BUILD: JSON.stringify([ADDON, { ...rocket, outputDir: at('out') }, answer]),
+          },
+        });
+        console.log(JSON.stringify({ ...JSON.parse(fs.readFileSync(answer, 'utf8')), holding: holding() }));
+      `,
+      );
+      expect(printed).toStrictEqual({ terminals: [true, true, true], build: PLAIN, holding: ['licenses.json'] });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it('changes nothing for a license given by its name, nor does a broken one', () => {
+    const { told, ...rest } = staged(
+      dir,
+      {},
+      `
+      ${SEEN}
+      const build = (folder, license) => apvm.build({ ...rocket, outputDir: at(folder), license }, onEvent)
+        .then(seen, ({ code, message }) => [code, message]);
+      const all = async (folder) => [
+        await build(folder, 'reseller'), await build(folder, ''), await build(folder, 'unknown'), await build(folder),
+      ];
+      ${setDefault('agency')}
+      const valid = await all('valid');
+      fs.writeFileSync(at('licenses.json.default'), 'not a default');
+      const broken = await all('broken');
+      const keys = ['valid', 'broken'].map((folder) =>
+        /'(fakekey.)'/.exec(entry(at(folder, 'wp-rocket-1.0-licensed-reseller.zip'), 'wp-rocket/licence-data.php'))[1] === 'fakekey1');
+      console.log(JSON.stringify({ valid, broken, keys, told }));
+    `,
+    );
+    const refused = ['InvalidArg', 'no license has that name (stored: agency, reseller)'];
+    const each = [['reseller', 'wp-rocket-1.0-licensed-reseller.zip'], refused, refused, PLAIN];
+    expect(rest).toStrictEqual({ valid: each, broken: each, keys: [true, true] });
+    expect((told as object[]).length).toBeGreaterThan(0);
+  }, TEST_TIMEOUT_MS);
+});
+
 /** The lab's server gets this tool too: uploads are then checked by their SHA-256. */
 const checksumTool = 'sha256sum';
 
@@ -552,6 +658,31 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0 || missingToo
         uploaded: [true, false],
         holding: ['licenses.json'],
         left: [],
+      });
+      expect((told as object[]).length).toBeGreaterThan(0);
+    }, TEST_TIMEOUT_MS);
+
+    it('never installs the default license of the CLI', async () => {
+      await lab.lifecycleSite('defaulted', '');
+      const inventory = await lab.inventory([lab.site('defaulted', 'defaulted')], 'defaulted.json', undefined, [], []);
+      const { told, ...rest } = staged(
+        lab.path('stage-default'),
+        { inventory, controlDir: lab.path('mux'), base: lab.base },
+        `
+        ${setDefault('reseller')}
+        // How many zips the server got so far: the next one's number.
+        const next = fs.readdirSync(base).filter((name) => name.startsWith('received-')).length;
+        const manager = apvm.sites({ inventory, controlDir, logDir: at('logs') });
+        const { report, build } = await apvm.installBuild(manager, { sites: ['defaulted'] }, rocket, onEvent, onEvent);
+        const received = entry(path.join(base, 'received-' + next), 'wp-rocket/licence-data.php');
+        console.log(JSON.stringify({
+          ok: report.ok, license: build.license, file: path.basename(report.packages[0].file), licensed: holds(received),
+          holding: holding(), told,
+        }));
+      `,
+      );
+      expect(rest).toStrictEqual({
+        ok: true, license: null, file: 'wp-rocket-1.0.zip', licensed: false, holding: ['licenses.json'],
       });
       expect((told as object[]).length).toBeGreaterThan(0);
     }, TEST_TIMEOUT_MS);

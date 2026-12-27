@@ -7,6 +7,9 @@
 //! Until then each of them may be a key given by mistake, so nothing shows
 //! them: not `Debug`, not an error. A call with a license therefore reads it
 //! first, even when its other arguments are refused.
+//!
+//! The CLI's default license never counts here, and must not: a caller gets a
+//! key into a zip only by naming the license. Nothing here reads that file.
 
 use std::fmt;
 use std::io;
@@ -306,6 +309,28 @@ mod tests {
         std::fs::write(&file, format!("{{\"version\": 1, \"key\": \"{KEY}\"")).unwrap();
         let error = refusal("reseller", Some(file.clone())).await;
         assert!(error.to_string().contains("is not valid"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_default_license_never_stands_in_for_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_with(dir.path(), &["agency", "reseller"]);
+        let store = LicenseStore::new(&file);
+        store.set_default("agency").unwrap();
+        let named = |name| read(Some(StoredLicense::in_file(name, Some(file.clone()))));
+        for broken in [false, true] {
+            if broken {
+                std::fs::write(dir.path().join("licenses.json.default"), "broken").unwrap();
+            }
+            assert_eq!(store.default_license().is_err(), broken);
+            assert_eq!(named("reseller").await.unwrap().unwrap().name(), "reseller");
+            for name in ["", "unknown"] {
+                assert_eq!(
+                    refusal(name, Some(file.clone())).await.to_string(),
+                    "no license has that name (stored: agency, reseller)"
+                );
+            }
+        }
     }
 
     #[tokio::test]
