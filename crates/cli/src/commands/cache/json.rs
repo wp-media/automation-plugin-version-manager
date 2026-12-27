@@ -11,7 +11,6 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use apvm_core::Error;
@@ -19,6 +18,7 @@ use apvm_core::maintenance::{
     CacheMaintenance, CleanReport, GcReport, ProjectUsage, RepairReport, UsageReport, VerifyIssue,
     VerifyProblem,
 };
+use apvm_storage::rfc3339;
 
 use super::{
     CLEAR_ABORTED, CacheAction, CleanArgs, GC_RETRIES, clear_question, depth_name, failures_text,
@@ -62,9 +62,9 @@ struct Usage {
     /// Size of the cache's database.
     database_bytes: u64,
     /// When the oldest build was made; `null` without builds.
-    oldest_build: Option<DateTime<Utc>>,
+    oldest_build: Option<String>,
     /// When the newest build was made; `null` without builds.
-    newest_build: Option<DateTime<Utc>>,
+    newest_build: Option<String>,
     /// The same by project, sorted by name.
     projects: Vec<UsageOfProject>,
 }
@@ -223,8 +223,8 @@ impl From<UsageReport> for Usage {
             release_count,
             file_count,
             database_bytes,
-            oldest_build,
-            newest_build,
+            oldest_build: oldest_build.map(rfc3339),
+            newest_build: newest_build.map(rfc3339),
             projects: projects.into_iter().map(UsageOfProject::from).collect(),
         }
     }

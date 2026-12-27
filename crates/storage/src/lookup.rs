@@ -13,7 +13,7 @@
 //! caller can print an actionable message or decide to rebuild only what is
 //! missing.
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::db;
 use crate::error::Result;
@@ -198,7 +198,7 @@ impl ArtifactStore {
             .find(|&&i| candidates[i].files_ok && candidates[i].missing_variants.is_empty())
         {
             let candidate = candidates.swap_remove(picked);
-            touch_build_quiet(&conn, candidate.build.id, db::to_ms(Utc::now()));
+            touch_build_quiet(&conn, candidate.build.id, db::to_ms(Timestamp::now()));
             return Ok(LookupResult::Hit(LookupHit {
                 build: candidate.build,
             }));

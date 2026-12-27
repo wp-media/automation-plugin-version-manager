@@ -5,9 +5,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::TransactionBehavior;
 
 use crate::build_lock;
@@ -63,9 +63,9 @@ pub struct UsageReport {
     /// Actual size of the metadata database (including WAL sidecars).
     pub database_bytes: u64,
     /// Oldest build timestamp in the store.
-    pub oldest_build: Option<DateTime<Utc>>,
+    pub oldest_build: Option<Timestamp>,
     /// Newest build timestamp in the store.
-    pub newest_build: Option<DateTime<Utc>>,
+    pub newest_build: Option<Timestamp>,
     /// Per-project breakdown, sorted by project name.
     pub projects: Vec<ProjectUsage>,
 }
@@ -93,7 +93,7 @@ pub struct CleanOptions {
     /// Delete only entries **not used since** this instant (`None` = any
     /// age). "Used" means stored, or returned by a find/lookup — so
     /// recently hit cache entries survive an age-based clean.
-    pub older_than: Option<DateTime<Utc>>,
+    pub older_than: Option<Timestamp>,
     /// Which record kinds to delete.
     pub target: CleanTarget,
     /// When `true`, report what would be deleted without touching anything.
@@ -110,7 +110,7 @@ impl CleanOptions {
 
     /// Only delete entries not used since `cutoff`.
     #[must_use]
-    pub fn older_than(mut self, cutoff: DateTime<Utc>) -> Self {
+    pub fn older_than(mut self, cutoff: Timestamp) -> Self {
         self.older_than = Some(cutoff);
         self
     }
@@ -486,7 +486,7 @@ impl ArtifactStore {
 
     /// Delete every entry not used since `cutoff` (builds and releases).
     /// Equivalent to `clean(&CleanOptions::default().older_than(cutoff))`.
-    pub fn clear_older_than(&self, cutoff: DateTime<Utc>) -> Result<CleanReport> {
+    pub fn clear_older_than(&self, cutoff: Timestamp) -> Result<CleanReport> {
         self.clean(&CleanOptions::default().older_than(cutoff))
     }
 
@@ -1192,8 +1192,9 @@ impl ArtifactStore {
 /// An on-disk build directory hashed for adoption by repair.
 struct ScannedBuild {
     build: layout::BuildDir,
-    /// The directory's modification time (now, if unreadable).
-    built_at: DateTime<Utc>,
+    /// The directory's modification time (now, if unreadable or out of
+    /// range).
+    built_at: Timestamp,
     /// Each adoptable file with its digest.
     files: Vec<(String, fsx::FileDigest)>,
 }
@@ -1203,6 +1204,7 @@ struct ScannedBuild {
 /// directory with nothing adoptable, or a file that cannot be read, is
 /// skipped and counted, never fatal.
 fn scan_builds(base_dir: &Path, report: &mut RepairReport) -> Vec<ScannedBuild> {
+    let now = Timestamp::now();
     let mut scanned = Vec::new();
     for build in layout::build_dirs(base_dir, &mut report.entries_skipped) {
         let mut files = Vec::new();
@@ -1227,8 +1229,7 @@ fn scan_builds(base_dir: &Path, report: &mut RepairReport) -> Vec<ScannedBuild> 
         }
         let built_at = fs::metadata(&build.path)
             .and_then(|meta| meta.modified())
-            .map(DateTime::<Utc>::from)
-            .unwrap_or_else(|_| Utc::now());
+            .map_or(now, |modified| build_time(modified, now));
         scanned.push(ScannedBuild {
             build,
             built_at,
@@ -1236,6 +1237,21 @@ fn scan_builds(base_dir: &Path, report: &mut RepairReport) -> Vec<ScannedBuild> 
         });
     }
     scanned
+}
+
+/// When a build found on disk was made, as far as its directory tells.
+///
+/// # Arguments
+///
+/// * `modified` - The directory's modification time
+/// * `now` - The time of the repair
+///
+/// # Returns
+///
+/// `modified`, or `now` when it is outside the range of [`Timestamp`]: a
+/// record with such a time could not be read back.
+fn build_time(modified: SystemTime, now: Timestamp) -> Timestamp {
+    Timestamp::try_from(modified).unwrap_or(now)
 }
 
 /// Index `scanned` inside `tx`, each build under its own savepoint: one
@@ -1433,7 +1449,7 @@ fn sum_bytes(victims: &[db::maintenance::Victim]) -> u64 {
 }
 
 /// Fold helper: earliest of an optional running value and an optional row.
-fn min_time(current: Option<DateTime<Utc>>, row_ms: Option<i64>) -> Result<Option<DateTime<Utc>>> {
+fn min_time(current: Option<Timestamp>, row_ms: Option<i64>) -> Result<Option<Timestamp>> {
     let Some(ms) = row_ms else { return Ok(current) };
     let at = db::from_ms(ms)?;
     Ok(Some(match current {
@@ -1443,7 +1459,7 @@ fn min_time(current: Option<DateTime<Utc>>, row_ms: Option<i64>) -> Result<Optio
 }
 
 /// Fold helper: latest of an optional running value and an optional row.
-fn max_time(current: Option<DateTime<Utc>>, row_ms: Option<i64>) -> Result<Option<DateTime<Utc>>> {
+fn max_time(current: Option<Timestamp>, row_ms: Option<i64>) -> Result<Option<Timestamp>> {
     let Some(ms) = row_ms else { return Ok(current) };
     let at = db::from_ms(ms)?;
     Ok(Some(match current {
@@ -1509,7 +1525,7 @@ fn check_file(
 
 /// Where a damaged database is kept: `apvm.db.corrupt-<unix ms>`.
 fn quarantine_target(base_dir: &Path) -> PathBuf {
-    let stamp = Utc::now().timestamp_millis();
+    let stamp = db::to_ms(Timestamp::now());
     base_dir.join(format!("{}.corrupt-{stamp}", paths::DB_FILE_NAME))
 }
 
@@ -1722,5 +1738,28 @@ mod tests {
             RepairMarker::create(&missing),
             Err(Error::Io { .. })
         ));
+    }
+
+    #[test]
+    fn the_time_of_a_build_directory_is_kept_unless_a_record_cannot_hold_it() {
+        let now = "2026-12-27T10:22:31Z".parse().unwrap();
+        let from_epoch = |ms| Timestamp::from_millisecond(ms).unwrap();
+        for (modified, expected) in [
+            (
+                SystemTime::UNIX_EPOCH + Duration::from_millis(1_791_541_351_123),
+                from_epoch(1_791_541_351_123),
+            ),
+            (
+                SystemTime::UNIX_EPOCH - Duration::from_millis(1_500),
+                from_epoch(-1_500),
+            ),
+        ] {
+            assert_eq!(build_time(modified, now), expected);
+        }
+
+        let year_12000 = SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(316_516_204_800))
+            .expect("a time the platform can hold");
+        assert_eq!(build_time(year_12000, now), now);
     }
 }

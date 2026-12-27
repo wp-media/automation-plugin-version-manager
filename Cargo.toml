@@ -49,10 +49,6 @@ directories = "6"
 # https://docs.rs/clap/4 — SemVer stable since 4.0
 clap = { version = "4", features = ["derive", "color"] }
 
-# Date/time
-# https://docs.rs/chrono/0.4 — pre-1.0, 0.4.x is compatible range
-chrono = { version = "0.4", features = ["serde"] }
-
 # Timestamps
 # https://docs.rs/jiff/1 — SemVer stable since 1.0
 # UTC only, so no time zone features. The same crate as octocrab's.

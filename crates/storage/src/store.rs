@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::Connection;
 
 use crate::db::{self, OpenMode};
@@ -318,7 +318,7 @@ impl ArtifactStore {
 
         let _lock = StoreLock::acquire(&self.base_dir)?;
         self.ensure_current()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Resolve identity and any already-recorded artifacts (short borrow).
         let (existing, known_artifacts, dir_rel) = {
@@ -441,7 +441,7 @@ impl ArtifactStore {
         paths::validate_project(project)?;
         let conn = self.conn();
         let rows = db::builds::by_source(&conn, project, source.kind(), &source.reference())?;
-        let now_ms = db::to_ms(Utc::now());
+        let now_ms = db::to_ms(Timestamp::now());
         let mut builds = Vec::new();
         for row in rows {
             match self.build_from_row(&conn, &row) {
@@ -684,7 +684,7 @@ impl ArtifactStore {
         conn: &Connection,
         rows: Vec<db::BuildRow>,
     ) -> Result<Option<StoredBuild>> {
-        let now_ms = db::to_ms(Utc::now());
+        let now_ms = db::to_ms(Timestamp::now());
         for row in rows {
             match self.build_from_row(conn, &row) {
                 Ok(build) if artifacts_healthy(&build) => {

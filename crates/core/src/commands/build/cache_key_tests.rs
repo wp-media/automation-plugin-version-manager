@@ -5,10 +5,10 @@
 //! repository is a `file://` one, GitHub a fake.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use apvm_config::Config;
-use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact};
+use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact, Timestamp};
 use tempfile::TempDir;
 
 use super::delivery_tests::Fixture;
@@ -108,12 +108,12 @@ impl Setup {
     }
 
     /// When the cache's only build was last used.
-    fn last_used(&self) -> SystemTime {
+    fn last_used(&self) -> Timestamp {
         let builds = self.fixture.store.list_builds(None, None).unwrap();
         let [build] = &builds[..] else {
             panic!("one build expected: {builds:?}");
         };
-        build.last_used_at.into()
+        build.last_used_at
     }
 
     /// Put a build of [`COMMIT`] at version 1.0.0 in the cache.
