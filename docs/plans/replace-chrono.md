@@ -1,6 +1,6 @@
 # Replace chrono
 
-Status: **in progress** for **3.9.0**; P1–P2C done.
+Status: **done**, to be released as **3.9.0**.
 
 ## TL;DR
 
@@ -25,7 +25,7 @@ Checked on 2026-12-27.
 | **jiff 1.1.1** (2026-12-08): stable 1.x, MSRV 1.85 (ours 1.97), 201 M downloads in 90 days. `time` 0.3.55: maintained, still pre-1.0 | crates.io |
 | Our crates are not on crates.io; Rust callers can only use them from git. 3.5.0 already changed a public dependency type in a minor release (rusqlite 0.40 → 0.43, in `apvm_storage::Error::Database`); release notes list such changes under "Rust library users" | crates.io 404; `v3.4.0`/`v3.5.0` manifests; release notes |
 
-### Where chrono is used
+### Where chrono was used
 
 | Place | Use | Persisted or public |
 |---|---|---|
@@ -77,40 +77,15 @@ Program: `chrono-work/exp/src/main.rs` in the planner's scratch folder.
 | Ignore entry for the advisory | We run no audit tool; it hides the fact only from ourselves |
 | Move the date code of `log_file.rs` to jiff | Works, tested, and `apvm-sites` has no reason for the dependency |
 
-## 3. The code to write
+## 3. The rules in the code
 
-`crates/storage/src/time.rs` (new; `mod time;`, `pub use time::{rfc3339, rfc3339_with_offset};`, `pub use jiff::Timestamp;` in `lib.rs`; rustdoc with arguments and return value on each function, private ones too):
-
-```rust
-/// Digits of the fraction: none for a whole second, else 3, 6 or 9.
-fn fraction_digits(at: Timestamp) -> u8 {
-    match at.subsec_nanosecond() {          // negative before 1970; `%` is fine with that
-        0 => 0,
-        nanos if nanos % 1_000_000 == 0 => 3,
-        nanos if nanos % 1_000 == 0 => 6,
-        _ => 9,
-    }
-}
-fn printer(at: Timestamp) -> DateTimePrinter { DateTimePrinter::new().precision(Some(fraction_digits(at))) }
-/// `2026-10-09T10:22:31.120Z`
-pub fn rfc3339(at: Timestamp) -> String { printer(at).timestamp_to_string(&at) }
-/// `2026-10-09T10:22:31.120+00:00`
-pub fn rfc3339_with_offset(at: Timestamp) -> String { printer(at).timestamp_with_offset_to_string(&at, Offset::UTC) }
-```
-
-`db/mod.rs`:
-
-- `to_ms`: `at.as_nanosecond().div_euclid(1_000_000)` as `i64`. The conversion cannot fail in jiff's range; use `i64::try_from(…).unwrap_or(i64::MAX)` with a comment, no `unwrap`, no `as`.
-- `from_ms`: `Timestamp::from_millisecond(ms)`, error mapped to the **same** `Error::Data` text (jiff's own text is not shown).
-
-`core/src/maintenance.rs`:
-
-```rust
-/// The earliest instant an age may reach back to: -262143-01-01T00:00:00Z, in Unix milliseconds.
-const EARLIEST_MS: i64 = -8_334_601_228_800_000;
-```
-
-- `cutoff`: if `now` in milliseconds minus the age in milliseconds (`checked_sub`) is below `EARLIEST_MS`: today's `'<spec>' is out of range`. Else `now.checked_sub(age).unwrap_or(Timestamp::MIN)`.
+| Rule | Where |
+|---|---|
+| A time a user or script reads is written by `rfc3339` (`Z`) or `rfc3339_with_offset` (`+00:00`): 0, 3, 6 or 9 digits, trailing zeros kept | `storage/src/time.rs` |
+| Milliseconds are rounded down, before 1970 too (`div_euclid`; jiff's `as_millisecond` rounds towards zero) | `to_ms` in `storage/src/db/mod.rs` |
+| A stored time outside `Timestamp`'s range is corrupt metadata: `stored timestamp <ms>ms is out of range`, never jiff's own text | `from_ms`, same file |
+| `repair` takes the time of a build directory, or "now" if it is outside the range | `build_time` in `storage/src/maintenance.rs` |
+| An age may reach back to `EARLIEST_MS` (-262143-01-01T00:00:00Z, chrono's first instant); a cutoff before `Timestamp::MIN` becomes that | `cutoff` in `core/src/maintenance.rs` |
 
 ## 4. Risks
 
@@ -119,7 +94,7 @@ const EARLIEST_MS: i64 = -8_334_601_228_800_000;
 | R1 | A format changes unseen: today's samples replace times by `<TIME>`, the other tests use whole seconds only | P1 pins exact texts, with trailing zeros, before anything else changes. Its tests name no chrono type, so P2B–P3 pass them **unchanged** |
 | R2 | octocrab 0.55 behaves differently | It compiles and passes the fake-GitHub tests without a change (§1). P2A comes early, alone, with real calls (§7) |
 | R3 | **Stored times outside jiff's range** (before -9999-01-02 or after 9999-12-30) are no longer readable: a build with one is never a hit and cannot be cached again, `cache info` fails with `corrupt stored metadata`. Years below 0 print with six digits (`-000001-…` instead of `-0001-…`) | Accepted: only a broken clock or file system writes such times (`repair` takes a build directory's time). As today for times outside chrono's range, `cache repair` finds the record and rebuilds the index: it re-indexes **builds only**, cached releases are downloaded again when needed. `cache clear` works too. From P3 on `repair` stores no such time, and no longer panics on one beyond year 262142 |
-| R4 | Rust callers must change code | Release notes text (P3). The compiler finds every place |
+| R4 | Rust callers must change code | Release notes text (§6, P3). The compiler finds every place |
 | R5 | A later change prints a `Timestamp` directly | D3 in the docs of `time.rs`; the golden tests |
 | R6 | octocrab 0.55.6 and jiff 1.1.1 are weeks old | Exact versions in `Cargo.lock`. Take a newer patch release only if its changelog is read |
 | R7 | Collision with the parallel plan (`apvm license edit/show`, default license) | It touches `cli/src/commands/license`, `core/src/license`, napi's license code and the skill; this plan none of them. Shared: `Cargo.lock` and READMEs at most (other sections). `crates/napi/Cargo.toml` changes here in P3 (one line) |
@@ -136,7 +111,7 @@ Rust ≥ 1.97, edition 2024. **jiff 1.1.1**, **octocrab 0.55.6**. Everything els
 | P2A octocrab: **done** | P1 | P2C | XS | easy |
 | P2B update check: **done** | P2A (`Cargo.toml`, lock) | P2C | XS | easy |
 | P2C ages: **done** | P1 | P2A, P2B | S | medium |
-| P3 the cache | P2A–P2C | – | M | medium |
+| P3 the cache: **done** | P2A–P2C | – | M | medium |
 
 All are independent of the license plan. Every phase ends with the validation suite of AGENTS.md (`fmt`, `clippy`, `test`, `doc`), with throwaway `APVM_*` paths.
 
@@ -151,7 +126,7 @@ They pin today's texts and limits and name no date library, so **they must pass 
 | `cli/src/commands/cache/json/tests.rs` | `info_writes_every_time_exactly_as_released_versions_do` (the table, with `Z`), `info_has_the_oldest_and_the_newest_time_each_in_its_field` |
 | `napi/src/cache_types.rs` | `usage_writes_every_time_exactly_as_released_versions_do` (the table, with `+00:00`) |
 | `storage/tests/integration.rs` | `a_stored_time_out_of_range_is_corrupt_metadata_that_names_the_value`, `repair_rounds_the_time_of_a_build_directory_down_to_the_millisecond` (Unix), `the_copy_of_a_corrupt_database_is_named_after_the_time_in_milliseconds` |
-| `core/src/maintenance.rs` | `an_age_finds_exactly_the_builds_unused_for_longer`, `an_age_may_reach_back_to_the_earliest_instant_and_no_further` (the limit to about 38 years; P3 pins `EARLIEST_MS` exactly, with a fixed `now`) |
+| `core/src/maintenance.rs` | `an_age_finds_exactly_the_builds_unused_for_longer`, `an_age_may_reach_back_to_the_earliest_instant_and_no_further` (the limit to about 38 years; `cutoff_reaches_back_to_the_earliest_instant_and_no_further` pins it exactly) |
 | `cli/src/update_check.rs` | `a_state_file_is_written_back_byte_for_byte`, `every_spelling_of_an_instant_loads_as_that_instant` (`.12Z` too: 3.8.0's reader takes what 3.9.0 will write), `a_last_check_that_is_no_instant_loads_as_the_default_state`. A written `.120Z` is not pinned: D4 |
 
 The table (`GOLDEN_TIMES` in both files):
@@ -180,42 +155,22 @@ Checked against the real GitHub, without a token, next to the released 3.8.0: a 
 
 ### P2C. Ages without a chrono type (done)
 
-`parse_duration` returns `std::time::Duration`; amounts up to chrono's limit (`MAX_AGE_SECS`) parse. `cutoff` still gets and returns `DateTime<Utc>` and converts with `chrono::Duration::from_std`: P3 replaces it (§3).
+`parse_duration` returns `std::time::Duration`; amounts up to chrono's limit (`MAX_AGE_SECS`) parse.
 
-### P3. The cache, and chrono out
+### P3. The cache, and chrono out (done)
 
-**Goal:** no chrono in the repository's manifests and lockfile. One phase, because the public types of `apvm-storage` do not compile half-changed. About 20 files, most with one or two changed lines. **One commit:** with storage alone the workspace does not build.
+chrono is in no manifest and not in the lockfile (322 → 313 packages, none with an advisory in OSV's crates.io data of 2026-12-27; before, only chrono). The rules are in §3. The skill, `--help`, `index.d.ts` and the samples in `cli_json/` did not change.
 
-| Files | Change |
-|---|---|
-| `storage/src/time.rs` (new), `lib.rs` | §3, with unit tests: all rows of P1's table in both forms, 6 and 9 digits, `100 ns`, a part-second before 1970, `Timestamp::MIN` and `MAX` do not panic |
-| `storage/src/db/mod.rs` | `to_ms`, `from_ms` (§3). Tests: P1's values there and back; −0.5 ms → `-1`; `253402207201000` and `-377705023201001` refused, the values next to them accepted |
-| `storage/src/{types,store,release,lookup,maintenance}.rs` | `DateTime<Utc>` → `Timestamp`, `Utc::now()` → `Timestamp::now()`. `quarantine_target`: `db::to_ms(Timestamp::now())`. `scan_builds`: a pure helper `build_time(modified: SystemTime, now: Timestamp) -> Timestamp`, `Timestamp::try_from(modified)` or else `now`; an unreadable time stays "now". Unit tests: a normal time and one before 1970 are kept; `UNIX_EPOCH.checked_add(Duration::from_secs(316_516_204_800))` (year 12000) gives `now`. No test with a real directory: ext4 cannot store that time |
-| `storage/tests/{integration,legacy_store}.rs` | `Utc::now() - Duration::days(n)` → `Timestamp::now() - Duration::from_hours(24 * n)` (std; for one day `from_hours(24)`, as clippy refuses `24 * 1`); `fixture_time()` parses `2026-11-01T12:00:00Z`. The fixture stores stay as they are |
-| `core/src/maintenance.rs` | `Timestamp` in `to_options` and `cutoff`, `EARLIEST_MS` (§3); re-export `Timestamp`. Unit test of `cutoff` with a fixed `now`: exactly at `EARLIEST_MS` accepted (gives `Timestamp::MIN`), one second more refused. The test comment that names chrono: say "the earliest instant" |
-| `core/src/commands/build/cache_key_tests.rs` | `last_used()`: return `Timestamp` instead of `SystemTime` (`build.last_used_at`, no `.into()`: jiff has only `TryFrom`); drop the import if unused |
-| `cli/src/commands/cache/json.rs`, `json/tests.rs` | `oldest_build`, `newest_build`: `Option<String>`, made with `apvm_storage::rfc3339`. Tests parse with `Timestamp` |
-| `napi/src/cache_types.rs` | `apvm_storage::rfc3339_with_offset`; the test helper parses with `Timestamp` |
-| `Cargo.toml`, `{core,cli,napi,storage}/Cargo.toml`, `Cargo.lock` | Remove every `chrono` line (in `storage` also the one under dev-dependencies); add `jiff` to `storage`; `cli` keeps its own from P2B. In `core` and `napi` nothing takes chrono's place |
-| `README.md`, `{core,cli,storage}/README.md` | Dependency rows: chrono → jiff 1.1 where the crate depends on it, else remove (core). Storage README: "exposed as `Timestamp`", the example (`apvm_storage::Timestamp::now() - std::time::Duration::from_hours(30 * 24)`), and D3 in one sentence |
+Checked with the released 3.8.0 and this version in turn on one cache, filled by real `apvm build` runs of a small local repository that git takes for Imagify's: each serves the other's builds from the cache; `cache info`, `verify --checksum` and `clean --older-than … --dry-run` (limits and errors too) are the same byte for byte, also after this version cleaned, collected and repaired, and for all times of P1's table. After R3's case (`253402207201000`) `cache repair` works as described there.
 
-Not touched: the skill, `--help`, `index.d.ts`, the samples in `cli_json/`. If one of them changes, something is wrong.
-
-**Done:**
-
-- P1 tests unchanged and green; suite, napi tests (`npm test`) green on Linux, macOS and Windows in CI.
-- `cargo tree --target all -i chrono` finds nothing; `grep -rniw chrono` finds only history (`docs/plans`).
-- With the released 3.8.0 and this build on **one** throwaway cache: 3.8.0 fills it, this build's `cache info --json` equals 3.8.0's byte for byte; this build adds and cleans, 3.8.0 reads, verifies (`--checksum`) and reports the same again.
-- `cargo audit` if available, else a comparison with the advisory database: no finding.
-- Text for the release notes: *"apvm no longer uses the unmaintained library chrono (RUSTSEC-2026-0543); nothing changes in use. **Rust library users:** times in `apvm_storage` and `apvm_core::maintenance` are `Timestamp` (jiff 1.x, re-exported) instead of `chrono::DateTime<Utc>`; `parse_duration` returns `std::time::Duration`; `apvm_core::Error::GitHub` holds the error of octocrab 0.55."*
-- This file: phases removed, facts and D3, D5, D6, R3 kept.
+**Text for the release notes:** *"apvm no longer uses the unmaintained library chrono (RUSTSEC-2026-0543); nothing changes in use. **Rust library users:** times in `apvm_storage` and `apvm_core::maintenance` are `Timestamp` (jiff 1.x, re-exported) instead of `chrono::DateTime<Utc>`; `parse_duration` returns `std::time::Duration`; `apvm_core::Error::GitHub` holds the error of octocrab 0.55."*
 
 The version bump and the release are one common step with the license plan, after both.
 
 ## 7. Not verified
 
 - octocrab 0.55.6 with a token against the real GitHub (private repositories, `release:` of BackWPup). Tests with a local fake pin that the token is sent once, and not to another host after a redirect.
-- macOS and Windows, and `npm test` with the built addon: CI, in P3.
+- macOS and Windows: CI.
 - Effect on binary size and build time.
 - That nobody uses our Rust crates from git.
 

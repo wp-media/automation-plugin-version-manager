@@ -32,7 +32,7 @@ pub(crate) mod releases;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
@@ -556,15 +556,18 @@ fn map_corruption(err: rusqlite::Error, db_path: &Path) -> Error {
 // Value conversions
 // ============================================================================
 
-/// UTC timestamp → epoch milliseconds (the on-disk representation).
-pub(crate) fn to_ms(at: DateTime<Utc>) -> i64 {
-    at.timestamp_millis()
+/// UTC timestamp → epoch milliseconds (the on-disk representation), rounded
+/// down, before 1970 too.
+pub(crate) fn to_ms(at: Timestamp) -> i64 {
+    // Not `as_millisecond`, which rounds towards zero. Every `Timestamp` fits
+    // into an `i64` of milliseconds, so the fallback is never used.
+    i64::try_from(at.as_nanosecond().div_euclid(1_000_000)).unwrap_or(i64::MAX)
 }
 
 /// Epoch milliseconds → UTC timestamp; out-of-range values are reported as
 /// corrupt metadata rather than silently clamped.
-pub(crate) fn from_ms(ms: i64) -> Result<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(ms).ok_or_else(|| Error::Data {
+pub(crate) fn from_ms(ms: i64) -> Result<Timestamp> {
+    Timestamp::from_millisecond(ms).map_err(|_| Error::Data {
         details: format!("stored timestamp {ms}ms is out of range"),
     })
 }
@@ -859,11 +862,67 @@ mod tests {
 
     #[test]
     fn conversions_round_trip_and_reject_bad_values() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let restored = from_ms(to_ms(now)).unwrap();
-        assert_eq!(restored.timestamp_millis(), now.timestamp_millis());
+        assert_eq!(restored.as_millisecond(), now.as_millisecond());
 
         assert_eq!(size_from_db(size_to_db(42).unwrap()).unwrap(), 42);
         assert!(size_from_db(-1).is_err());
+    }
+
+    #[test]
+    fn a_stored_time_is_read_and_written_unchanged() {
+        for ms in [
+            0,
+            -1,
+            951_782_400_000,
+            1_791_541_351_000,
+            1_791_541_351_100,
+            1_791_541_351_120,
+            1_791_541_351_123,
+            -62_167_219_200_000,
+            // The first and the last one.
+            -377_705_023_201_000,
+            253_402_207_200_999,
+        ] {
+            assert_eq!(to_ms(from_ms(ms).unwrap()), ms);
+        }
+    }
+
+    #[test]
+    fn a_time_is_rounded_down_to_the_millisecond() {
+        for (ns, ms) in [
+            (999_999, 0),
+            (1_000_000, 1),
+            (-1, -1),
+            (-500_000, -1),
+            (-1_000_000, -1),
+            (-1_000_001, -2),
+        ] {
+            assert_eq!(
+                to_ms(Timestamp::from_nanosecond(ns).unwrap()),
+                ms,
+                "{ns} ns"
+            );
+        }
+        assert_eq!(to_ms(Timestamp::MIN), -377_705_023_201_000);
+        assert_eq!(to_ms(Timestamp::MAX), 253_402_207_200_999);
+    }
+
+    #[test]
+    fn a_stored_time_out_of_range_is_refused() {
+        for ms in [
+            -377_705_023_201_001,
+            253_402_207_201_000,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            let err = from_ms(ms).unwrap_err();
+            let expected = format!("stored timestamp {ms}ms is out of range");
+            assert!(
+                matches!(&err, Error::Data { details } if *details == expected),
+                "{err:?}"
+            );
+        }
     }
 }

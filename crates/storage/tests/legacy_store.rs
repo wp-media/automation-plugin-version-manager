@@ -19,17 +19,16 @@
 use std::path::{Path, PathBuf};
 
 use apvm_storage::{
-    ArtifactStore, BuildMetadata, BuildSource, SourceArtifact, StoredBuild, VerifyMode,
+    ArtifactStore, BuildMetadata, BuildSource, SourceArtifact, StoredBuild, Timestamp, VerifyMode,
 };
-use chrono::{DateTime, TimeZone, Utc};
 
 /// Full commit of the fixture's `backwpup` build.
 const BACKWPUP_COMMIT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 
 /// The fixed `built_at` / `published_at` every fixture record carries.
-fn fixture_time() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0)
-        .single()
+fn fixture_time() -> Timestamp {
+    "2026-11-01T12:00:00Z"
+        .parse()
         .expect("valid fixture timestamp")
 }
 

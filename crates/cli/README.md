@@ -1245,7 +1245,6 @@ cargo build
 | [tracing](https://docs.rs/tracing/0.1)            | 0.1     | Structured logging                |
 | [tracing-subscriber](https://docs.rs/tracing-subscriber/0.3) | 0.3 | Log formatting and filtering |
 | [jiff](https://docs.rs/jiff/1)                    | 1       | Update-notifier timestamps        |
-| [chrono](https://docs.rs/chrono/0.4)              | 0.4     | Times in `cache info --json`      |
 | [semver](https://docs.rs/semver/1)                | 1       | Version comparison for updates    |
 | [self-replace](https://docs.rs/self-replace/1)    | 1       | Atomic binary self-replacement    |
 | [sha2](https://docs.rs/sha2/0.11)                 | 0.11    | SHA-256 checksum verification     |

@@ -111,7 +111,13 @@ mod maintenance;
 mod paths;
 mod release;
 mod store;
+mod time;
 mod types;
+
+/// The type of every time in this API: an instant, always UTC. Its own text
+/// form is not the one apvm writes: use [`rfc3339`] or
+/// [`rfc3339_with_offset`].
+pub use jiff::Timestamp;
 
 pub use build_lock::{BuildClaim, BuildKey, BuildLocks, BusyBuilds};
 pub use error::{Error, Result};
@@ -122,6 +128,7 @@ pub use maintenance::{
     UsageReport, VerifyIssue, VerifyMode, VerifyProblem,
 };
 pub use store::{ArtifactStore, StoreOptions};
+pub use time::{rfc3339, rfc3339_with_offset};
 pub use types::{
     BuildMetadata, BuildSource, ReleaseMetadata, SourceArtifact, SourceLink, StoreReleaseResult,
     StoreResult, StoredArtifact, StoredBuild, StoredRelease,

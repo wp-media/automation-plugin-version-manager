@@ -851,7 +851,6 @@ All library code returns `Result<T>` (alias for `Result<T, Error>`). **No panics
 | [reqwest](https://docs.rs/reqwest/0.13)         | 0.13    | HTTP downloads (native-tls)       |
 | [serde](https://docs.rs/serde/1)                | 1       | Serialization                     |
 | [serde_json](https://docs.rs/serde_json/1)      | 1       | JSON parsing                      |
-| [chrono](https://docs.rs/chrono/0.4)            | 0.4     | Cache-maintenance age cutoffs     |
 | [thiserror](https://docs.rs/thiserror/2)        | 2       | Error type derivation             |
 | [tracing](https://docs.rs/tracing/0.1)          | 0.1     | Structured logging                |
 | [which](https://docs.rs/which/8)                | 8       | Tool dependency checking          |
