@@ -129,11 +129,26 @@ pub(super) fn added(report: &str) -> Option<Vec<Shown>> {
 mod tests {
     use super::*;
 
-    /// `/proc/self/mountinfo` and the devices of a container of apvm's in a
-    /// Podman 5.4 that nobody has set up, as root ([`ROOTFUL`]) and not.
+    /// The report of a container of apvm's in a rootless Podman 5.4 that nobody
+    /// has set up.
     const ROOTLESS: &str = include_str!("fixtures/podman-5.4-rootless.txt");
-    /// See [`ROOTLESS`].
-    const ROOTFUL: &str = include_str!("fixtures/podman-5.4-rootful.txt");
+
+    /// The same for root, who can make devices and need not mount them. Not
+    /// recorded but derived: the test machine refuses a rootful Podman.
+    fn rootful() -> String {
+        let is_device = |line: &&str| {
+            line.split(' ')
+                .nth(4)
+                .is_some_and(|at| DEVICES.contains(&at))
+        };
+        let lines = ROOTLESS
+            .split_inclusive('\n')
+            .filter(|line| !is_device(line));
+        lines.collect::<String>().replace(
+            "/containers/overlay-containers/",
+            "/containers/storage/overlay-containers/",
+        )
+    }
 
     /// The added paths of a report that is whole.
     fn paths(report: &str) -> Vec<String> {
@@ -144,7 +159,7 @@ mod tests {
     #[test]
     fn a_podman_without_settings_adds_nothing() {
         assert_eq!(paths(ROOTLESS), Vec::<String>::new());
-        assert_eq!(paths(ROOTFUL), Vec::<String>::new());
+        assert_eq!(paths(&rootful()), Vec::<String>::new());
     }
 
     #[test]
@@ -172,7 +187,7 @@ mod tests {
     #[test]
     fn a_device_is_told_even_if_it_is_not_mounted() {
         assert_eq!(
-            paths(&format!("{ROOTFUL}/dev/sda\n/dev/pts/0\n")),
+            paths(&format!("{}/dev/sda\n/dev/pts/0\n", rootful())),
             ["/dev/sda"]
         );
     }

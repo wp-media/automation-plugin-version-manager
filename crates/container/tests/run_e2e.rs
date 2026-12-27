@@ -298,7 +298,7 @@ async fn has_no_rights(engine: &Engine) {
 /// Podman's settings that no option undoes: a folder, a file, two devices.
 const ADDING_PODMAN: &str = r#"[containers]
 volumes = ["/tmp:/leak folder:ro", "/etc/hostname:/etc/leak"]
-mounts = ["type=bind,source=/etc/os-release,destination=/proc/leak"]
+mounts = ["type=bind,source=/etc/os-release,destination=/run/leak"]
 devices = ["/dev/zero:/dev/leak:r"]
 "#;
 
@@ -313,7 +313,7 @@ async fn what_podmans_settings_add_is_told() {
         let added = container.added_mounts().iter();
         let mut added: Vec<&str> = added.map(apvm_container::shown::Shown::as_str).collect();
         added.sort_unstable();
-        let wanted = ["/dev/leak", "/etc/leak", "/leak\\040folder", "/proc/leak"];
+        let wanted = ["/dev/leak", "/etc/leak", "/leak\\040folder", "/run/leak"];
         // One that Podman refuses would end the test before this
         assert_eq!(added, wanted);
         return container.finish().await;

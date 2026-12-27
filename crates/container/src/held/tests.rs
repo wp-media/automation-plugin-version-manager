@@ -504,3 +504,25 @@ fn what_a_read_under_way_gets_is_not_lost() {
         assert_eq!(next(&mut [0; PIECE]), 0, "the runtime is gone");
     });
 }
+
+#[test]
+fn a_line_after_it_was_ready_is_its_end_even_if_the_engine_needs_longer() {
+    test(|| async {
+        let setup = Setup::new("");
+        let go = setup.path("go");
+        let script = format!(
+            "echo ready; echo; until [ -e '{}' ]; do sleep 0.02; done; echo deadline; exec sleep 60",
+            go.display()
+        );
+        setup.fake.answer("run", &script);
+        let mut held = setup.held().await;
+        // A blank line says nothing
+        assert_eq!(held.said_or_ended(Duration::from_millis(200)).await, None);
+        std::fs::write(&go, "").expect("the file");
+        for _ in 0..2 {
+            let exit = held.said_or_ended(WAIT).await.expect("its last word");
+            assert_eq!((exit.code, exit.last_line.as_str()), (None, "deadline"));
+        }
+        assert_eq!(held.ended(Duration::ZERO).await, None);
+    });
+}
