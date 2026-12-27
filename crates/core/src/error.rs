@@ -356,6 +356,11 @@ pub enum Error {
     #[error("{0}")]
     Deploy(#[from] crate::deploy::DeployError),
 
+    /// A license ([`crate::license`]) that is invalid, or that the project
+    /// does not take. A refused value is never repeated: it may be a key.
+    #[error("{0}")]
+    License(#[from] crate::license::LicenseError),
+
     /// IO error.
     #[error("IO error: {0}")]
     Io(#[from] io::Error),

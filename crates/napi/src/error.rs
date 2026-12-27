@@ -298,7 +298,7 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///   unapproved repository of another owner, or one approved for another
 ///   commit; retried with an approval of its current commit); their
 ///   `err.code` is their own name where [`core_error_code`] applies
-/// - `Config`, `ReleaseNotFound`, `NoMatchingReleaseAssets`,
+/// - `Config`, `License`, `ReleaseNotFound`, `NoMatchingReleaseAssets`,
 ///   `ReleasesNotAvailable` → `InvalidArg`
 /// - `GitHub`, `Git`, `RefNotFound`, `Build`, `Project` → `GenericFailure`
 /// - `BuildTimedOut` → `GenericFailure`; its `err.code` is its own name where
@@ -348,6 +348,7 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         apvm_core::Error::SourceRepoNotTrusted { .. }
         | apvm_core::Error::SourceRepoApprovalStale { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
+        apvm_core::Error::License(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
         // Kept as `Git` was before the variant existed (napi codes unchanged).
@@ -786,6 +787,7 @@ mod tests {
                 repo: "wp-media/backwpup-pro".to_string(),
             },
             apvm_core::Error::Config("bad".to_string()),
+            apvm_core::LicenseError::InvalidKey.into(),
             apvm_core::Error::ReleaseNotFound {
                 tag: "v9".to_string(),
                 repo: "wp-media/backwpup-pro".to_string(),
