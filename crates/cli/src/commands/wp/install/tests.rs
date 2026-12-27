@@ -841,7 +841,13 @@ fn notes_of(args: &[&str]) -> (RunNotes, Recorder) {
     };
     let mut recorder = Recorder::new();
     let prepared = recorder.run(None, |console| {
-        block_on(args.prepare(&context, &registry, Some((source, &request)), console))
+        block_on(args.prepare(
+            &context,
+            &registry,
+            Some((source, &request)),
+            false,
+            console,
+        ))
     });
     (prepared.expect("prepared").1, recorder)
 }

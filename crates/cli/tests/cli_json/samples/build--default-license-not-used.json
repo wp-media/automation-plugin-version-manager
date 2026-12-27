@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "operation": "build",
+  "plugin": "wp-rocket",
+  "reference": {
+    "input": "branch:develop",
+    "kind": "branch",
+    "value": "develop",
+    "description": "branch 'develop'",
+    "fork": null
+  },
+  "commit": "7875fd5a4a31838b40cf72cc92b4f586ce5986eb",
+  "commit_short": "7875fd5",
+  "branch": "develop",
+  "version": "3.23.5",
+  "version_override": null,
+  "variants": [],
+  "artifacts": [
+    {
+      "variant": null,
+      "filename": "wp-rocket-3.23.5.zip",
+      "path": "<SCRATCH>/out/wp-rocket-3.23.5.zip",
+      "size": 787,
+      "origin": "built"
+    }
+  ],
+  "local": null,
+  "from_repo": null,
+  "license": null,
+  "output_dir": "<SCRATCH>/out",
+  "notices": [
+    {
+      "kind": "default_license_not_used",
+      "message": "The default license is not used with --json: pass --license <NAME> to put one into the zip, or --no-license."
+    }
+  ]
+}

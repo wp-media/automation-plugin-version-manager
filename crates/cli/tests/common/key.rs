@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
+use apvm_core::LicenseStore;
+
 use super::{APVM, Sandbox, assert_exit};
 
 /// The key of the license, which is none.
@@ -17,6 +19,12 @@ pub fn store(sandbox: &Sandbox) {
     let add = "license add reseller --email qa@example.test --key-stdin";
     let add: Vec<&str> = add.split(' ').collect();
     assert_exit(&sandbox.run_binary(Path::new(APVM), &add, KEY), 0);
+}
+
+/// Make that license the default in `sandbox`.
+pub fn set_default(sandbox: &Sandbox) {
+    let store = LicenseStore::new(sandbox.licenses_file());
+    assert!(store.set_default("reseller").expect("set"));
 }
 
 /// Fail when `text` holds the key, in any case.

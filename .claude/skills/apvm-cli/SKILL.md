@@ -140,6 +140,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
 | `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Also in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
+| `--no-license`      | Leave the [default license](#wp-rocket-with-its-license---license) out of the zip, if one is set. Every plugin, `--warm-cache` too; **conflicts with `--license`**. Also in `apvm wp install`. |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
@@ -312,8 +313,18 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   key). So is any other value that contains the key of **any** stored license, in any
   case (plugin, reference, output, `--ver`, `--variants`, `--repo`, `--from-repo`): it
   would end up in output, file names and the cache. When arguments are refused, what
-  stands next to `--license` is not repeated either (`invalid value '…' for '--timeout <SECS>'`).
-  Without `--license`, apvm can't know a key and shows it like any text.
+  stands next to `--license` or `--no-license` is not repeated either (`invalid value '…'
+  for '--timeout <SECS>'`). Without a license, apvm can't know a key and shows it like any text.
+- **The default license**, if the user has one, goes into the zip **without `--license`**,
+  only when stdin, stdout and stderr are all terminals and never with `--json`: `Note: No
+  --license given: the default license 'reseller' is used; --no-license leaves it out.`
+  comes first, then all is as with `--license`. One that can't be used stops the build,
+  after `Note: No --license given: a default license, if one is set, can't be used;
+  --no-license builds without one.` Not used (pipe, redirection, no terminal, `--json`): `Note: The default
+  license is used only when stdin, stdout and stderr are all terminals: …` / `Note: The
+  default license is not used with --json: …` (notice `default_license_not_used`).
+  **You may have a terminal: for `wp-rocket` pass `--no-license`, unless the user wants the
+  key in the zip, then `--license <NAME>`.** The same for scripts you write.
 - **In a clone:** the zip is left out of later `--repo … --uncommitted` builds by its
   name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
 - **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
@@ -838,7 +849,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet]` — `status --expect installed`; `--quiet` not with `--json` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--license <NAME>] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--license <NAME> \| --no-license] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -1026,7 +1037,9 @@ identity (see the probe under `apvm site`). Full reference:
   into the zip installed: looked up before any site (`--dry-run` included), with
   the same refusals (site, group and server ids and `--zip` paths are searched for
   a key too), all `invalid_input`; the `Source` line ends `; license <name>)`, the
-  run log's `build:` line has ` license '<name>'`. A `--ver` the
+  run log's `build:` line has ` license '<name>'`. A default license is never used:
+  `warn  the default license is not used for installs: …` (`--json`: `warnings`, kind
+  `default_license_not_used`), silenced by `--no-license`. A `--ver` the
   build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
   max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves (`apvm-deploy-*`, only yours to
@@ -1355,7 +1368,9 @@ token never breaks a public build's clone.
 | `a license named '<name>' exists already: choose another name, or remove that one first` | `license edit --name` with another license's name. There is no `--replace` here. |
 | `<argument> contains a stored license key, which is not repeated here: …` (`--license`, `license edit --name`) | A key was typed in the wrong place: take it out (`--license` and `license edit --name` take a name). If the value really contains it by chance, pass it another way (the commit instead of a branch, a group instead of a site) or rename it. Never ask for the key or read the license file. |
 | `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
-| `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. With nothing missing (`… ./out –license reseller`) the error is `unexpected argument found`. A path that starts so: `./–license`. |
+| `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. With nothing missing (`… ./out –license reseller`) the error is `unexpected argument found`. A path that starts so: `./–license`. The same for `–no-license` (`… and 'no-license': the option is '--no-license', …`). |
+| `error: a value has '--no-license' after white space or an invisible character: …` (exit 2; also `'--license'`) | A no-break or zero-width space was pasted with the option, so it became part of the argument before it. Type the space, and the option as an argument of its own. |
+| `Note: No --license given: a default license, if one is set, can't be used; …`, then an error about a license or its file | A WP Rocket build at a terminal uses the user's default license, but it can't be used, or apvm can't tell whether there is one. For a zip without a license: `--no-license`. Else repair what the error names, or pass `--license <NAME>`. Nothing was built. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |

@@ -339,6 +339,17 @@ pub fn spawn_retrying_busy(
     }
 }
 
+/// What a stderr that can't be written is: a pipe whose reader is gone, and a
+/// full disk where there is `/dev/full` (Linux). Each with its name.
+#[cfg(unix)]
+pub fn unwritable() -> Vec<(&'static str, Stdio)> {
+    let (_, writer) = std::io::pipe().expect("a pipe");
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let full = full.ok().map(|file| ("a full disk", file.into()));
+    let gone = ("a reader that is gone", writer.into());
+    std::iter::once(gone).chain(full).collect()
+}
+
 /// Captured stdout as UTF-8 (lossy).
 pub fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()

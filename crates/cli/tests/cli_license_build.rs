@@ -1,5 +1,6 @@
 //! `apvm build --license` end to end with the real binary: a zip that WP
-//! Rocket reads its license from (issue #1), and the key nowhere else.
+//! Rocket reads its license from (issue #1), and the key nowhere else. The
+//! default license too: only a build typed at a terminal uses it.
 //!
 //! The plugin is a stand-in ([`common::rocket`]) packaged by the real `rsync`
 //! and `zip`; no network. Every run has `--verbose` and `RUST_LOG=trace`, so
@@ -15,11 +16,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use apvm_core::{License, LicenseStore};
 use serde_json::Value;
 
 use common::key::{self, KEY, assert_no_key, find_key, unzipped};
 use common::rocket::{self, DEVELOP, EMPTY_LICENSE};
-use common::{APVM, Sandbox, assert_exit, spawn_retrying_busy, stderr, stdout};
+use common::terminal::{Streams, Terminal};
+use common::{APVM, Sandbox, assert_exit, spawn_retrying_busy, stderr, stdout, unwritable};
 
 /// What a build delivers without a license, and with `reseller`.
 const PLAIN: &str = "wp-rocket-3.23.5.zip";
@@ -56,17 +59,22 @@ impl Lab {
         Some(lab)
     }
 
-    /// `apvm --verbose <args>` that logs everything, ready to run.
-    fn command(&self, args: &[&str]) -> Command {
+    /// `apvm <args>`, ready to run.
+    fn quiet(&self, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_for(Path::new(APVM));
         command
             .env("PATH", rocket::path(&self.sandbox))
             .env("TMPDIR", self.sandbox.scratch().join("tmp"))
-            .env("RUST_LOG", "trace")
             // Nothing listens there: a download fails.
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .arg("--verbose")
             .args(args);
+        command
+    }
+
+    /// `apvm --verbose <args>` that logs everything, ready to run.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.quiet(&[&["--verbose"], args].concat());
+        command.env("RUST_LOG", "trace");
         command
     }
 
@@ -526,5 +534,477 @@ fn a_licensed_zip_is_not_delivered_into_the_cache() {
         }
     }
     assert!(!Path::new(inside).exists());
+    assert_eq!(lab.holding_the_key(), [""; 0].map(PathBuf::from));
+}
+
+// ---- the default license --------------------------------------------------
+
+/// What a build that uses the default license says first.
+const USED: &str = "Note: No --license given: the default license 'reseller' is used; \
+     --no-license leaves it out.";
+
+/// What it says when the default can't be used, before the error.
+const UNUSABLE: &str = "Note: No --license given: a default license, if one is set, can't be \
+     used; --no-license builds without one.";
+
+/// What a build says that does not use it, without `--json`.
+const NO_TERMINAL: &str = "Note: The default license is used only when stdin, stdout and stderr \
+     are all terminals: pass --license <NAME> to put one into the zip, or --no-license.";
+
+/// And with `--json`, there also as a notice.
+const NOT_WITH_JSON: &str = "The default license is not used with --json: pass --license <NAME> \
+     to put one into the zip, or --no-license.";
+
+/// A run on a terminal: its status, what was read of its streams, and what the
+/// terminal showed of the others, as one text.
+struct Shown {
+    out: Output,
+    told: String,
+}
+
+impl Shown {
+    /// Check that it ended with `exit`.
+    #[track_caller]
+    fn assert_exit(&self, exit: i32) {
+        assert_eq!(self.out.status.code(), Some(exit), "{}", self.told);
+    }
+
+    /// Check that `lines` were told in this order, each once.
+    #[track_caller]
+    fn assert_told(&self, lines: &[&str]) {
+        let mut rest = self.told.as_str();
+        for line in lines {
+            assert_eq!(self.told.matches(line).count(), 1, "{line}: {}", self.told);
+            let (_, after) = rest.split_once(line).unwrap_or_else(|| {
+                panic!("not in this order: {line}: {}", self.told);
+            });
+            rest = after;
+        }
+    }
+
+    /// Check that nothing is told of any license.
+    #[track_caller]
+    fn assert_no_license_told(&self) {
+        assert!(
+            !self.told.to_lowercase().contains("license"),
+            "{}",
+            self.told
+        );
+    }
+}
+
+impl Lab {
+    /// The default's file.
+    fn default_file(&self) -> PathBuf {
+        let mut path = self.sandbox.licenses_file().into_os_string();
+        path.push(".default");
+        path.into()
+    }
+
+    /// `apvm --verbose build <args>` without log lines, which name the
+    /// license files.
+    fn unlogged(&self, args: &[&str]) -> Command {
+        let mut command = self.command(&[&["build"], args].concat());
+        command.env_remove("RUST_LOG");
+        command
+    }
+
+    /// Run `command` on `terminal`.
+    #[track_caller]
+    fn show_on(&self, terminal: &Terminal, command: Command, streams: Streams) -> Shown {
+        let out = terminal.run_on(command, streams);
+        let told = format!("{}{}{}", stdout(&out), stderr(&out), terminal.told());
+        assert_no_key(&told);
+        Shown { out, told }
+    }
+
+    /// Run `command` on a terminal nobody types on.
+    #[track_caller]
+    fn show(&self, command: Command, streams: Streams) -> Shown {
+        self.show_on(&Terminal::with(b""), command, streams)
+    }
+
+    /// Type `apvm build <args>` at a terminal.
+    #[track_caller]
+    fn type_build(&self, args: &[&str]) -> Shown {
+        self.show(self.unlogged(args), Streams::ALL)
+    }
+
+    /// The directory `<scratch>/<name>`, and that as an argument.
+    fn out(&self, name: &str) -> (PathBuf, String) {
+        let dir = self.sandbox.scratch().join(name);
+        let text = dir.to_str().expect("UTF-8").to_string();
+        (dir, text)
+    }
+
+    /// Whether anything was built.
+    fn has_built(&self) -> bool {
+        self.sandbox.cache_env_dir().join("wp-rocket").exists()
+    }
+}
+
+#[test]
+fn a_build_typed_at_a_terminal_uses_the_default_license() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (dir, out) = lab.out("out");
+    // With all that apvm logs, and built, not from the cache.
+    let logged = lab.command(&[&["build"], &DEVELOP[..], &[&*out]].concat());
+    lab.show(logged, Streams::ALL).assert_exit(0);
+
+    let shown = lab.type_build(&[&DEVELOP[..], &[&*out]].concat());
+    shown.assert_exit(0);
+    shown.assert_told(&[
+        USED,
+        "Building wp-rocket from ",
+        "\n  License: reseller\r\n  Output: ",
+        "Build complete",
+        "\n  License: reseller\r\n  Artifacts:",
+        WARNING,
+    ]);
+    assert_eq!(names_in(&dir), [LICENSED]);
+    let zip = dir.join(LICENSED);
+    let mode = fs::metadata(&zip).expect("delivered").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let file = license_file(&files_of(&zip));
+    assert!(file.contains("'WP_ROCKET_KEY', 'fakekey1'"), "{file}");
+    assert_eq!(lab.holding_the_key(), [zip]);
+}
+
+#[test]
+fn both_license_options_win_over_the_default() {
+    let Some(lab) = Lab::new() else { return };
+    let agency = License::new("agency", "qa@agency.test", "fakekey2").expect("valid");
+    let store = LicenseStore::new(lab.sandbox.licenses_file());
+    store.add(agency, false).expect("stored");
+    let (dir, out) = lab.out("out");
+    let build = |more: &[&str]| {
+        let shown = lab.type_build(&[&DEVELOP[..], &[&*out], more].concat());
+        shown.assert_exit(0);
+        shown
+    };
+    // So that all that follow find it in the cache.
+    build(&[]);
+    let plain = build(&[]);
+    plain.assert_no_license_told();
+    let agency = ["--license", "agency"];
+    let named = build(&agency);
+
+    key::set_default(&lab.sandbox);
+    assert_eq!(build(&agency).told, named.told);
+    assert!(!named.told.contains("default"), "{}", named.told);
+    let licensed = "wp-rocket-3.23.5-licensed-agency.zip";
+    assert_eq!(names_in(&dir), [licensed, PLAIN]);
+    let file = license_file(&files_of(&dir.join(licensed)));
+    assert!(file.contains("'WP_ROCKET_KEY', 'fakekey2'"), "{file}");
+
+    assert_eq!(build(&["--no-license"]).told, plain.told);
+    assert_eq!(names_in(&dir), [licensed, PLAIN]);
+    assert_eq!(license_file(&files_of(&dir.join(PLAIN))), EMPTY_LICENSE);
+    // Where the default would not count anyway, it silences the note.
+    let piped = lab.build(&[&DEVELOP[..], &[&*out, "--no-license"]].concat());
+    assert_exit(&piped, 0);
+    assert!(!stderr(&piped).contains("default license"));
+
+    // A pasted one would be the output directory, and the default used.
+    let pasted = lab.type_build(&[&DEVELOP[..], &["–no-license"]].concat());
+    pasted.assert_exit(2);
+    assert!(pasted.told.contains("the option is '--no-license'"));
+    assert_eq!(names_in(lab.sandbox.cwd()), [""; 0]);
+}
+
+/// Check that `shown` delivered to `dir` what a build without any license
+/// does, and empty it.
+#[track_caller]
+fn assert_plain(shown: &Shown, dir: &Path) {
+    shown.assert_exit(0);
+    assert_eq!(names_in(dir), [PLAIN], "{}", shown.told);
+    let files = files_of(&dir.join(PLAIN));
+    assert_eq!(license_file(&files), EMPTY_LICENSE);
+    fs::remove_file(dir.join(PLAIN)).expect("removed");
+}
+
+#[test]
+fn a_build_with_any_stream_redirected_does_not_use_the_default() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (dir, out) = lab.out("out");
+    let args = [&DEVELOP[..], &[&*out]].concat();
+    let assert_not_used = |shown: Shown, what: &str| {
+        shown.assert_told(&[NO_TERMINAL]);
+        // Only the note names a license.
+        let rest = shown.told.replace(NO_TERMINAL, "").to_lowercase();
+        assert!(!rest.contains("license"), "{what}: {rest}");
+        assert_plain(&shown, &dir);
+    };
+    // A program that can't use the default is not stopped by its files.
+    for broken in [false, true] {
+        if broken {
+            fs::write(lab.sandbox.licenses_file(), KEY).expect("file");
+            fs::write(lab.default_file(), "broken").expect("file");
+        }
+        for streams in Streams::redirected() {
+            let shown = lab.show(lab.unlogged(&args), streams);
+            assert_not_used(shown, &format!("{streams:?}"));
+        }
+    }
+    // As a shell does it.
+    let log = lab.sandbox.scratch().join("log");
+    for (line, kept) in [
+        ("\"$@\" | cat", None),
+        ("shown=$(\"$@\"); echo \"$shown\"", None),
+        ("\"$@\" >\"$LOG\"", None),
+        ("\"$@\" </dev/null", None),
+        ("\"$@\" 2>\"$LOG\"", Some(&log)),
+    ] {
+        let apvm = lab.unlogged(&args);
+        let mut shell = Command::new("/bin/sh");
+        shell.env_clear().env("LOG", &log);
+        shell.envs(apvm.get_envs().filter_map(|(key, it)| Some((key, it?))));
+        shell
+            .current_dir(lab.sandbox.cwd())
+            .args(["-c", line, "sh"]);
+        shell.arg(apvm.get_program()).args(apvm.get_args());
+        let mut shown = lab.show(shell, Streams::ALL);
+        if let Some(log) = kept {
+            shown.told += &fs::read_to_string(log).expect("a log");
+        }
+        assert_not_used(shown, line);
+    }
+}
+
+#[test]
+fn a_default_not_used_stops_no_build_whose_stderr_can_not_be_written() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (dir, out) = lab.out("out");
+    for more in [&[][..], &["--json"]] {
+        for (what, broken) in unwritable() {
+            // Without `--verbose`, which needs its stderr.
+            let mut command = lab.quiet(&[&["build"], &DEVELOP[..], &[&*out], more].concat());
+            let ran = command.stdin(Stdio::null()).stderr(broken).output();
+            let ran = ran.expect("apvm runs");
+            assert_exit(&ran, 0);
+            assert_eq!(names_in(&dir), [PLAIN], "{what} {more:?}");
+            fs::remove_file(dir.join(PLAIN)).expect("removed");
+            if !more.is_empty() {
+                let told = notices(&document(&ran), "default_license_not_used");
+                assert_eq!(told, [NOT_WITH_JSON], "{what}");
+            }
+        }
+    }
+}
+
+/// The document in `told`, whatever stands around it.
+#[track_caller]
+fn first_document(told: &str) -> Value {
+    let start = told.find("{\r\n").or_else(|| told.find("{\n"));
+    let text = &told[start.expect("a document")..];
+    let mut documents = serde_json::Deserializer::from_str(text).into_iter();
+    documents.next().expect("a document").expect("whole")
+}
+
+#[test]
+fn a_build_with_json_does_not_use_the_default() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (dir, out) = lab.out("out");
+    let args = [&DEVELOP[..], &[&*out, "--json"]].concat();
+    for broken in [false, true] {
+        if broken {
+            fs::write(lab.sandbox.licenses_file(), "broken").expect("file");
+        }
+        for streams in Streams::redirected().chain([Streams::ALL]) {
+            let shown = lab.show(lab.unlogged(&args), streams);
+            let built = first_document(&shown.told);
+            assert_eq!(built["license"], Value::Null, "{streams:?}");
+            let told = notices(&built, "default_license_not_used");
+            assert_eq!(told, [NOT_WITH_JSON], "{streams:?}");
+            // On stderr too.
+            assert!(shown.told.contains(&format!("Note: {NOT_WITH_JSON}")));
+            assert_plain(&shown, &dir);
+        }
+    }
+    // A build that fails has the notice too.
+    let nowhere = ["wp-rocket", "HEAD", "--repo", "nowhere", "--json"];
+    let failed = lab.build(&nowhere);
+    assert_exit(&failed, 1);
+    let told = notices(&document(&failed), "default_license_not_used");
+    assert_eq!(told, [NOT_WITH_JSON]);
+}
+
+#[test]
+fn a_default_that_can_not_be_used_is_refused_before_anything_is_built() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (licenses, default) = (lab.sandbox.licenses_file(), lab.default_file());
+    let refused = |command: Command, note: &str, message: &str| {
+        let shown = lab.show(command, Streams::ALL);
+        shown.assert_exit(1);
+        shown.assert_told(&[note, "Error: ", message]);
+        assert!(!shown.told.contains("Building"), "{}", shown.told);
+        assert!(!lab.has_built(), "{message}: something is built");
+        assert_eq!(names_in(lab.sandbox.cwd()), [""; 0], "{message}");
+    };
+    let build = || lab.unlogged(&DEVELOP);
+
+    // A key typed anywhere: the checks are those of `--license`.
+    for (argument, args) in [
+        ("--ver", &["wp-rocket", "branch:develop", "--ver", KEY][..]),
+        ("[OUTPUT]", &["wp-rocket", "branch:develop", "a/FAKEkey1"]),
+        ("<GIT_REF>", &["wp-rocket", "pr:fakekey1"]),
+    ] {
+        let message = format!("{argument} contains a stored license key");
+        refused(lab.unlogged(args), USED, &message);
+    }
+
+    set_mode(&licenses, 0o644);
+    refused(build(), UNUSABLE, "can be read by other users");
+    set_mode(&licenses, 0o600);
+    set_mode(&default, 0o644);
+    refused(build(), UNUSABLE, "can be read by other users");
+    set_mode(&default, 0o600);
+
+    // Its folder can't be searched: nobody knows whether there is a default.
+    let locked = lab.sandbox.scratch().join("locked");
+    fs::create_dir(&locked).expect("a folder");
+    set_mode(&locked, 0o000);
+    // Not so for root.
+    if fs::read_dir(&locked).is_err() {
+        let mut command = build();
+        command.env("APVM_LICENSES", locked.join("licenses.json"));
+        refused(command, UNUSABLE, "Permission denied");
+        // Where the default does not count, that stops nothing.
+        let mut command = lab.unlogged(&["wp-rocket", "HEAD", "--repo", "nowhere"]);
+        command.env("APVM_LICENSES", locked.join("licenses.json"));
+        let shown = lab.show(
+            command,
+            Streams {
+                stdout: false,
+                ..Streams::ALL
+            },
+        );
+        assert!(shown.told.contains("nowhere"), "{}", shown.told);
+        shown.assert_no_license_told();
+    }
+    set_mode(&locked, 0o700);
+
+    fs::remove_file(&licenses).expect("removed");
+    refused(
+        build(),
+        UNUSABLE,
+        "the default license is not stored any more",
+    );
+    fs::write(&default, "broken").expect("file");
+    refused(build(), UNUSABLE, "is not valid");
+
+    // The way out that the note names.
+    let shown = lab.type_build(&[&DEVELOP[..], &["--no-license"]].concat());
+    shown.assert_no_license_told();
+    assert_plain(&shown, lab.sandbox.cwd());
+}
+
+/// Set the permissions of `path`.
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[test]
+fn without_a_default_a_terminal_changes_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    // Not read.
+    fs::write(lab.sandbox.licenses_file(), "broken").expect("file");
+    let shown = lab.type_build(&DEVELOP);
+    shown.assert_no_license_told();
+    assert_plain(&shown, lab.sandbox.cwd());
+}
+
+#[test]
+fn a_license_path_that_tells_nothing_refuses_only_a_build_at_a_terminal() {
+    let Some(lab) = Lab::new() else { return };
+    let scratch = lab.sandbox.scratch();
+    let file = scratch.join("file");
+    fs::write(&file, "").expect("file");
+    let long = "x".repeat(300);
+    for path in [
+        PathBuf::from("/"),
+        scratch.join("folder/"),
+        file.join("licenses.json"),
+        scratch.join(long),
+    ] {
+        let run = |more: &[&str], streams| {
+            let mut command = lab.unlogged(&[&DEVELOP[..], more].concat());
+            command.env("APVM_LICENSES", &path);
+            lab.show(command, streams)
+        };
+        let refused = run(&[], Streams::ALL);
+        refused.assert_exit(1);
+        refused.assert_told(&[UNUSABLE, "Error: "]);
+        assert_eq!(names_in(lab.sandbox.cwd()), [""; 0], "{path:?}");
+
+        // The two ways that go on, as without a default.
+        let no_terminal = Streams {
+            stdin: false,
+            ..Streams::ALL
+        };
+        for (more, streams) in [(&[][..], no_terminal), (&["--no-license"], Streams::ALL)] {
+            let shown = run(more, streams);
+            shown.assert_no_license_told();
+            assert_plain(&shown, lab.sandbox.cwd());
+        }
+    }
+}
+
+#[test]
+fn a_cache_warm_leaves_the_default_alone() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let shown = lab.type_build(&[&DEVELOP[..], &["--warm-cache"]].concat());
+    shown.assert_exit(0);
+    shown.assert_no_license_told();
+    assert!(lab.has_built());
+    assert_eq!(lab.holding_the_key(), [""; 0].map(PathBuf::from));
+}
+
+#[test]
+fn a_default_is_told_before_the_question_about_untrusted_code() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let (dir, out) = lab.out("out");
+    // The clone has no `origin`.
+    let repo = lab.repo.to_str().expect("UTF-8");
+    let args = ["wp-rocket", "HEAD", &out, "--repo", repo];
+    let answered = |answer: &[u8]| {
+        let terminal = Terminal::with(b"").then_at("[y/N]", answer);
+        lab.show_on(&terminal, lab.unlogged(&args), Streams::ALL)
+    };
+
+    let refused = answered(b"n\n");
+    refused.assert_exit(1);
+    refused.assert_told(&[USED, "\n  License: reseller\r\n", "[y/N]"]);
+    assert!(!dir.exists(), "something is delivered");
+    let approved = answered(b"y\n");
+    approved.assert_exit(0);
+    approved.assert_told(&[
+        USED,
+        "Building wp-rocket ",
+        "[y/N]",
+        "Build complete",
+        WARNING,
+    ]);
+    assert_eq!(names_in(&dir), [LICENSED]);
+    assert_eq!(lab.holding_the_key(), [dir.join(LICENSED)]);
+}
+
+#[test]
+fn the_default_license_is_not_delivered_into_the_cache() {
+    let Some(lab) = Lab::new() else { return };
+    key::set_default(&lab.sandbox);
+    let inside = lab.sandbox.cache_env_dir().join("wp-rocket/out");
+    let path = inside.to_str().expect("UTF-8");
+    let shown = lab.type_build(&[&DEVELOP[..], &[path]].concat());
+    shown.assert_exit(1);
+    shown.assert_told(&[USED, "a zip with a license must not get into the cache"]);
+    assert!(!inside.exists());
     assert_eq!(lab.holding_the_key(), [""; 0].map(PathBuf::from));
 }

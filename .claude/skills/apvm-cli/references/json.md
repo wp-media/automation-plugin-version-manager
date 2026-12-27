@@ -54,7 +54,7 @@ of the inventory's reads.
   except for the code of a build, and `cache clear` and `uninstall` read a piped
   answer.
 - A license key is in no document and on no stderr, not even masked. What is
-  typed to `license`, or next to `--license`, is not repeated when it is refused:
+  typed to `license`, or next to `--license` or `--no-license`, is not repeated when it is refused:
   a bad value is `…` (`invalid value '…' for '--timeout <SECS>'`).
 - A stored token is always masked, and the documents of a failed `config`
   command never repeat what was typed. In what a build's command printed,
@@ -98,7 +98,7 @@ aborted  {operation, aborted: true, ok: true}
   `location` names the flag or argument, or the place in a file, and is `""` for
   a problem of the whole (nothing selected, a file too large); `problems` may
   be empty. What to do is in `message` or a [`hint`](#notices) (for refused
-  arguments the tips and the usage, except with `config`; with `license` or `--license` no tip
+  arguments the tips and the usage, except with `config`; with `license`, `--license` or `--no-license` no tip
   that quotes an argument, and with `license` one that says so); for connection tests
   in `error.remedies`.
 - `aborted`: you declined a question; nothing changed, exit 0. `operation` is
@@ -143,6 +143,7 @@ The key is absent when there are none.
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
+| `default_license_not_used` | `build`, `wp install` | a default license is set, but not used: never with `--json`, nor for installs. The zip has no license; `--license <NAME>` puts one into it, `--no-license` silences this |
 | `reference` | `build`, `wp install` | the text's `Reference:` line without its label (`PR #12 (branch: x) @ a1b2c3d`), when the reference was resolved but no build finished |
 | `unknown_token_prefix` | `config set` | the token does not look like a GitHub token (it is saved) |
 | `config_exposed` | `config set`, `unset` | other users may read the file that holds the token |
@@ -159,8 +160,8 @@ The key is absent when there are none.
 | `outside_git` | `skill install` | the project directory is not in a git repository |
 
 `wp` reports hold their warnings in their own `warnings`, never twice.
-`version_ignored`, `targets` and `package_*` are therefore notices only when
-there is no report (`error`, `aborted`).
+Its `version_ignored`, `default_license_not_used`, `targets` and `package_*` are
+therefore notices only when there is no report (`error`, `aborted`).
 
 ## build
 

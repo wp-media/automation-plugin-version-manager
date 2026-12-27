@@ -140,6 +140,19 @@ pub const ROWS: &[Row] = &[runs(
             )
         },
         Sample {
+            case: "default-license-not-used",
+            ..sample(
+                with_default_license,
+                &[
+                    "wp-rocket",
+                    "branch:develop",
+                    "<SCRATCH>/out",
+                    "--ver",
+                    "3.23.5",
+                ],
+            )
+        },
+        Sample {
             // The key typed as the name: it is not repeated.
             case: "license-unknown",
             exit: 1,
@@ -200,6 +213,13 @@ fn with_licensed_zip() -> Option<Scene> {
 fn licensed() -> Option<Scene> {
     let scene = Scene::bare()?;
     add_licensed(&scene);
+    Some(scene)
+}
+
+/// [`licensed`], with its license the default.
+fn with_default_license() -> Option<Scene> {
+    let scene = licensed()?;
+    key::set_default(scene.sandbox());
     Some(scene)
 }
 

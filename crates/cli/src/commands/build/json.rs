@@ -413,6 +413,7 @@ fn document(
 /// * `apvm` - The apvm instance
 /// * `licenses` - The license file, read only for `--license`
 /// * `verbose` - `--verbose`
+/// * `all_terminals` - Whether stdin, stdout and stderr are all terminals
 /// * `ask` - Asks whether untrusted code may be built
 /// * `console` - The run's console
 ///
@@ -424,6 +425,7 @@ pub(super) async fn reply(
     apvm: &Apvm,
     licenses: &Path,
     verbose: bool,
+    all_terminals: bool,
     ask: Ask<'_>,
     console: &mut Console<'_>,
 ) -> Result<Reply, Failure> {
@@ -431,6 +433,7 @@ pub(super) async fn reply(
     let view = View {
         verbose,
         notes: Some(notes.clone()),
+        all_terminals,
     };
     let result = args.run(apvm, licenses, &view, ask).await;
     if let Ok((_, output)) = &result {

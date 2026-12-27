@@ -41,7 +41,7 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
-`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--license`, `--trust-fork`, `--repo`,
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--license`, `--no-license`, `--trust-fork`, `--repo`,
 `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default). `--timeout` and `--step-timeout` are
 `--build-timeout` and `--build-step-timeout` there.
@@ -67,6 +67,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 | `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
 | `--from-repo <OWNER/REPO>` | | Build `<GIT_REF>` from another github.com repository (never cached; not `release:`; conflicts with `--repo` and `--warm-cache`). See [Other GitHub repositories](#other-github-repositories) |
 | `--license <NAME>`  |       | Put a stored WP Rocket license into the delivered zip (only `wp-rocket`; conflicts with `--warm-cache`). See [License in the zip](#license-in-the-zip) |
+| `--no-license`      |       | Leave the [default license](#license-in-the-zip) out of the zip (any plugin; conflicts with `--license`) |
 | `--timeout <SECS>`  |       | Stop the build when it takes longer in all (default 3600; 1 to 86400). See [Time limits](#time-limits) |
 | `--step-timeout <SECS>` |   | Stop the build when one step takes longer (default 1800; 1 to 86400)       |
 | `--verbose`         |       | Show full command output instead of spinner                                |
@@ -311,14 +312,26 @@ a fork, `--no-cache` too). The header and the summary say `License: reseller`,
 and a warning follows on stderr: `Warning: The zip holds the key of license
 'reseller': do not share it.` An unknown name, another plugin or an unusable
 license file is refused before anything is built. The name is then not repeated,
-nor are refused arguments next to `--license`: they may be the key. Any other value
+nor are refused arguments next to `--license` or `--no-license`: they may be the key. Any other value
 that contains the key of a stored license (plugin, reference, output, `--ver`,
 `--variants`, `--repo`, `--from-repo`; any case) is refused too, unrepeated: it would
 show in the output, file names and the cache. If a branch or a folder contains it by
-chance, use the commit or pull request, or another folder. A pasted `–license` (one
-long dash) that was taken for any value is refused unrepeated (exit 2; a path:
-`./–license`). Otherwise, without `--license`, apvm can't know a key and shows it like
-any text.
+chance, use the commit or pull request, or another folder. A pasted `–license` or
+`–no-license` (one long dash) that was taken for any value is refused unrepeated (exit
+2; a path: `./–license`), and so is a value with either option after a space that was
+pasted with it (a no-break or invisible one too). Otherwise, without a license, apvm
+can't know a key and shows it like any text.
+
+**The default license**, if one is set, is used without `--license` only when stdin,
+stdout and stderr are all terminals, and never with `--json`. The build then starts with
+`Note: No --license given: the default license 'reseller' is used; --no-license leaves
+it out.`, and all else is as with `--license reseller`, refusals included: a default that
+can't be used stops the build. Otherwise (a pipe, `> file`, `$(…)`, cron, CI, `--json`)
+the zip has no license, and a note on stderr says so (`--json`: notice
+`default_license_not_used`). `--no-license` leaves the default out and silences the
+note. **Put it into scripts:** one started by hand in a terminal may have all three.
+Plugins without a license and `--warm-cache` ignore the default; `apvm wp install` never
+uses it.
 
 - **The zip holds the key**, so whoever has it has the license. It is `0600` on
   Linux and macOS.
@@ -788,7 +801,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing; not with `--json`) |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--license <NAME>`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--license <NAME>` or `--no-license`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -953,7 +966,8 @@ before any site (`--dry-run` included), refusals are `invalid_input` and never
 repeat a stored key, also one typed as a site, group or server id or in a `--zip`
 path (without `--license`, see the limit there);
 the `Source` line ends `; license <name>)`, the run log's `build:` line has
-` license '<name>'`;
+` license '<name>'`; a default license is never used: `warn  the default license is
+not used for installs: …` (`--json`: in `warnings`), which `--no-license` silences;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;

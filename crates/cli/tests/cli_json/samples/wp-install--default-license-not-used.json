@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": true,
+  "ok": true,
+  "confirmation": null,
+  "sites": [
+    {
+      "site": "lab",
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "items": [
+        {
+          "plugin": "wp-rocket",
+          "now": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "disposition": "act",
+          "code": null,
+          "message": null,
+          "steps": [
+            {
+              "action": "install",
+              "plugin": "wp-rocket",
+              "network": false,
+              "subsite": null,
+              "text": "install"
+            },
+            {
+              "action": "repair_ownership",
+              "plugin": "wp-rocket",
+              "network": false,
+              "subsite": null,
+              "text": "check/repair ownership"
+            }
+          ],
+          "notes": []
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "failed": [],
+  "warnings": [
+    {
+      "kind": "default_license_not_used",
+      "message": "the default license is not used for installs: pass --license <NAME> to put one on the sites, or --no-license"
+    }
+  ],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log",
+  "packages": [
+    {
+      "plugin": "wp-rocket",
+      "variant": null,
+      "variant_known": null,
+      "version": null,
+      "file": null,
+      "source": "build"
+    }
+  ],
+  "source": {
+    "plugin": "wp-rocket",
+    "variants": [],
+    "input": "branch:develop",
+    "version": null,
+    "cache": "when_possible",
+    "local": null,
+    "from_repo": null,
+    "license": null
+  },
+  "build": null
+}

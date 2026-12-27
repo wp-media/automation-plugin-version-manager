@@ -29,6 +29,7 @@ fn args() -> BuildArgs {
             variants: None,
             no_cache: false,
             license: None,
+            no_license: false,
         },
         output: PathBuf::from("."),
         warm_cache: false,
@@ -533,7 +534,16 @@ async fn run_untrusted(answer: Option<bool>, verbose: bool) -> (Recorder, Vec<St
         notices: Vec::new(),
     };
     let licenses = dir.path().join("no-licenses.json");
-    let answered = reply(&args, &apvm, &licenses, verbose, &mut ask, &mut console).await;
+    let answered = reply(
+        &args,
+        &apvm,
+        &licenses,
+        verbose,
+        false,
+        &mut ask,
+        &mut console,
+    )
+    .await;
     finish(answered, &mut console).expect_err("nothing is built");
     let notices = console.notices;
     let recorder = Recorder {
@@ -598,6 +608,7 @@ async fn the_text_output_has_the_reference_once() {
         let view = View {
             verbose: verbose == "verbose",
             notes: None,
+            all_terminals: false,
         };
         let licenses = dir.path().join("no-licenses.json");
         let mut yes = |_: &str| Ok(Some(true));

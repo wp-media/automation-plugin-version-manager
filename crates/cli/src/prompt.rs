@@ -193,7 +193,7 @@ pub fn hidden_line(prompt: &str) -> io::Result<Option<String>> {
 
 /// Whether stdin and stderr are both terminals. Checked before anything is
 /// read: without a terminal, `console` answers with nothing, at once.
-fn on_terminal() -> bool {
+pub(crate) fn on_terminal() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 

@@ -11,10 +11,13 @@
 //! `--license` puts a stored license into the delivered zip; its name is
 //! shown only once it is found, as an unknown one may be the key. It is looked
 //! up before anything typed is used or shown, as that may be the key too.
+//! Without the option, a build typed at a terminal uses the default license
+//! ([`default_license`]).
 //! Text and `--json` ([`json`]) share the whole run ([`BuildArgs::run`]);
 //! only where it is shown ([`View`]) and what follows it differ.
 
 pub(crate) mod approval;
+pub(crate) mod default_license;
 pub(crate) mod from_repo;
 pub(crate) mod json;
 pub(crate) mod local;
@@ -352,8 +355,8 @@ struct Job {
     from_repo: Option<GitHubRepo>,
     /// How long each attempt may take.
     limits: BuildLimits,
-    /// `--license`: the stored license, else `None`. Looked up once, so an
-    /// approved retry uses the same one.
+    /// The stored license for the zip: `--license`'s, or the default one when
+    /// it counts. Looked up once, so an approved retry uses the same one.
     license: Option<License>,
 }
 
@@ -365,9 +368,17 @@ struct View {
     /// With `--json`, keeps what the document's notices will hold; `None`
     /// for text.
     notes: Option<BuildNotes>,
+    /// Whether stdin, stdout and stderr are all terminals
+    /// ([`default_license::all_terminals`]).
+    all_terminals: bool,
 }
 
 impl View {
+    /// Whether the run answers with a document (`--json`).
+    fn is_json(&self) -> bool {
+        self.notes.is_some()
+    }
+
     /// Print a line of the run's text: on stdout, or on stderr with `--json`
     /// (stdout holds only the document).
     ///
@@ -380,7 +391,7 @@ impl View {
     /// When stdout is closed, as `println!` does ([`crate::broken_pipe::run`]
     /// ends the command then); with `--json`, as [`status::print_line`].
     fn say(&self, line: &str) {
-        if self.notes.is_some() {
+        if self.is_json() {
             status::print_line(line);
         } else {
             println!("{line}");
@@ -396,6 +407,26 @@ impl View {
     /// * `message` - What to tell
     fn tell(&self, label: &str, kind: &'static str, message: &str) {
         status::print_line(&format!("{label}: {message}"));
+        self.note(kind, message);
+    }
+
+    /// [`Self::tell`], but a stderr that can't be written stops nothing: for
+    /// what must not change how the build ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `label`, `kind`, `message` - As there
+    fn try_tell(&self, label: &str, kind: &'static str, message: &str) {
+        status::try_print_line(&format!("{label}: {message}"));
+        self.note(kind, message);
+    }
+
+    /// Keep a notice for the document, if there is one.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind`, `message` - As for [`Self::tell`]
+    fn note(&self, kind: &'static str, message: &str) {
         if let Some(notes) = &self.notes {
             notes.add(kind, message);
         }
@@ -471,9 +502,15 @@ pub struct SourceArgs {
     ///
     /// Only for wp-rocket. The zip is named `…-licensed-<NAME>.zip` and holds
     /// your key: do not share it. The build is cached without the license.
+    /// Without it, a default license is used when stdin, stdout and stderr are
+    /// all terminals.
     // No value parser: clap would quote a refused value, which may be the key.
     #[arg(long, value_name = "NAME")]
     pub license: Option<String>,
+
+    /// Leave the default license out of the zip
+    #[arg(long, conflicts_with = "license")]
+    pub no_license: bool,
 }
 
 impl std::ops::Deref for BuildArgs {
@@ -530,6 +567,7 @@ impl SourceArgs {
             no_cache: _,
             // Not repeated unless it is a stored license's name.
             license: _,
+            no_license: _,
         } = self;
         let unknown_plugin = Some(plugin).filter(|plugin| registry.get(plugin).is_err());
         let plugin = unknown_plugin.map(|it| ("<PLUGIN>", it.into()));
@@ -602,7 +640,8 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
-    /// * `licenses` - The license file, read only for `--license`
+    /// * `licenses` - The license file, read only for `--license` and a default
+    ///   license that counts
     /// * `verbose` - `--verbose`: the build's commands and output on stderr
     /// * `console` - The run's console (`main`'s): notices for the document
     ///
@@ -617,7 +656,8 @@ impl BuildArgs {
         console: &mut Console<'_>,
     ) -> std::result::Result<Reply, Failure> {
         let ask = &mut approval::ask_on_terminal;
-        json::reply(self, apvm, licenses, verbose, ask, console).await
+        let terminals = default_license::all_terminals();
+        json::reply(self, apvm, licenses, verbose, terminals, ask, console).await
     }
 
     /// Execute the build command, for text output: [`run`](Self::run), then
@@ -627,7 +667,8 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
-    /// * `licenses` - The license file, read only for `--license`
+    /// * `licenses` - The license file, read only for `--license` and a default
+    ///   license that counts
     /// * `verbose` - `--verbose`: the build's commands and output on stderr
     ///
     /// # Errors
@@ -642,6 +683,7 @@ impl BuildArgs {
         let view = View {
             verbose,
             notes: None,
+            all_terminals: default_license::all_terminals(),
         };
         let (_, result) = self
             .run(apvm, licenses, &view, &mut approval::ask_on_terminal)
@@ -665,7 +707,8 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
-    /// * `licenses` - The license file, read only for `--license`
+    /// * `licenses` - The license file, read only for `--license` and a default
+    ///   license that counts
     /// * `view` - How it is shown
     /// * `ask` - Asks whether untrusted code may be built
     ///
@@ -676,9 +719,10 @@ impl BuildArgs {
     /// # Errors
     ///
     /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
-    /// [`BuildFailure::Core`] for any core error (an unusable `--license`, a
+    /// [`BuildFailure::Core`] for any core error (an unusable license, a
     /// value that holds a stored key beside it, an unknown plugin and an
-    /// unusable `--repo` before anything is printed).
+    /// unusable `--repo` before anything but a line about the default license
+    /// is printed).
     async fn run(
         &self,
         apvm: &Apvm,
@@ -687,7 +731,7 @@ impl BuildArgs {
         ask: approval::Ask<'_>,
     ) -> std::result::Result<(Job, apvm_core::BuildOutput), BuildFailure> {
         // First: the errors of all that follows may repeat what was typed.
-        let license = self.stored_license(&apvm.registry, licenses)?;
+        let license = self.license(&apvm.registry, licenses, view)?;
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
         // `--repo`: its work-tree root, shown in the Reference line and
@@ -733,8 +777,37 @@ impl BuildArgs {
         [source.typed(registry), origin.typed(), output].concat()
     }
 
-    /// The license `--license` names, once it is known that nothing else typed
-    /// holds a stored key and that the plugin takes a license.
+    /// The license for the zip: the one `--license` names, else the default
+    /// one when it counts ([`default_license::name`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    /// * `licenses` - The license file
+    /// * `view` - Where the use of the default is told
+    ///
+    /// # Returns
+    ///
+    /// `None` without either: the license file is not read then.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::license_called`] and [`default_license::name`].
+    fn license(
+        &self,
+        registry: &ProjectRegistry,
+        licenses: &Path,
+        view: &View,
+    ) -> Result<Option<License>> {
+        if self.license.is_some() {
+            return self.stored_license(registry, licenses);
+        }
+        default_license::name(self, registry, licenses, view)?
+            .map(|name| self.license_called(&name, registry, licenses))
+            .transpose()
+    }
+
+    /// The license `--license` names ([`Self::license_called`]).
     ///
     /// # Arguments
     ///
@@ -747,20 +820,39 @@ impl BuildArgs {
     ///
     /// # Errors
     ///
-    /// Those of [`license::stored`], which repeat nothing typed, then those of
-    /// [`ProjectRegistry::license_file`]: an unknown plugin, or one that takes
-    /// no license.
+    /// Those of [`Self::license_called`].
     fn stored_license(
         &self,
         registry: &ProjectRegistry,
         licenses: &Path,
     ) -> Result<Option<License>> {
-        let license = self
-            .source
-            .stored_license(licenses, &self.typed(registry))?;
-        if let Some(license) = &license {
-            registry.license_file(&self.plugin, license)?;
-        }
+        let name = self.license.as_deref();
+        name.map(|name| self.license_called(name, registry, licenses))
+            .transpose()
+    }
+
+    /// The stored license called `name`, once it is known that nothing typed
+    /// holds a stored key and that the plugin takes a license.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - `--license`'s value, or the default license's name
+    /// * `registry` - The plugins apvm knows
+    /// * `licenses` - The license file
+    ///
+    /// # Errors
+    ///
+    /// Those of [`license::stored`], which repeat nothing typed, then those of
+    /// [`ProjectRegistry::license_file`]: an unknown plugin, or one that takes
+    /// no license.
+    fn license_called(
+        &self,
+        name: &str,
+        registry: &ProjectRegistry,
+        licenses: &Path,
+    ) -> Result<License> {
+        let license = license::stored(name, &self.typed(registry), licenses)?;
+        registry.license_file(&self.plugin, &license)?;
         Ok(license)
     }
 
@@ -1503,6 +1595,7 @@ mod tests {
                 variants: None,
                 no_cache: false,
                 license: None,
+                no_license: false,
             },
             output: PathBuf::from("."),
             warm_cache: false,
@@ -2043,6 +2136,23 @@ mod tests {
     }
 
     #[test]
+    fn no_license_combines_with_everything_but_a_license() {
+        for options in [
+            &["--no-license"][..],
+            &["--no-license", "--warm-cache"],
+            &["--no-license", "--no-cache", "--repo", ".", "--uncommitted"],
+            &["--no-license", "--from-repo", "o/r", "--trust-fork"],
+        ] {
+            let args = parse_build(options).expect("valid");
+            assert!(args.no_license, "{options:?}");
+            assert_eq!(args.license, None, "{options:?}");
+        }
+        assert!(!parse_build(&[]).expect("valid").no_license);
+        let error = parse_build(&["--no-license", "--license", "x"]).expect_err("refused");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
     fn every_attempt_of_a_build_requests_the_same_license() {
         let args = build_args("pr:1");
         let builder = &apvm_core::build::plugins::WpRocketBuilder;
@@ -2159,6 +2269,7 @@ mod tests {
         let view = View {
             verbose: false,
             notes: Some(notes.clone()),
+            all_terminals: false,
         };
         let mut built = output(None);
         view.warn_of_key(&built);

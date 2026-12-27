@@ -274,15 +274,16 @@ async fn run(args: &[OsString]) -> ExitCode {
 /// What clap refuses, `--help` and `--version` (errors to clap too),
 /// `--json` with a command that prints nothing
 /// ([`usage::json_with_quiet`]), and a value that was meant to be the option
-/// `--license` ([`usage::license_as_a_value`]).
+/// `--license` or `--no-license` ([`usage::license_as_a_value`]).
 fn parse(args: &[OsString]) -> std::result::Result<Cli, clap::Error> {
     let cli = Cli::try_parse_from(args)?;
     if cli.json && is_quiet(&cli.command) {
         return Err(usage::json_with_quiet(Cli::command(), args));
     }
     let values = typed(&cli.command);
-    if values.iter().any(|(_, it)| usage::is_license_option(it)) {
-        return Err(usage::license_as_a_value(Cli::command(), args));
+    let mut values = values.iter();
+    if let Some(pasted) = values.find_map(|(_, it)| usage::pasted_option(it)) {
+        return Err(usage::license_as_a_value(Cli::command(), args, pasted));
     }
     Ok(cli)
 }
