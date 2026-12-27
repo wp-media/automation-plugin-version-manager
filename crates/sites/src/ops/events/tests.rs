@@ -4,6 +4,8 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::ops::apply::tests::slug;
+use crate::remote::fake::{FakeTransport, Reply};
+use crate::remote::{FileMode, Identity, WpCli};
 use crate::wp::{ActivationScope, DeactivateMode};
 
 /// The events of a test.
@@ -90,4 +92,36 @@ fn an_install_is_labelled_with_its_staged_zip() {
         install_label(&zip, InstallMode::Replace),
         "wp plugin install /tmp/apvm.Ab3dE6gH9k/package-2.zip --force"
     );
+}
+
+/// The event of a call through a [`Recorder`] that `hides` its output, whose
+/// command prints `stderr` and fails.
+async fn recorded(hides: bool, stderr: &str) -> CommandEvent {
+    let transport = FakeTransport::new([Reply::status(1, "out", stderr)]);
+    let events = Events::default();
+    let commands = SiteCommands::new(&events, "one");
+    let recorder = commands.recording(&transport, SITE_LOCK);
+    recorder.set("staging verify", hides);
+    let wp = WpCli::new(&["wp".into()], FileMode::new(0o755).unwrap(), "/srv/wp").unwrap();
+    let script = Script::wp(Nonce::random(), &Identity::Login, &wp);
+    let _ = call(&recorder, script, Duration::from_secs(1)).await;
+    let mut events = events.0.lock().unwrap();
+    match events.pop() {
+        Some(SiteEvent::Command { command, .. }) if events.is_empty() => command,
+        other => panic!("one command event: {other:?}, {events:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_output_is_neither_in_the_stdout_nor_in_the_stderr() {
+    let hidden = recorded(true, "a hash").await;
+    assert_eq!(hidden.command, "staging verify");
+    assert_eq!(hidden.exit, Exit::Status(1));
+    assert_eq!(hidden.stdout.text, HIDDEN_OUTPUT);
+    assert_eq!(hidden.stderr.text, HIDDEN_OUTPUT);
+    // Nothing to hide: an event must not claim that there was something.
+    assert_eq!(recorded(true, "").await.stderr.text, "");
+    let told = recorded(false, "a hash").await;
+    assert!(told.stdout.text.ends_with("out"), "{told:?}");
+    assert_eq!(told.stderr.text, "a hash");
 }

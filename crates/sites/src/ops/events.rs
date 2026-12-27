@@ -449,7 +449,7 @@ impl<'r> SiteCommands<'r> {
             commands: self,
             label: Mutex::new(Label {
                 text: label,
-                hides_stdout: false,
+                hides_output: false,
             }),
         }
     }
@@ -461,22 +461,25 @@ impl<'r> SiteCommands<'r> {
     /// * `label` - What ran
     /// * `execution` - The call's result
     fn executed(&self, label: &str, execution: &Execution) {
-        self.executed_telling(label, execution, execution.stdout().bytes());
+        let label = Label {
+            text: label,
+            hides_output: false,
+        };
+        self.executed_as(label, execution);
     }
 
-    /// [`executed`](Self::executed), telling `stdout` as the call's.
+    /// [`executed`](Self::executed), hiding the output if `label` says so.
     ///
     /// # Arguments
     ///
     /// * `label` - What ran
     /// * `execution` - The call's result
-    /// * `stdout` - Its stdout, or what stands in for it
-    fn executed_telling(&self, label: &str, execution: &Execution, stdout: &[u8]) {
+    fn executed_as(&self, label: Label<'_>, execution: &Execution) {
         let event = CommandEvent::new(
-            label,
+            label.text,
             execution.exit(),
-            stdout,
-            execution.stderr().bytes(),
+            label.told(execution.stdout().bytes()),
+            label.told(execution.stderr().bytes()),
             execution.elapsed(),
         )
         .with_stdout_truncated(execution.stdout().is_truncated());
@@ -496,17 +499,34 @@ impl<'r> SiteCommands<'r> {
     }
 }
 
-/// What an event has in place of a stdout it hides ([`Label::hides_stdout`]).
-pub(crate) const HIDDEN_STDOUT: &str =
-    "(not shown: it has the hash of a package that holds a license key)";
+/// What an event has in place of an output it hides ([`Label::hides_output`]).
+pub(crate) const HIDDEN_OUTPUT: &str =
+    "(not shown: it may have the hash of a package that holds a license key)";
 
 /// What a [`Recorder`]'s calls are reported as.
 #[derive(Debug, Clone, Copy)]
-struct Label {
+struct Label<'a> {
     /// What ran.
-    text: &'static str,
-    /// Whether [`HIDDEN_STDOUT`] is reported instead of the stdout.
-    hides_stdout: bool,
+    text: &'a str,
+    /// Whether [`HIDDEN_OUTPUT`] is reported instead of the stdout and the
+    /// stderr.
+    hides_output: bool,
+}
+
+impl Label<'_> {
+    /// What is reported of `output`: itself, or [`HIDDEN_OUTPUT`]. An empty
+    /// one is always reported as such.
+    ///
+    /// # Arguments
+    ///
+    /// * `output` - The call's stdout or stderr
+    fn told<'o>(&self, output: &'o [u8]) -> &'o [u8] {
+        if self.hides_output && !output.is_empty() {
+            HIDDEN_OUTPUT.as_bytes()
+        } else {
+            output
+        }
+    }
 }
 
 /// A transport that reports each call it passes on under its current
@@ -518,7 +538,7 @@ pub(crate) struct Recorder<'a> {
     /// Where the calls are reported.
     commands: &'a SiteCommands<'a>,
     /// What the next calls are reported as.
-    label: Mutex<Label>,
+    label: Mutex<Label<'static>>,
 }
 
 impl Recorder<'_> {
@@ -531,7 +551,7 @@ impl Recorder<'_> {
         self.set(label, false);
     }
 
-    /// [`relabel`](Self::relabel), for calls whose stdout has the hash of
+    /// [`relabel`](Self::relabel), for calls whose output has the hash of
     /// `package`: not reported when the package holds a secret
     /// ([`PluginPackage::holds_secret`]).
     ///
@@ -548,13 +568,13 @@ impl Recorder<'_> {
     /// # Arguments
     ///
     /// * `text` - What they are reported as
-    /// * `hides_stdout` - Whether their stdout is not reported
-    fn set(&self, text: &'static str, hides_stdout: bool) {
-        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = Label { text, hides_stdout };
+    /// * `hides_output` - Whether their output is not reported
+    fn set(&self, text: &'static str, hides_output: bool) {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = Label { text, hides_output };
     }
 
     /// What the next calls are reported as.
-    fn label(&self) -> Label {
+    fn label(&self) -> Label<'static> {
         *self.label.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -564,13 +584,7 @@ impl Transport for Recorder<'_> {
         Box::pin(async move {
             let label = self.label();
             let execution = self.inner.execute(request).await?;
-            let stdout = if label.hides_stdout {
-                HIDDEN_STDOUT.as_bytes()
-            } else {
-                execution.stdout().bytes()
-            };
-            self.commands
-                .executed_telling(label.text, &execution, stdout);
+            self.commands.executed_as(label, &execution);
             Ok(execution)
         })
     }

@@ -17,7 +17,7 @@ use crate::ops::apply::Executor;
 use crate::ops::apply::tests::{
     Events, FakeSite, FakeState, Fault, STAGING_DIR, hints, item, list, probed, result, slug,
 };
-use crate::ops::events::HIDDEN_STDOUT;
+use crate::ops::events::HIDDEN_OUTPUT;
 use crate::ops::model::{
     Activation, IfInstalled, OperationRequest, PackageSource, PlanFacts, PlanOptions, SiteInput,
 };
@@ -483,7 +483,7 @@ async fn the_hash_of_a_package_with_a_secret_is_in_no_event() {
                 SiteEvent::Command { command, .. } => Some(command),
                 _ => None,
             })
-            .filter(|command| command.stdout.text == HIDDEN_STDOUT)
+            .filter(|command| command.stdout.text == HIDDEN_OUTPUT)
             .map(|command| command.command.as_str())
             .collect();
         assert_eq!(stdouts, [VERIFY]);
@@ -492,7 +492,7 @@ async fn the_hash_of_a_package_with_a_secret_is_in_no_event() {
     let (events, hash) = install_events(false, false).await;
     let events = format!("{events:?}");
     assert!(events.contains(&hash), "{events}");
-    assert!(!events.contains(HIDDEN_STDOUT), "{events}");
+    assert!(!events.contains(HIDDEN_OUTPUT), "{events}");
 }
 
 #[tokio::test]
