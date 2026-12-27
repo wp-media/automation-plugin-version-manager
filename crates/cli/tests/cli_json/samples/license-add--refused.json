@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "a license named 'reseller' exists already",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "pass --replace to replace it"
+    }
+  ]
+}

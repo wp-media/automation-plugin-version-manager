@@ -1,6 +1,6 @@
 ---
 name: apvm-cli
-description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (registered plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a stuck lock), `apvm wp` (list, check, install, activate, remove plugins there; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, asks about or runs any apvm subcommand, or hits an apvm-related error (token, cache, build, SSH, site).
+description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm license` (WP Rocket), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a stuck lock), `apvm wp` (list, check, install, activate, remove plugins there; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, runs any apvm subcommand, or hits an apvm error (token, cache, build, SSH, site).
 when_to_use: Trigger on requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "add a server or WP site to apvm", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifact paths under `~/.apvm/` or the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
@@ -68,6 +68,10 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.7.0**
   empty value means the default; a relative path is relative to the current
   directory. Like `APVM_CACHE_DIR`, only set it when asked to isolate (tests,
   CI, developing apvm itself).
+- **`APVM_LICENSES=<path>`** — use another license file instead of
+  `~/.apvm/licenses.json` for one invocation ([`apvm license`](#apvm-license-subcmd));
+  empty means the default. For isolation as above, and where the default cannot
+  be private or belongs to another user (containers, WSL).
 - **`APVM_NO_UPDATE_CHECK=<non-empty>`** — disable the automatic update check
   and its notice entirely (e.g. `APVM_NO_UPDATE_CHECK=1`). `NO_COLOR` also
   applies to the notice.
@@ -107,6 +111,7 @@ Every document, code and exit status, with `jq` examples:
 | `~/.apvm/update-check.json`| Background update-notifier state (throttle) |
 | `~/.apvm/cache/`           | Default artifact cache store (SQLite)       |
 | `~/.apvm/inventory.json`   | Site inventory: servers, sites, groups (`0600`; `APVM_INVENTORY` overrides) |
+| `~/.apvm/licenses.json`    | WP Rocket licenses, keys included (`0600`; `APVM_LICENSES` overrides). Never read or print it |
 | `~/.apvm/ssh-mux/`         | Shared SSH connections' sockets (`0700`)    |
 | `~/.apvm/logs/sites/`      | Run logs of `apvm wp` commands (`<UTC time>-<command>.log`; a later run of the same command in the same second gets `-2`, `-3`, … up to `-100`; `0600`, newest 50 kept) |
 
@@ -537,6 +542,45 @@ apvm config set token ghp_xxxxxxxxxxxx
 apvm config set cache-dir /path/to/cache
 apvm config set cache false
 apvm config unset token
+```
+
+---
+
+### `apvm license <SUBCMD>`
+
+Stores **WP Rocket licenses** (a name, the purchase's email, the key) in one
+private file, `~/.apvm/licenses.json` or `APVM_LICENSES`. It only stores them:
+no other command uses one yet. The key is never printed, not even masked, and
+there is no option that takes it.
+
+| Subcommand | Description |
+|---|---|
+| `add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]` | Store a license. Asks for what is missing; the key is not shown while typed |
+| `list` | Names and emails, then `File: <path>` |
+| `remove <NAME> [-y\|--yes]` | Remove one (asks first; the last one also deletes the file) |
+
+- `<NAME>` is the user's **own label**, to tell licenses apart (`reseller`); it is
+  not a type of license. 1 to 64 of `a-z 0-9 . _ -`, starting with a letter or
+  digit, not containing the key.
+- **Key:** exactly 8 of `A-Z a-z 0-9 _ -`. Asked for when stdin and stderr are
+  terminals; else `--key-stdin` reads it from a pipe, one line, and `--email` is
+  required.
+- `--replace` replaces the license of that name; without it a taken name is refused.
+- **Never ask the user for the key, nor put one in a command:** let them run
+  `apvm license add <NAME>` in their own terminal.
+- The file must be a regular file only its owner can use: a symbolic link, one that
+  others can read, or a broken one is refused, never repaired. **Containers, WSL:**
+  a mounted folder may have no file modes (`/mnt/c`) or belong to another user; set
+  `APVM_LICENSES` to a file elsewhere, e.g. in a folder of the container's own user.
+- What is typed to `apvm license` is not quoted in errors: it may be the key.
+- Ctrl-C at the key's prompt can leave the terminal not showing what is typed (most
+  shells repair it): `stty sane`.
+
+```sh
+apvm license add reseller --email qa@example.test             # asks for the key
+apvm license add reseller --email qa@example.test --key-stdin < key.txt
+apvm license list
+apvm license remove reseller
 ```
 
 ---
@@ -1136,7 +1180,7 @@ non-fatal: a refusal (symlink, stray file, no `SKILL.md`) prints
 copy and the binary are still removed, exit 0. If `~/.agents/skills` is a
 symlink to `~/.claude/skills`, both rows name one directory (the second marked
 `same directory as above`), removed once. Does **not** remove
-`config.json`, the cache, or **project-local** skills
+`config.json`, `licenses.json`, the cache, or **project-local** skills
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repos) — remove those per project
 with `apvm skill uninstall` (both targets by default) *before* uninstalling
 the binary.
@@ -1239,6 +1283,10 @@ token never breaks a public build's clone.
 | `Error: N of M checks not met` / `… could not be made` (exit 1 / 3) | `apvm wp status`/`is-*`: the table's `✗` rows were definitively not met (exit 1), or only `?` rows remain (unreachable site, probe failed, `pro-?`: exit 3; rerun, or `apvm site test <site>`). With `--quiet` nothing is printed: read the exit code. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
 | `Error: <path>: invalid inventory:` + `servers[N].…` lines | The inventory file was edited by hand into an invalid state. apvm never rewrites it: fix the listed fields (or point `APVM_INVENTORY` elsewhere). |
+| `license file '<path>' can be read by other users (mode …)` / `belongs to another user` / `cannot be created: the folder … belongs to another user` / `cannot be made private on this file system` | `apvm license` refuses a file that is not private to its user. `chmod 600` it, run apvm as its owner (not with `sudo`), or point `APVM_LICENSES` at a file elsewhere (containers, WSL's `/mnt/c`). |
+| `license file '<path>' is a symbolic link …` / `is not valid (…)` | Not followed, not repaired. Point `APVM_LICENSES` at the real file; fix the place named, or delete the file and add the licenses again. |
+| `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. |
+| `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |
 | `cannot lock the inventory with <path>.lock: another process held it for 10 s` | Another apvm process is stuck holding the inventory lock (apvm adds: `edits hold the lock for milliseconds, so that process is likely stuck: stop it, then retry`). Nothing was written. |
 | `server '<id>' or its sites changed while you were confirming; nothing was removed` | Another process changed the server, its sites or their groups during the `remove` prompt. Run the command again. |

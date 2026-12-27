@@ -451,11 +451,21 @@ fn uninstall_confirmed_removes_binary_bin_dir_and_global_skill_only() {
         (&["uninstall", "--yes"][..], ""),
         (&["uninstall"][..], "y\n"),
     ] {
-        let sandbox = Sandbox::new();
+        // The default license file, in the home.
+        let sandbox = Sandbox::new().without_env("APVM_LICENSES");
         let binary = sandbox.installed_copy();
         assert_exit(&sandbox.run(&["skill", "install", "-g"]), 0);
         assert_exit(&sandbox.run(&["skill", "install"]), 0);
         assert_exit(&sandbox.run(&["config", "set", "cache", "false"]), 0);
+        let add = [
+            "license",
+            "add",
+            "reseller",
+            "--email",
+            "qa@example.test",
+            "--key-stdin",
+        ];
+        assert_exit(&sandbox.run_binary(&binary, &add, "fakekey1\n"), 0);
 
         let out = sandbox.run_binary(&binary, args, stdin);
         assert_exit(&out, 0);
@@ -474,8 +484,10 @@ fn uninstall_confirmed_removes_binary_bin_dir_and_global_skill_only() {
             !sandbox.global_skill_dir().exists(),
             "global skill must be removed"
         );
-        // Documented as kept: configuration and project-local skills.
+        // Documented as kept: configuration, licenses and project-local skills.
         assert!(sandbox.config_file().exists(), "config must be kept");
+        let licenses = sandbox.home().join(".apvm").join("licenses.json");
+        assert!(licenses.exists(), "licenses must be kept");
         assert_skill_installed(&sandbox.local_skill_dir());
     }
     assert!(

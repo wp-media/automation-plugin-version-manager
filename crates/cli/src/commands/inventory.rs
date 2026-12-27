@@ -31,6 +31,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::Path;
 
+use apvm_core::LicenseError;
 use apvm_sites::inventory::io as inventory_io;
 use apvm_sites::{Code, EntityKind, Error, INVENTORY_VERSION, Inventory, Problem, ResolvedSsh};
 use serde::Serialize;
@@ -308,6 +309,8 @@ impl Failure {
         let message = match self {
             Self::Sites(error) | Self::Remedied { error, .. } => error.to_string().into(),
             Self::Redacted { message, .. } => Cow::Borrowed(*message),
+            // Without its remedy.
+            Self::Command { error, .. } => error.to_string().into(),
             other => other.to_string().into(),
         };
         let problems = self
@@ -335,8 +338,10 @@ impl std::fmt::Display for Failure {
             | Self::NotRun(inner)
             | Self::AfterBuild { failure: inner, .. } => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
-            Self::Core(error) | Self::Command { error, .. } | Self::Redacted { error, .. } => {
-                write!(f, "{error}")
+            Self::Core(error) | Self::Redacted { error, .. } => write!(f, "{error}"),
+            Self::Command { error, .. } => {
+                write!(f, "{error}")?;
+                command_remedy(error).map_or(Ok(()), |remedy| write!(f, "\n  {remedy}"))
             }
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedies } => {
@@ -425,6 +430,10 @@ impl Failure {
             Self::Remedied { error, remedies } => {
                 remedy(error).iter().chain(remedies).cloned().collect()
             }
+            Self::Command { error, .. } => command_remedy(error)
+                .map(String::from)
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -684,6 +693,17 @@ fn remedy(error: &Error) -> Option<String> {
              or point APVM_INVENTORY at another inventory"
                 .into(),
         ),
+        _ => None,
+    }
+}
+
+/// What the user can do about a [`Failure::Command`]'s `error`, when its
+/// message does not say it.
+fn command_remedy(error: &apvm_core::Error) -> Option<&'static str> {
+    match error {
+        apvm_core::Error::License(LicenseError::Exists { .. }) => {
+            Some("pass --replace to replace it")
+        }
         _ => None,
     }
 }

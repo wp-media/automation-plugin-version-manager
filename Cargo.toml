@@ -90,6 +90,11 @@ rustix = { version = "1.1.6", features = ["process", "fs", "system", "termios"] 
 # https://docs.rs/indicatif/0.18 — pre-1.0, 0.18.x is compatible range
 indicatif = "0.18"
 
+# Reading a license key without showing it (`apvm license add`). indicatif
+# brings the same version; "std" alone leaves out what only it needs.
+# https://docs.rs/console/0.16 — pre-1.0, 0.16.x is compatible range
+console = { version = "0.16", default-features = false, features = ["std"] }
+
 # Semantic versioning parser and comparator
 # https://docs.rs/semver/1 — SemVer stable since 1.0
 semver = "1"

@@ -1,10 +1,13 @@
-//! What no sample file may hold: GitHub tokens, and paths of the machine it
+//! What no sample file may hold: GitHub tokens, license keys, and paths of the machine it
 //! was written on.
 
 use std::path::Path;
 
 /// How GitHub's tokens start.
 const PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+
+/// The key of every license the samples store.
+pub const LICENSE_KEY: &str = "fakekey1";
 
 /// Why the document `text`, already named ([`crate::scene::Scene::named`]),
 /// may not be a sample, if so. Never quotes a token.
@@ -15,6 +18,9 @@ pub fn problem(text: &str) -> Option<String> {
              does (`src/commands/config.rs`)"
                 .into(),
         );
+    }
+    if text.to_ascii_lowercase().contains(LICENSE_KEY) {
+        return Some("its document holds a license key: print the license's name".into());
     }
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repository = std::fs::canonicalize(repository).expect("the repository");
@@ -110,6 +116,15 @@ mod tests {
             assert_eq!(without_tokens(text), text);
             assert_eq!(problem(text), None);
         }
+    }
+
+    #[test]
+    fn a_license_key_is_refused_and_not_quoted() {
+        for text in ["\"fakekey1\"", "bad 'FakeKey1'"] {
+            let problem = problem(text).expect("refused").to_lowercase();
+            assert!(!problem.contains(LICENSE_KEY), "{problem}");
+        }
+        assert_eq!(problem("\"name\": \"reseller\""), None);
     }
 
     #[test]

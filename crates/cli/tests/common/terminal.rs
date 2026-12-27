@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Action, tcflow};
+use rustix::termios::{Action, LocalModes, tcflow, tcgetattr};
 
 use super::spawn_retrying_busy;
 
@@ -39,6 +39,8 @@ const END: &str = "--- the test read up to here ---";
 pub struct Terminal {
     /// The side apvm gets, held open for as long as this terminal is used.
     slave: File,
+    /// The side the test types on.
+    master: File,
     /// What the terminal shows, the echo of what was typed included.
     shown: Receiver<Vec<u8>>,
     /// The longest wait: [`LIMIT`], but for the tests of this very limit.
@@ -61,9 +63,34 @@ impl Terminal {
             .unwrap_or_else(|e| panic!("no terminal to type on after {LIMIT:?}: {e}"));
         Self {
             slave,
-            shown: read_apart(master),
+            shown: read_apart(master.try_clone().expect("the terminal")),
+            master,
             limit: LIMIT,
         }
+    }
+
+    /// This terminal, but `typed` is typed on it once it no longer shows what
+    /// is typed: the answer to a hidden question, which drops what was typed
+    /// before it. Never typed if that does not happen within [`LIMIT`].
+    pub fn then_unseen(self, typed: &[u8]) -> Self {
+        let slave = self.slave.try_clone().expect("the terminal");
+        let mut master = self.master.try_clone().expect("the terminal");
+        let typed = typed.to_vec();
+        let deadline = Instant::now() + LIMIT;
+        thread::spawn(move || {
+            let echoes = || {
+                let modes = tcgetattr(&slave).expect("the terminal's modes");
+                modes.local_modes.contains(LocalModes::ECHO)
+            };
+            while echoes() {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            master.write_all(&typed).expect("typed");
+        });
+        self
     }
 
     /// This terminal, but nothing waits longer than `limit`.

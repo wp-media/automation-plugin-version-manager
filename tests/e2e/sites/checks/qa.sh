@@ -221,7 +221,8 @@ check_qa_info() {
 # dir, so the user's ~/.apvm and ~/.ssh are never read or written.
 qa_apvm() {
 	HOME="$WORK_DIR/apvm-home" APVM_INVENTORY="$WORK_DIR/apvm-home/inventory.json" \
-		APVM_CACHE_DIR="$WORK_DIR/apvm-home/cache" NO_COLOR=1 "$APVM_BIN" "$@"
+		APVM_CACHE_DIR="$WORK_DIR/apvm-home/cache" APVM_LICENSES="$WORK_DIR/apvm-home/licenses.json" \
+		NO_COLOR=1 "$APVM_BIN" "$@"
 }
 
 # qa_apvm_step LABEL ARG... — runs qa_apvm ARG..., noting LABEL and its output on failure.

@@ -1,0 +1,303 @@
+//! `apvm license` — the WP Rocket licenses stored on this machine
+//! ([`LicenseStore`]).
+//!
+//! ```text
+//! apvm license add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]
+//! apvm license list
+//! apvm license remove <NAME> [-y]
+//! ```
+//!
+//! The key is never printed, in no form, and is not accepted as an argument:
+//! those end up in the shell history and in `ps`. What is typed as a name may
+//! be a key in the wrong place, so a name is repeated only once it is stored
+//! or was accepted; [`crate::usage`] does the same for arguments clap refuses.
+
+use std::path::Path;
+
+use apvm_core::{License, LicenseError, LicenseStore};
+use clap::{Args, Subcommand};
+
+use super::inventory::{ABORTED, Console, Failure, HINT, confirm_change, show_aborted, table};
+use super::json::Reply;
+use input::{Input, TerminalInput};
+
+mod input;
+mod json;
+#[cfg(test)]
+mod tests;
+
+/// Code of a license file that could not be read, locked or written.
+const LICENSE_FAILED: &str = "license_failed";
+
+/// What `list` says when nothing is stored.
+const NO_LICENSES: &str = "No licenses stored. Add one: apvm license add <NAME>";
+
+/// Arguments for `apvm license`.
+#[derive(Args, Debug)]
+pub struct LicenseArgs {
+    /// What to do with the licenses.
+    #[command(subcommand)]
+    action: LicenseAction,
+}
+
+/// `apvm license` subcommands.
+#[derive(Subcommand, Debug)]
+enum LicenseAction {
+    /// Store a license; asks for its key without showing it
+    Add(AddArgs),
+    /// List the stored licenses, without their keys
+    List,
+    /// Remove a stored license
+    Remove(RemoveArgs),
+}
+
+/// Arguments for `apvm license add`. No value parser on the name or the
+/// email: clap would quote a refused value.
+#[derive(Args, Debug)]
+struct AddArgs {
+    /// A name of your own choice for this license, such as 'reseller'. It only tells your licenses apart; it is not a type of license (lowercase letters, digits, '.', '_' and '-')
+    name: String,
+    /// The email address the license was bought with (asked for when left out)
+    #[arg(long)]
+    email: Option<String>,
+    /// Read the key from stdin, as one line, for scripts (a terminal is asked instead)
+    #[arg(long)]
+    key_stdin: bool,
+    /// Replace the license stored under this name
+    #[arg(long)]
+    replace: bool,
+}
+
+/// Arguments for `apvm license remove`.
+#[derive(Args, Debug)]
+struct RemoveArgs {
+    /// The license's name ('apvm license list' shows them)
+    name: String,
+    /// Skip the confirmation prompt (required when stdin is not a terminal)
+    #[arg(short = 'y', long = "yes")]
+    yes: bool,
+}
+
+/// What a command did.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// `add` stored `license`.
+    Saved {
+        /// The license.
+        license: License,
+        /// Whether it took the place of one of the same name.
+        replaced: bool,
+    },
+    /// `list` read these, sorted by name.
+    Listed(Vec<License>),
+    /// `remove` removed this one.
+    Removed(License),
+    /// `remove` was declined at its question.
+    Declined,
+}
+
+impl LicenseArgs {
+    /// Run the command on the real terminal, for text output.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The license file
+    ///
+    /// # Errors
+    ///
+    /// Those of [`LicenseArgs::run`].
+    pub fn execute(&self, file: &Path) -> Result<(), Failure> {
+        Console::with_terminal(|console| {
+            let outcome = self.run(file, &mut TerminalInput, console)?;
+            console.print(&text(&outcome, file));
+            Ok(())
+        })
+    }
+
+    /// Run the command on the real terminal, for its `--json` document.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The license file
+    /// * `console` - The run's console (`main`'s): notices for the document
+    ///
+    /// # Errors
+    ///
+    /// Those of [`LicenseArgs::run`].
+    pub fn reply(&self, file: &Path, console: &mut Console<'_>) -> Result<Reply, Failure> {
+        let outcome = self.run(file, &mut TerminalInput, console)?;
+        reply(&outcome, file, console)
+    }
+
+    /// Run the command, without reporting what it did.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The license file
+    /// * `input` - Where the email and the key come from
+    /// * `console` - Where a removal is confirmed
+    ///
+    /// # Errors
+    ///
+    /// Those of [`add`], [`remove`] and [`LicenseStore::list`]. None repeats
+    /// a value that was refused.
+    fn run(
+        &self,
+        file: &Path,
+        input: &mut impl Input,
+        console: &mut Console<'_>,
+    ) -> Result<Outcome, Failure> {
+        let store = LicenseStore::new(file);
+        match &self.action {
+            LicenseAction::Add(args) => add(&store, args, input),
+            LicenseAction::List => store.list().map(Outcome::Listed).map_err(failure),
+            LicenseAction::Remove(args) => remove(&store, args, console),
+        }
+    }
+}
+
+/// The command's failure for the store's `error`.
+fn failure(error: LicenseError) -> Failure {
+    Failure::command(error.into(), LICENSE_FAILED)
+}
+
+/// `license add`. Everything that can be refused without the key is, before
+/// it is asked for. The store checks all of it again under its lock, which is
+/// not held during the questions.
+///
+/// # Arguments
+///
+/// * `store` - The licenses
+/// * `args` - The command's arguments
+/// * `input` - Where the email and the key come from
+///
+/// # Errors
+///
+/// A refused name, email or key; a taken name without `--replace`; nobody to
+/// ask; the store's errors.
+fn add(store: &LicenseStore, args: &AddArgs, input: &mut impl Input) -> Result<Outcome, Failure> {
+    let name = args.name.trim();
+    License::check_name(name).map_err(failure)?;
+    store.check_writable().map_err(failure)?;
+    if !args.replace {
+        ensure_free(store, name).map_err(failure)?;
+    }
+    let email = input::email(args.email.as_deref(), input)?;
+    License::check_email(&email).map_err(failure)?;
+    let key = input::key(args.key_stdin, input)?;
+    let license = License::new(name, &email, &key).map_err(failure)?;
+    let replaced = store.add(license.clone(), args.replace).map_err(failure)?;
+    Ok(Outcome::Saved { license, replaced })
+}
+
+/// Refuse a `name` that is stored already.
+///
+/// # Errors
+///
+/// [`LicenseError::Exists`], and those of [`LicenseStore::list`].
+fn ensure_free(store: &LicenseStore, name: &str) -> Result<(), LicenseError> {
+    if store.list()?.iter().any(|license| license.name() == name) {
+        return Err(LicenseError::Exists { name: name.into() });
+    }
+    Ok(())
+}
+
+/// `license remove`: find the license, confirm (unless `-y`), remove it.
+///
+/// # Arguments
+///
+/// * `store` - The licenses
+/// * `args` - The command's arguments
+/// * `console` - Where to ask
+///
+/// # Errors
+///
+/// An unknown name (not repeated), those of [`confirm_change`], and the
+/// store's.
+fn remove(
+    store: &LicenseStore,
+    args: &RemoveArgs,
+    console: &mut Console<'_>,
+) -> Result<Outcome, Failure> {
+    let license = store.get(&args.name).map_err(failure)?;
+    store.check_writable().map_err(failure)?;
+    let question = format!("Remove license {}?", shown(&license));
+    let refusal = || {
+        format!(
+            "not removing license '{}': it needs a confirmation, and stdin is not a terminal; \
+             pass -y (--yes) to remove it without asking",
+            license.name()
+        )
+    };
+    if !confirm_change(console, args.yes, &question, refusal)? {
+        return Ok(Outcome::Declined);
+    }
+    store
+        .remove(license.name())
+        .map(Outcome::Removed)
+        .map_err(failure)
+}
+
+/// A license as a sentence names it: `'reseller' (qa@example.test)`.
+fn shown(license: &License) -> String {
+    format!("'{}' ({})", license.name(), license.email())
+}
+
+/// The text of `outcome`.
+///
+/// # Arguments
+///
+/// * `outcome` - What the command did
+/// * `file` - The license file
+fn text(outcome: &Outcome, file: &Path) -> String {
+    match outcome {
+        Outcome::Saved { license, replaced } => {
+            let verb = if *replaced { "Replaced" } else { "Saved" };
+            format!("{verb} license {}.\n", shown(license))
+        }
+        Outcome::Listed(licenses) if licenses.is_empty() => format!("{NO_LICENSES}\n"),
+        Outcome::Listed(licenses) => list_text(licenses, file),
+        Outcome::Removed(license) => format!("Removed license '{}'.\n", license.name()),
+        Outcome::Declined => ABORTED.into(),
+    }
+}
+
+/// The table of `licenses`, then where they are stored.
+fn list_text(licenses: &[License], file: &Path) -> String {
+    let header = vec!["NAME".to_string(), "EMAIL".to_string()];
+    let rows = licenses
+        .iter()
+        .map(|license| vec![license.name().to_string(), license.email().to_string()]);
+    let rows: Vec<Vec<String>> = std::iter::once(header).chain(rows).collect();
+    format!("{}\nFile: {}\n", table("  ", &rows), file.display())
+}
+
+/// The `--json` answer for `outcome`.
+///
+/// # Arguments
+///
+/// * `outcome` - What the command did
+/// * `file` - The license file
+/// * `console` - The run's console, for the notices and a declined question
+///
+/// # Errors
+///
+/// Those of [`Reply::document`].
+fn reply(outcome: &Outcome, file: &Path, console: &mut Console<'_>) -> Result<Reply, Failure> {
+    match outcome {
+        Outcome::Saved { license, replaced } => {
+            Reply::document(&json::Saved::new(license, *replaced), Ok(()))
+        }
+        Outcome::Listed(licenses) => {
+            if licenses.is_empty() {
+                console.note(HINT, NO_LICENSES);
+            }
+            Reply::document(&json::Listed::new(licenses, file), Ok(()))
+        }
+        Outcome::Removed(license) => Reply::document(&json::Removed::new(license), Ok(())),
+        Outcome::Declined => {
+            show_aborted("license remove", true, console)?;
+            Ok(Reply::Printed(Ok(())))
+        }
+    }
+}

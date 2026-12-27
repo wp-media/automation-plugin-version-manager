@@ -8,6 +8,8 @@
 //!   `HOME` on Unix);
 //! - the working directory → a temp dir (project-local skill installs);
 //! - `PATH=/usr/bin:/bin` (no Homebrew `gh` handing out a real token);
+//! - `APVM_LICENSES` → a missing file in a temp dir, for every run, so none
+//!   can reach the real license file whatever its home;
 //! - `APVM_NO_UPDATE_CHECK=1` and `NO_COLOR=1`; no `GITHUB_TOKEN`/`GH_TOKEN`.
 //!
 //! Only `LLVM_PROFILE_FILE` and `TMPDIR` pass through: the first lets
@@ -110,6 +112,12 @@ impl Sandbox {
         self.home().join(".apvm").join("inventory.json")
     }
 
+    /// The value exported as `APVM_LICENSES` (missing until something
+    /// creates it).
+    pub fn licenses_file(&self) -> PathBuf {
+        self.scratch.path().join("licenses.json")
+    }
+
     /// `~/.claude/skills/apvm-cli` inside the fake home.
     pub fn global_skill_dir(&self) -> PathBuf {
         self.home().join(".claude").join("skills").join("apvm-cli")
@@ -157,6 +165,7 @@ impl Sandbox {
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
             .env("PATH", "/usr/bin:/bin")
+            .env("APVM_LICENSES", self.licenses_file())
             .env("APVM_NO_UPDATE_CHECK", "1")
             .env("NO_COLOR", "1");
         for passthrough in ["LLVM_PROFILE_FILE", "TMPDIR"] {

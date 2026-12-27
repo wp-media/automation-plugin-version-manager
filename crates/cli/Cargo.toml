@@ -42,6 +42,9 @@ tracing-subscriber = { workspace = true }
 # Progress indicators
 indicatif = { workspace = true }
 
+# Hidden input (the license key's prompt)
+console = { workspace = true }
+
 # Platform directories (home, config, etc.)
 directories = { workspace = true }
 

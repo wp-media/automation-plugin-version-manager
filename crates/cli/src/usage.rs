@@ -4,6 +4,9 @@
 //! clap ends these runs with an error of its own, before there is a parsed
 //! `--json`: whether it was asked for is read from the raw arguments
 //! ([`json_requested`]). Without it, clap prints and exits as it always does.
+//!
+//! clap quotes what it refuses. Of what is typed to `license`, which may be
+//! the key, nothing is quoted, in text or document ([`without_values`]).
 
 use std::ffi::{OsStr, OsString};
 
@@ -67,7 +70,7 @@ pub fn json_requested(args: &[OsString]) -> bool {
 /// End a run whose arguments clap did not turn into a command. Without
 /// `--json`, exactly as clap's `parse` does, which exits the process. With
 /// it, the document goes to the output, and clap's text to stderr when it is
-/// an error.
+/// an error. Either way, `error` is replaced by its [`redacted`] form when it has one.
 ///
 /// # Arguments
 ///
@@ -85,6 +88,8 @@ pub fn end(
     args: &[OsString],
     console: &mut Console<'_>,
 ) -> u8 {
+    let redacted = redacted(error, apvm, args);
+    let error = redacted.as_ref().unwrap_or(error);
     if !json_requested(args) {
         error.exit();
     }
@@ -98,6 +103,54 @@ pub fn end(
     // Best effort: a closed stderr does not change the exit status.
     let _ = error.print();
     REFUSED
+}
+
+/// `error` without what was typed ([`without_values`]) when that may be a
+/// license key: a word of `args` names the `license` command, or almost does.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+///
+/// # Returns
+///
+/// `None` when `error` can be shown as it is.
+fn redacted(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Option<clap::Error> {
+    // Help and version quote nothing.
+    let quotes =
+        error.use_stderr() && error.kind() != ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
+    let secret = quotes && args.iter().skip(1).any(|arg| names_license(arg));
+    secret.then(|| without_values(error, apvm))
+}
+
+/// An error of the same kind as `error` that says what kind it is, the usage
+/// and which of apvm's own names was probably meant, but nothing of what was
+/// typed: not even clap's tips, which may repeat an argument.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+fn without_values(error: &clap::Error, apvm: &Command) -> clap::Error {
+    let mut bare = clap::Error::new(error.kind()).with_cmd(apvm);
+    for (kind, value) in error.context().filter(|(kind, _)| is_own_text(*kind)) {
+        bare.insert(kind, value.clone());
+    }
+    bare
+}
+
+/// Whether what clap tells as `kind` is a name or value of apvm's own
+/// definition, never something typed.
+fn is_own_text(kind: ContextKind) -> bool {
+    matches!(
+        kind,
+        ContextKind::SuggestedSubcommand
+            | ContextKind::SuggestedArg
+            | ContextKind::SuggestedValue
+            | ContextKind::Usage
+    )
 }
 
 /// clap's error for `--json` with `--quiet`, for the case clap lets through:
@@ -241,24 +294,13 @@ fn advice(error: &clap::Error, apvm: &Command) -> Vec<Note> {
 /// * `apvm` - The program's definition
 /// * `tip` - What to make of a tip that may quote an argument
 fn guidance(error: &clap::Error, apvm: &Command, tip: fn(&str) -> String) -> String {
-    let mut bare = clap::Error::new(error.kind()).with_cmd(apvm);
-    for (kind, value) in error.context() {
-        let value = match (kind, value) {
-            (ContextKind::Suggested, ContextValue::StyledStrs(tips)) => {
-                let tips = tips.iter().map(|text| tip(&text.to_string()).into());
-                ContextValue::StyledStrs(tips.collect())
-            }
-            // Names and values of apvm's own definition.
-            (
-                ContextKind::SuggestedSubcommand
-                | ContextKind::SuggestedArg
-                | ContextKind::SuggestedValue
-                | ContextKind::Usage,
-                value,
-            ) => value.clone(),
-            _ => continue,
-        };
-        bare.insert(kind, value);
+    let mut bare = without_values(error, apvm);
+    if let Some(ContextValue::StyledStrs(tips)) = error.get(ContextKind::Suggested) {
+        let tips = tips.iter().map(|text| tip(&text.to_string()).into());
+        bare.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(tips.collect()),
+        );
     }
     let wrong = format!("{ERROR_LABEL}{}", bare.kind());
     let text = plain(&bare);
@@ -274,11 +316,30 @@ fn guidance(error: &clap::Error, apvm: &Command, tip: fn(&str) -> String) -> Str
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_config(arg: &OsStr) -> bool {
-    const CONFIG: &[u8] = b"config";
+    has_word_starting_with(arg, b"config")
+}
+
+/// [`names_config`] for the command `license`, also in British spelling.
+/// The option `--license` does not count: it starts with dashes.
+///
+/// # Arguments
+///
+/// * `arg` - One raw argument, compared as bytes: it may not be text
+fn names_license(arg: &OsStr) -> bool {
+    has_word_starting_with(arg, b"license") || has_word_starting_with(arg, b"licence")
+}
+
+/// Whether a word of `arg` starts with `start`, in any case.
+///
+/// # Arguments
+///
+/// * `arg` - One raw argument, compared as bytes: it may not be text
+/// * `start` - What to look for
+fn has_word_starting_with(arg: &OsStr, start: &[u8]) -> bool {
     arg.as_encoded_bytes()
         .split(u8::is_ascii_whitespace)
-        .filter_map(|word| word.get(..CONFIG.len()))
-        .any(|start| start.eq_ignore_ascii_case(CONFIG))
+        .filter_map(|word| word.get(..start.len()))
+        .any(|word| word.eq_ignore_ascii_case(start))
 }
 
 /// What is wrong: clap's text without its `error: ` label and the
@@ -390,7 +451,9 @@ mod tests {
         let Err(error) = parse(args) else {
             panic!("a command to run: {args:?}");
         };
-        let text = document(&error, &Cli::command(), args).expect("serializes");
+        let apvm = Cli::command();
+        let error = redacted(&error, &apvm, args).unwrap_or(error);
+        let text = document(&error, &apvm, args).expect("serializes");
         serde_json::from_str(&text).expect("one document")
     }
 
@@ -732,6 +795,105 @@ mod tests {
         }
     }
 
+    /// What stderr and the document say of `args`, which clap refuses.
+    #[track_caller]
+    fn everything_told(args: &[OsString]) -> (String, String) {
+        let Err(error) = parse(args) else {
+            panic!("a command to run: {args:?}");
+        };
+        let apvm = Cli::command();
+        let text = plain(redacted(&error, &apvm, args).as_ref().unwrap_or(&error));
+        let mut recorder = crate::commands::Recorder::new();
+        let mut args = args.to_vec();
+        args.insert(1, "--json".into());
+        recorder.run(None, |console| end(&error, &apvm, &args, console));
+        (text, recorder.out)
+    }
+
+    #[test]
+    fn what_is_typed_to_license_is_repeated_nowhere() {
+        for line in [
+            "license SECRETx",
+            "license add reseller SECRETx",
+            "license add reseller --key SECRETx",
+            "license add reseller --key=SECRETx",
+            "license add reseller --key-stdin=SECRETx",
+            "license add reseller --replace=SECRETx",
+            "license add reseller --SECRETx",
+            "license add reseller -SECRETx",
+            "license add reseller --email a --email SECRETx",
+            "license list SECRETx",
+            "license remove reseller SECRETx",
+            "license remove reseller -y=SECRETx",
+            "license help SECRETx",
+            "help license SECRETx",
+            "--SECRETx license",
+            "SECRETx license",
+            "-- SECRETx license",
+            "licence add reseller --key SECRETx",
+            "licenses=SECRETx",
+            "LICENSE SECRETx",
+            "list license=SECRETx",
+        ] {
+            let (text, document) = everything_told(&words(line));
+            for told in [&text, &document] {
+                let told = told.to_lowercase();
+                assert!(!told.contains("secretx"), "{line}: {told}");
+                // clap names the first letter of an unknown short flag.
+                assert!(!told.contains("'-s'"), "{line}: {told}");
+            }
+            assert!(text.starts_with("error: "), "{line}: {text}");
+            assert!(text.contains("try '--help'"), "{line}: {text}");
+        }
+        // Quoted as one argument, and one that is not text.
+        let mut args = words("");
+        args.push("license add reseller SECRETx".into());
+        let (text, document) = everything_told(&args);
+        assert!(!format!("{text}{document}").contains("SECRETx"));
+    }
+
+    #[test]
+    fn a_refusal_of_license_still_says_what_kind_it_is_and_how_to_go_on() {
+        let (text, _) = everything_told(&words("license add reseller --key SECRETx"));
+        let (what, rest) = text.split_once("\n\n").expect("two paragraphs");
+        assert_eq!(what, "error: unexpected argument found");
+        let usage = "Usage: apvm license add ";
+        assert!(rest.contains(usage), "{text}");
+        // Names of apvm's own are still suggested.
+        let (text, _) = everything_told(&words("licence list"));
+        assert!(text.contains("'license'"), "{text}");
+        let (text, _) = everything_told(&words("license add reseller --emial SECRETx"));
+        assert!(text.contains("'--email"), "{text}");
+        // What is no refusal stays as it is.
+        let (text, _) = everything_told(&words("license"));
+        assert!(text.contains("Store WP Rocket licenses"), "{text}");
+    }
+
+    #[test]
+    fn other_commands_errors_are_clap_s_own() {
+        for line in [
+            "list --nope",
+            "build a b --license x",
+            "nope",
+            "config set a b c",
+        ] {
+            let args = words(line);
+            let error = parse(&args).expect_err(line);
+            let redacted = redacted(&error, &Cli::command(), &args);
+            assert!(redacted.is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_words_that_start_with_license_hide_what_was_typed() {
+        for arg in ["license", "LICENCE", "a license add", "licenses=x"] {
+            assert!(names_license(OsStr::new(arg)), "{arg}");
+        }
+        for arg in ["", "licens", "--license", "--license=x", "x/license.zip"] {
+            assert!(!names_license(OsStr::new(arg)), "{arg}");
+        }
+    }
+
     #[test]
     fn arguments_that_are_not_text_are_refused_with_a_document() {
         #[cfg(unix)]
@@ -823,7 +985,8 @@ mod tests {
             }
             // Whatever the command, clap's text is told apart to its end.
             let error = refused(&format!("{command} --json --no-such-flag"));
-            let expected = if command.starts_with("config") {
+            let private = ["config", "license"];
+            let expected = if private.iter().any(|name| command.starts_with(name)) {
                 "unexpected argument found"
             } else {
                 "unexpected argument '--no-such-flag' found"
