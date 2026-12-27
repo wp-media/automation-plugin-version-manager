@@ -7,6 +7,8 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod default;
+
 const KEY: &str = "Zq7-Xk_9";
 
 /// A store in a fresh folder, removed on drop.

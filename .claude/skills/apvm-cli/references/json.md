@@ -269,14 +269,17 @@ in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 
 ```text
 license add     {license: {name, email}, replaced: bool}
+license edit    {license: {name, email}, changed: ["name"|"email"|"key"]}
 license list    {file, licenses: [{name, email}]}
+license show    {file, license: {name, email}}
 license remove  {removed: {name, email}}
 ```
 
-`replaced`: it took the place of one of the same name. `licenses` is sorted by name;
-when it is empty, `file` need not exist. No field tells the key.
-`license remove` fails with `inventory_changed` when the license was replaced or
-removed during the question: run it again.
+`replaced`: it took the place of one of the same name. `edit` has the license as it is
+now; `changed` is in this order, `[]` when nothing was new and nothing was written.
+`licenses` is sorted by name; when it is empty, `file` need not exist. No field tells the key.
+`license edit` and `license remove` fail with `inventory_changed` when the license was
+changed or removed during the question: run it again.
 
 ## server, site and group
 

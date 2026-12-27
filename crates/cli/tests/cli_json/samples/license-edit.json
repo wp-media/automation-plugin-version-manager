@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "license": {
+    "name": "shop",
+    "email": "new@example.test"
+  },
+  "changed": [
+    "name",
+    "email",
+    "key"
+  ]
+}

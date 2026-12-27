@@ -39,7 +39,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | **Commands:** `apvm license add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]`, `license list`, `license remove <NAME> [-y]`. No `show`: `list` already shows all that may be shown (name, email, file) | Smallest set. The word is "license" everywhere except in WP Rocket's file name |
+| D1 | **Commands:** `apvm license add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]`, `license list`, `license remove <NAME> [-y]`. Since 3.9.0 also `edit` and `show` ([license-edit-show-default](license-edit-show-default.md)) | Smallest set. The word is "license" everywhere except in WP Rocket's file name |
 | D2 | **Name:** your own label, 1 to 64 of `a-z 0-9 . _ -`, starting with a letter or digit. Examples and docs use a speaking one (`reseller`); the help says that it is free to choose and changes nothing | As inventory ids. A name like `normal` reads as a type of license |
 | D3 | **Key:** exactly 8 of `A-Z a-z 0-9 _ -`, kept as typed. **Email:** at most 254 characters; one `@`; before it 1 to 64 of `A-Za-z0-9._%+-`; after it at least two labels of `A-Za-z0-9-` separated by dots, none empty, none starting or ending with `-`. Surrounding spaces are trimmed | None of these characters is special in PHP. An address with `'` is refused with a clear message. Length and characters are WP Rocket's own rules (§1) and catch wrong pastes |
 | D4 | **PHP:** the values are still written through an escaping function (`\` and `'`) | Second barrier if D3 is ever relaxed |
@@ -69,7 +69,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 - Windows has no `0600`: the file is as private as your profile folder, like `config.json` with the token.
 - The key stays in memory until apvm exits; no wiping.
 
-**Leftovers after a kill or Ctrl-C** (all readable only by you): `.licenses.json.*.tmp` next to `licenses.json`, with keys, until the next `license add` or `license remove` that finds its license; `.apvm-licensed-*.tmp` in the output directory (a window of milliseconds, the key goes in last; D15 covers it); an `apvm-license-*` folder in the temporary directory, **without a key**, which no sweep removes; the private `apvm-deploy-*` folder of `wp install`, with the licensed zip, removed by a later install after 24 h on Unix, but on Windows only by hand; the staging folder on the site (`0700`, the plugin files' owner's), also with the zip, removed by a later install after 24 h. The sweeps are those of every install (`core/src/deploy/private_dir.rs`, `sites/src/remote/staging.rs`).
+**Leftovers after a kill or Ctrl-C** (all readable only by you): `.licenses.json.*.tmp` next to `licenses.json`, with keys, until the next `license add`, `edit` or `remove` that changes something; `.apvm-licensed-*.tmp` in the output directory (a window of milliseconds, the key goes in last; D15 covers it); an `apvm-license-*` folder in the temporary directory, **without a key**, which no sweep removes; the private `apvm-deploy-*` folder of `wp install`, with the licensed zip, removed by a later install after 24 h on Unix, but on Windows only by hand; the staging folder on the site (`0700`, the plugin files' owner's), also with the zip, removed by a later install after 24 h. The sweeps are those of every install (`core/src/deploy/private_dir.rs`, `sites/src/remote/staging.rs`).
 
 ## 4. Rules for later changes
 

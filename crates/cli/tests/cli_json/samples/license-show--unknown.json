@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "no license has that name (stored: agency, reseller)",
+    "problems": []
+  }
+}

@@ -1,4 +1,4 @@
-//! Where `apvm license add` gets the email and the key: options, the
+//! Where `apvm license add` and `edit` get the email and the key: options, the
 //! terminal, or a pipe. No error repeats what was read.
 
 use std::io::{self, IsTerminal, Read};
