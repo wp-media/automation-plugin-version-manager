@@ -164,6 +164,16 @@ describe('a license that cannot be used', () => {
       expect(typed.code, argument).toBe('InvalidArg');
       expect(typed.message).toBe(keyIn(argument));
     }
+    // An option that throws before the license is reached hides neither it nor what follows.
+    const throwing = {
+      get activate() { throw new Error('unreadable'); },
+      project: 'wp-rocket',
+      gitRef: 'pr:1',
+      license: 'reseller',
+      version: '1; fakekey1',
+    };
+    const typed = await refusal(() => apvm.installBuild(manager, shop, throwing as never));
+    expect(typed.message).toBe(keyIn('`options.version`'));
     expect(existsSync(logDir)).toBe(false);
   });
 
