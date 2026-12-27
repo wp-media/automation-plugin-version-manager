@@ -35,6 +35,21 @@ pub const ROWS: &[Row] = &[runs(
             ],
         ),
         Sample {
+            case: "uncommitted",
+            ..sample(
+                with_licensed_zip,
+                &[
+                    "imagify",
+                    "HEAD",
+                    "<SCRATCH>/out",
+                    "--repo",
+                    "<SCRATCH>/repo",
+                    "--uncommitted",
+                    "--trust-fork",
+                ],
+            )
+        },
+        Sample {
             case: "warm-cache",
             ..sample(
                 repository,
@@ -129,6 +144,17 @@ const SCRIPT: &str = "echo packing $1\n\
 /// `branch:develop` with a version asks nobody else.
 fn repository() -> Option<Scene> {
     packaged_by(SCRIPT)
+}
+
+/// [`repository`], with a new file and a zip that holds a license key, going
+/// by its name.
+fn with_licensed_zip() -> Option<Scene> {
+    let scene = repository()?;
+    let repo = scene.sandbox().scratch().join("repo");
+    fs::write(repo.join("new.php"), "<?php\n").expect("file");
+    let zip = "wp-rocket-3.23.5-licensed-reseller.zip";
+    fs::write(repo.join(zip), "not a zip").expect("zip");
+    Some(scene)
 }
 
 /// [`repository`], whose script fails.

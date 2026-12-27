@@ -51,7 +51,10 @@ no GitHub call):
 
 `--uncommitted` (requires `--repo`) adds staged, unstaged and untracked (not
 ignored) changes on top of `HEAD`, so the ref must resolve to `HEAD`'s commit.
-Untracked symlinks are skipped; symlinks resolving outside the repository
+Untracked symlinks are skipped, and so are untracked or staged files named
+`*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder), which hold
+a license key (a warning each); a committed one is built as committed (warning
+if it changed). Symlinks resolving outside the repository
 refuse the build, committed ones included; assume-unchanged/skip-worktree
 files are built as committed (warning); only committed `.gitattributes` rules
 apply to line endings. Local builds are never cached. A clone whose `origin`

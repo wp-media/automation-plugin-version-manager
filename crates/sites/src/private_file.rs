@@ -12,11 +12,15 @@
 //!   file (`0600` on Unix from its creation), syncs it to disk, renames it
 //!   over the file and syncs the directory. A crash or a failed write
 //!   leaves the previous file whole: never a partial one.
+//! - [`remove`]: deletes the file and syncs the directory.
+//! - [`remove_leftovers`]: deletes the temp files killed writers left, for
+//!   a file with secrets.
 //! - [`check_path`], [`check_target`]: refuse a path no write can use before
 //!   the lock is taken, so the refusal creates nothing.
 //!
 //! A read-modify-write edit is [`check_target`], [`FileLock::acquire`],
-//! [`open`] and read, change, [`replace`], all but the first under the lock.
+//! [`open`] and read, change, [`replace`] or [`remove`], all but the first
+//! under the lock.
 //!
 //! **Symbolic links are refused**: the file and its lock file must be
 //! regular files (or missing), so apvm never reads, locks or replaces a
@@ -550,8 +554,59 @@ pub fn replace(
     Ok(())
 }
 
-/// A temp file next to the file it will replace, removed on drop unless it was renamed
-/// into place.
+/// Delete the file at `path`, then sync the directory. The caller holds the
+/// lock ([`FileLock`]), whose file stays. A missing file is no error.
+///
+/// # Arguments
+///
+/// * `path` - The file to delete
+/// * `contexts` - What errors say was being done (`write`)
+///
+/// # Errors
+///
+/// [`FileError::NotAFile`] when `path` is not a regular file (nothing is
+/// deleted); [`FileError::Io`] when it cannot be deleted.
+pub fn remove(path: &Path, contexts: &Contexts) -> Result<(), FileError> {
+    if regular_file_metadata(path, contexts.write)?.is_none() {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(io_error(contexts.write, path, err))
+        }
+        _ => {
+            sync_dir(parent_dir(path));
+            Ok(())
+        }
+    }
+}
+
+/// Delete the temp files that killed writers of `path` left next to it: a
+/// kill during [`replace`] leaves one, which may hold the whole content.
+/// The caller holds the lock ([`FileLock`]), and every writer of the file
+/// must take it: a temp file in use would be deleted too.
+///
+/// Best effort: what cannot be listed or deleted stays. Only regular files
+/// named exactly as [`replace`] names them are deleted, never a link.
+///
+/// # Arguments
+///
+/// * `path` - The file whose leftovers are deleted, itself untouched
+pub fn remove_leftovers(path: &Path) {
+    let (Ok(name), Ok(entries)) = (file_name(path), fs::read_dir(parent_dir(path))) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // The entry's own type: a link is not followed.
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if is_file && is_temp_name(&entry.file_name(), name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A temp file next to the file it will replace, removed on drop unless it
+/// was renamed into place.
 #[derive(Debug)]
 struct TempPath {
     /// The temp file.
@@ -647,6 +702,20 @@ fn temp_name(name: &OsStr) -> OsString {
     temp
 }
 
+/// Whether `temp` is a name [`temp_name`] makes for `name`, in any process.
+fn is_temp_name(temp: &OsStr, name: &OsStr) -> bool {
+    // As `u32` (a process id) or `u64` prints: no sign, no leading zero.
+    let is_number = |text: &str| text.parse::<u64>().is_ok_and(|n| n.to_string() == text);
+    temp.as_encoded_bytes()
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(name.as_encoded_bytes()))
+        .and_then(|rest| rest.strip_prefix(b"."))
+        .and_then(|rest| rest.strip_suffix(b".tmp"))
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(pid, n)| is_number(pid) && is_number(n))
+}
+
 /// Create a new file, failing if anything (a symbolic link included) is
 /// already at `path`; `0600` on Unix from its creation.
 fn create_private(path: &Path) -> io::Result<File> {
@@ -699,10 +768,9 @@ fn private_dirs(builder: &mut DirBuilder) {
 #[cfg(not(unix))]
 fn private_dirs(_builder: &mut DirBuilder) {}
 
-/// Unix: flush the directory so a rename survives a power loss.
-/// Best effort: the new file is already in place, and some filesystems
-/// cannot sync a directory, so a failure here must not report the write as
-/// failed.
+/// Unix: flush the directory so a rename or a removal survives a power loss.
+/// Best effort: the change is already in place, and some filesystems
+/// cannot sync a directory, so a failure here must not report it as failed.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) {
     let _ = File::open(dir).and_then(|handle| handle.sync_all());

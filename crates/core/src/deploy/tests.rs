@@ -877,6 +877,11 @@ fn errors_have_the_stable_code_of_their_cause() {
         Error::Git("clone failed".into()),
         Error::Build("composer failed".into()),
         Error::Io(std::io::Error::other("disk")),
+        crate::LicenseError::Locked {
+            path: PathBuf::from("licenses.json"),
+            waited: std::time::Duration::from_secs(10),
+        }
+        .into(),
     ];
     for error in &failed {
         assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");

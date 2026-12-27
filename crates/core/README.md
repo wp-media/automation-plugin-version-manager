@@ -45,7 +45,9 @@ apvm-core/src/
 ├── config_io.rs    Configuration file load/save helpers
 ├── license.rs      License (validated; the key never shows in Debug or errors), LicenseFile, LicenseError
 ├── license/
-│   └── names.rs        The names of zips that hold a key
+│   ├── names.rs        The names of zips that hold a key
+│   ├── store.rs        LicenseStore: the private file of stored licenses
+│   └── store/access.rs Who may use that file (mode, owner)
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
 ├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
@@ -583,7 +585,7 @@ URLs read, with a strict grammar so the host is the one git connects to: `https:
 
 1. `LocalRepo::open(dir)` → `resolve(git_ref)` (local refs only) → `ReferenceResolved` (a `Branch`/`Tag`/`Commit` `ResolvedRef`, never a fork).
 2. With `uncommitted`: the ref must be `HEAD`'s commit (else `Error::LocalRepo`), checked before any approval question. A `ForkApproval::Commit` must name the resolved commit even for a trusted repository (else `Error::LocalApprovalStale { path, approved, current }`: the ref moved after the approval).
-3. `trust` + `ensure_local_approved` with the request's `fork_approval`: an unapproved untrusted repository is `Error::LocalRepoNotTrusted`, before anything is cloned or run. With `uncommitted`: `HEAD` re-checked, then `snapshot(sha)` (diffed against that SHA, not the name `HEAD`); skipped paths are reported as `Warning`s.
+3. `trust` + `ensure_local_approved` with the request's `fork_approval`: an unapproved untrusted repository is `Error::LocalRepoNotTrusted`, before anything is cloned or run. With `uncommitted`: `HEAD` re-checked, then `snapshot(sha)` (diffed against that SHA, not the name `HEAD`); skipped paths are reported as `Warning`s. Files whose name says that they hold a license key (`license::names`: `*-licensed-*.zip`, `.apvm-licensed-*.tmp`, any case) are never taken from the work tree: an untracked or newly added one is skipped (`OverlayWarning::LicensedZip`), a committed one is built as committed (`LicensedZipChange` if it differs); one written while the changes are read is `Error::LocalRepo`.
 4. `BuildWorkspace::with_repo_name(project, root, project.repo, None)` + `restrict_to_owner()` + `clone_local` (`Clone` phase), then `check_out_in` (`Checkout` phase), `Overlay::apply` (always with `uncommitted`, even empty: it re-checks every symlink) with its `OverlayStats::summary()` `Warning`.
 5. Identity check: every `Builder::identity_files()` must be a file in the checkout, else `Error::LocalRepo` "…is not a <project> repository"; an empty list is refused too.
 6. Version resolution, optional version override, build and collect to `output_dir` (shared with registry builds: `commands::checked_out`). An approved untrusted repository builds without `CREDENTIAL_ENV_VARS`.
@@ -725,6 +727,35 @@ call it inside `spawn_blocking`.
 
 The `apvm-config` crate itself is pure types with no I/O — this module provides the "batteries included" option.
 
+## Licenses
+
+`LicenseStore` keeps WP Rocket licenses (name, email, key) in one JSON file. Core reads no default path: a front end uses
+`license::env_override()` (`APVM_LICENSES`; empty counts as unset), else its own.
+
+```rust,ignore
+use apvm_core::{License, LicenseStore};
+
+let store = LicenseStore::new(path);
+let replaced = store.add(License::new("reseller", "qa@example.test", key)?, false)?; // true: replace one of that name
+let license = store.get("reseller")?;
+let all = store.list()?;               // sorted by name; empty without a file
+let removed = store.remove("reseller")?; // the last one deletes the file
+store.check_writable()?;               // before asking a user for a license; `add` checks again
+```
+
+- **Private:** the file is `0600` and new folders `0700` (Unix). A file with any access for others, a symbolic link or
+  invalid content is refused, never repaired. On Windows access comes from the folder.
+- **One owner:** only its owner changes the file. Root may read a user's (the host's `~/.apvm` in a container), but not
+  change it, nor create one in a user's folder (`sudo apvm`): the user could not use it afterwards.
+- **File systems without modes** (such as a Windows drive in WSL) cannot hold the file: `chmod` has no effect there.
+- **The way out** of these is a file elsewhere: `APVM_LICENSES`.
+- **Safe:** a change happens under a lock (`<file>.lock`, which stays) and replaces the file in one rename. The
+  temp file of a killed apvm, which may hold keys, is deleted by the next change. Calls block, up to 10 s for the lock:
+  use `spawn_blocking` in async code.
+- **No key in errors:** they name the file and the place (`line 3, column 14`, `licenses[1].key`), never the content, and
+  `NotFound` does not repeat the name asked for. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
+  I/O errors, where the caller's own fallback applies.
+
 ## Child Processes
 
 Every program core runs — git, `gh`, a builder's shell steps — goes through one layer, the [`apvm-process`](../process/README.md) crate (shared with apvm-sites, whose `ssh` calls get the same guarantees and join the same `ProcessScope`). Its stdout and stderr are captured and its stdin is closed (end-of-file at once), so a program asking a question nobody could see fails or goes on instead of waiting forever. If the future awaiting it is dropped (a cancelled build, a Node.js worker exiting), the child **and every process it started** are killed, best-effort. On Unix the tree is frozen (`SIGSTOP`), then killed (`SIGKILL`), through the `kill` system call and the process table (`/proc` on Linux, `/bin/ps` elsewhere), so Linux needs no `kill` or `ps` program. On Windows only the child itself is killed: `taskkill /T` matches children by a parent PID that Windows never clears, so a recycled PID would make it kill unrelated processes. The tree is found by ancestry rather than by process group, so a terminal's Ctrl+C still reaches the children. A process that outlives its own parent (e.g. a daemon) has left the tree and is not found. The workspace `clippy.toml` forbids spawning through `tokio::process::Command` directly.
@@ -773,7 +804,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Json(serde_json::Error)`  | JSON parse errors                              |
 | `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
 | `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
-| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), or a project that takes no license |
+| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), a project that takes no license, a name that is not stored or is taken, or an unusable [license file](#licenses) |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 
