@@ -191,10 +191,42 @@ impl LicenseStore {
     /// [`LicenseError::NotFound`] as [`get`](Self::get); otherwise as
     /// [`add`](Self::add).
     pub fn remove(&self, name: &str) -> Result<License, LicenseError> {
+        self.remove_at(|licenses| position(licenses, name))
+    }
+
+    /// Removes `license` as [`remove`](Self::remove) does, but only while it
+    /// is stored exactly so, email and key included: for a front end that
+    /// asked the user about it first. Compared under the lock.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was removed. If not, it is gone or was replaced, and
+    /// nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`remove`](Self::remove), but for `NotFound`.
+    pub fn remove_unchanged(&self, license: &License) -> Result<bool, LicenseError> {
+        match self.remove_at(|licenses| index_of(licenses, |stored| stored == license)) {
+            Ok(_) => Ok(true),
+            Err(LicenseError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes the license whose index `find` returns.
+    ///
+    /// # Errors
+    ///
+    /// `find`'s, or those of [`add`](Self::add).
+    fn remove_at(
+        &self,
+        find: impl Fn(&[License]) -> Result<usize, LicenseError>,
+    ) -> Result<License, LicenseError> {
         // Without the lock first: with no such license, nothing is created.
-        self.get(name)?;
+        find(&self.list()?)?;
         self.edit(&SystemAccess, |licenses| {
-            let index = position(licenses, name)?;
+            let index = find(licenses)?;
             Ok(licenses.remove(index))
         })
     }
@@ -431,9 +463,18 @@ impl LicenseStore {
 /// [`LicenseError::NotFound`], with the names there are.
 fn position(licenses: &[License], name: &str) -> Result<usize, LicenseError> {
     let name = name.trim();
+    index_of(licenses, |license| license.name() == name)
+}
+
+/// Where the license that `is_it` accepts is in `licenses`.
+///
+/// # Errors
+///
+/// [`LicenseError::NotFound`], with the names there are.
+fn index_of(licenses: &[License], is_it: impl Fn(&License) -> bool) -> Result<usize, LicenseError> {
     licenses
         .iter()
-        .position(|license| license.name() == name)
+        .position(is_it)
         .ok_or_else(|| LicenseError::NotFound {
             known: licenses.iter().map(|l| l.name().to_string()).collect(),
         })

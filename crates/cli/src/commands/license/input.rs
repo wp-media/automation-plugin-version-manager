@@ -3,7 +3,9 @@
 
 use std::io::{self, IsTerminal, Read};
 
-use super::LICENSE_FAILED;
+use apvm_core::LicenseError;
+
+use super::{LICENSE_FAILED, failure};
 use crate::commands::inventory::Failure;
 use crate::prompt;
 
@@ -28,14 +30,14 @@ pub trait Input {
     ///
     /// # Errors
     ///
-    /// The terminal failed.
+    /// The terminal failed; `InvalidData`: the answer is not UTF-8.
     fn ask_email(&mut self) -> io::Result<Option<String>>;
 
     /// Ask for the key without showing it. `None`: nobody can be asked.
     ///
     /// # Errors
     ///
-    /// The terminal failed.
+    /// The terminal failed; `InvalidData`: the answer is not UTF-8.
     fn ask_key(&mut self) -> io::Result<Option<String>>;
 
     /// Up to `limit` bytes of what is piped in. `None`: stdin is a terminal,
@@ -74,13 +76,15 @@ impl Input for TerminalInput {
 ///
 /// # Errors
 ///
-/// [`Failure::Usage`] when nobody can be asked, [`Failure::Command`] when
-/// the terminal fails.
+/// [`Failure::Usage`] when nobody can be asked, [`Failure::Command`] for an
+/// answer that is not text or when the terminal fails.
 pub fn email(given: Option<&str>, input: &mut impl Input) -> Result<String, Failure> {
     if let Some(email) = given {
         return Ok(email.to_string());
     }
-    let answer = input.ask_email().map_err(failed)?;
+    let answer = input
+        .ask_email()
+        .map_err(|error| unanswered(error, LicenseError::InvalidEmail))?;
     answer.ok_or_else(|| Failure::Usage(NO_EMAIL.into()))
 }
 
@@ -90,9 +94,13 @@ pub fn email(given: Option<&str>, input: &mut impl Input) -> Result<String, Fail
 /// # Errors
 ///
 /// [`Failure::Usage`] when there is neither, or what was piped is not one
-/// line; [`Failure::Command`] when reading fails.
+/// line; [`Failure::Command`] for an answer that is not text or when reading
+/// fails.
 pub fn key(from_stdin: bool, input: &mut impl Input) -> Result<String, Failure> {
-    if let Some(key) = input.ask_key().map_err(failed)? {
+    let answer = input
+        .ask_key()
+        .map_err(|error| unanswered(error, LicenseError::InvalidKey))?;
+    if let Some(key) = answer {
         return Ok(key);
     }
     let piped = match from_stdin {
@@ -118,6 +126,15 @@ fn one_line(bytes: &[u8]) -> Option<&str> {
     let line = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
     let is_one = !line.is_empty() && !line.contains(['\n', '\r']);
     (is_one && bytes.len() <= MAX_PIPED).then_some(line)
+}
+
+/// The failure of a question: `invalid` when the answer is not UTF-8, as every
+/// email and key is, else that of the terminal.
+fn unanswered(error: io::Error, invalid: LicenseError) -> Failure {
+    match error.kind() {
+        io::ErrorKind::InvalidData => failure(invalid),
+        _ => failed(error),
+    }
 }
 
 /// The failure to read an answer or the pipe.

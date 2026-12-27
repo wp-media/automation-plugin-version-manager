@@ -8,11 +8,14 @@ mod common;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use common::shell::{PROMPT, Shell, become_shell};
 use common::terminal::Terminal;
 use common::{APVM, Sandbox, assert_exit, spawn_retrying_busy, stderr, stdout, write_input};
 
@@ -135,6 +138,136 @@ fn nothing_typed_at_the_hidden_question_stores_nothing() {
         assert!(told.contains("Error: invalid license key"), "{told}");
         assert!(!sandbox.licenses_file().exists());
     }
+}
+
+/// The question for the key.
+const QUESTION: &str = "License key (not shown): ";
+
+#[test]
+fn the_terminal_is_as_before_after_the_hidden_question() {
+    for (typed, exit) in [
+        (&b"fakekey1\n"[..], Some(0)),
+        (b"no key\n", Some(1)),
+        (b"\x04", Some(1)),
+        (b"\xff\n", Some(1)),
+        (b"\x1a\n", Some(1)),
+        (b"\x03", None),
+        // What was pasted after it is not shown, nor left for the shell.
+        (b"fake\x03key1\nfakekey1\n", None),
+    ] {
+        let sandbox = Sandbox::new();
+        let terminal = Terminal::with(b"").then_unseen(typed);
+        let before = terminal.mode();
+        let line = "license add reseller --email qa@example.test";
+        let out = terminal.run(command(&sandbox, line), true);
+        assert_eq!(out.status.code(), exit, "{typed:?}");
+        assert_eq!(terminal.mode(), before, "{typed:?}");
+        assert_eq!(terminal.unread(), 0, "{typed:?}");
+        assert_no_key(&terminal.told());
+        assert_eq!(sandbox.licenses_file().exists(), exit == Some(0));
+        if exit.is_none() {
+            // As after any Ctrl-C.
+            assert_eq!(out.status.signal(), Some(2), "{typed:?}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_text_is_an_invalid_one() {
+    let key = Terminal::with(b"").then_unseen(b"fakekey1\xff\n");
+    let email = Terminal::with(b"fakekey1\xff\n");
+    for (terminal, line, expected) in [
+        (
+            key,
+            "license add reseller --email qa@example.test --json",
+            "invalid license key: ",
+        ),
+        (
+            email,
+            "license add reseller --json",
+            "invalid license email: ",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let out = terminal.run(command(&sandbox, line), true);
+        assert_exit(&out, 1);
+        let error = document(&out)["error"].take();
+        assert_eq!(error["code"], "invalid_input", "{error}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.starts_with(expected), "{message}");
+        assert_no_key(message);
+        let told = terminal.told();
+        assert!(told.contains(&format!("Error: {expected}")), "{told}");
+    }
+}
+
+/// The command that asks for the key, typed in a [`Shell`].
+const TYPED: &str = "$APVM license add reseller --email qa@example.test";
+
+/// Not a test of its own: what [`Shell::start`] runs.
+#[test]
+fn becomes_a_shell() {
+    become_shell();
+}
+
+/// Run `test` in each shell this machine has; the key must never be shown.
+fn in_each_shell(test: impl Fn(&Sandbox, &mut Shell)) {
+    for name in ["bash", "sh"] {
+        let sandbox = Sandbox::new();
+        let Some(mut shell) = Shell::start(&sandbox, name, "becomes_a_shell") else {
+            continue;
+        };
+        test(&sandbox, &mut shell);
+        // The shell works, and shows what is typed.
+        let told = shell.types("echo vi''sible\r", PROMPT);
+        assert!(told.contains("echo vi''sible"), "{name}: {told}");
+        assert!(told.contains("\nvisible"), "{name}: {told}");
+        assert_no_key(shell.all_shown());
+    }
+}
+
+#[test]
+fn ctrl_z_at_the_hidden_question_does_not_stop_apvm() {
+    in_each_shell(|sandbox, shell| {
+        // Nor does Ctrl-\ end it: both make the key an invalid one.
+        for key in ["\x1a", "\x1c"] {
+            shell.types(&format!("{TYPED}\r"), QUESTION);
+            let told = shell.types(&format!("{key}fakekey1\r"), PROMPT);
+            assert!(told.contains("Error: invalid license key"), "{told}");
+        }
+        assert!(!sandbox.licenses_file().exists());
+    });
+}
+
+#[test]
+fn ctrl_c_at_the_hidden_question_interrupts_as_anywhere_else() {
+    in_each_shell(|sandbox, shell| {
+        shell.types(&format!("{TYPED}\r"), QUESTION);
+        shell.types("fakeke\x03", PROMPT);
+        let told = shell.types("echo \"status $?\"\r", PROMPT);
+        assert!(told.contains("\nstatus 130"), "{told}");
+        // A script ends with it, instead of going on.
+        shell.types(&format!("sh -c '{TYPED}; echo went on'\r"), QUESTION);
+        let told = shell.types("\x03", PROMPT);
+        assert!(!told.contains("went on"), "{told}");
+        assert!(!sandbox.licenses_file().exists());
+    });
+}
+
+#[test]
+fn the_hidden_question_works_in_a_job_brought_to_the_foreground() {
+    in_each_shell(|sandbox, shell| {
+        // apvm starts while the shell edits a line, in a mode of its own that
+        // must not be taken for the one to put back. On a slow machine it may
+        // start later: that passes too, but proves less.
+        let job = format!("(sleep 0.2; exec {TYPED}) &\r");
+        shell.types(&job, PROMPT);
+        std::thread::sleep(Duration::from_millis(600));
+        shell.types("fg\r", QUESTION);
+        shell.types("fakekey1\r", "Saved license 'reseller'");
+        shell.shows(PROMPT);
+        assert!(sandbox.licenses_file().exists());
+    });
 }
 
 #[test]

@@ -43,7 +43,7 @@ apvm-core/src/
 ├── lib.rs          Main Apvm struct (entry point)
 ├── error.rs        Error types (thiserror-based)
 ├── config_io.rs    Configuration file load/save helpers
-├── license.rs      License (validated; the key never shows in Debug or errors), LicenseFile, LicenseError
+├── license.rs      License (validated; Debug shows only its name, errors never the key), LicenseFile, LicenseError
 ├── license/
 │   ├── names.rs        The names of zips that hold a key
 │   ├── store.rs        LicenseStore: the private file of stored licenses
@@ -373,25 +373,35 @@ themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
 `deploy::unapplied(&plan, reporter)` instead. `BuildPackageRequest`
 (`new(project, git_ref)` + `variants`, `version`, `no_cache`,
-`fork_approval`, `local`, `from_repo`, `limits` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
+`fork_approval`, `local`, `from_repo`, `limits`, `license` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
 (default `Deny`), an optional `LocalSource` and an optional `GitHubRepo`
 (default `None`: the registry repository) to the build: a local install build is a [local repository build](#local-repository-builds)
 (same trust check, never cached; the repository is opened when the build
 starts), a `from_repo` one a [build from another repository](#builds-from-another-github-repository).
 Its `limits` are the build's [time limits](#time-limits-and-cancelling); the
 plan and the apply are not covered.
-Its `log_line()` is the run log's `build: …` line, ending
+Its `license` makes the package a [licensed](#licensed-builds) one.
+`request.check_license(&registry, cache_dir)` checks all it needs: the project
+takes a license (`Error::License`), and the system's temporary directory, where
+packages are built, is not in the cache directory (`Error::Config`, naming
+`APVM_CACHE_DIR` and `TMPDIR`; `TMP` on Windows). Without a license it does
+nothing. `install_build` and `build_package` call it first; a front end that
+runs the steps itself calls it before it contacts any site. On this machine the licensed zip is only in the private directory,
+and is removed with it.
+Its `log_line()` is the run log's `build: …` line. It has
 ` approval any` / ` approval commit <sha7>` only when approved, then
 ` local '<dir>'[ +uncommitted]` only for a local build (the directory as
 given, cut at 256 characters, quoted and escaped), then ` repo '<owner/repo>'`
 only for another repository (as typed, quoted), then ` build-timeout <T>`
 and/or ` build-step-timeout <T>` only for a limit other than its default
-(`2 h`, `1500 ms`; `none` for no limit).
+(`2 h`, `1500 ms`; `none` for no limit), then ` license '<name>'` only with a
+license (never its email or key).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
 project, repository, release or reference, missing token, `LocalRepo`,
-`SourceRepoNotFound`, `InvalidSourceRepo`), `not_approved`
+`SourceRepoNotFound`, `InvalidSourceRepo`, `License` unless its file is locked
+or unreadable), `not_approved`
 (`deploy::NOT_APPROVED`: `ForkNotApproved`, `ForkApprovalStale`,
 `LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`,
 `SourceRepoApprovalStale`), `build_timed_out` (`deploy::BUILD_TIMED_OUT`:
@@ -742,6 +752,7 @@ let replaced = store.add(License::new("reseller", "qa@example.test", key)?, fals
 let license = store.get("reseller")?;
 let all = store.list()?;               // sorted by name; empty without a file
 let removed = store.remove("reseller")?; // the last one deletes the file
+let done = store.remove_unchanged(&license)?; // only while stored exactly so: after asking a user; false: it is not
 store.check_writable()?;               // before asking a user for a license; `add` checks again
 ```
 

@@ -607,9 +607,12 @@ no option that takes it.
   others can read, or a broken one is refused, never repaired. **Containers, WSL:**
   a mounted folder may have no file modes (`/mnt/c`) or belong to another user; set
   `APVM_LICENSES` to a file elsewhere, e.g. in a folder of the container's own user.
-- What is typed to `apvm license` is not quoted in errors: it may be the key.
-- Ctrl-C at the key's prompt can leave the terminal not showing what is typed (most
-  shells repair it): `stty sane`.
+- What is typed to `apvm license` is not quoted in errors: it may be the key. A tip
+  says so, and how the key is given.
+- At the key's prompt Ctrl-C ends apvm as usual; Ctrl-Z does not suspend it, but makes
+  the key an invalid one. If apvm is killed there from elsewhere (SIGTERM, SIGHUP), the
+  terminal may not show what is typed: `stty sane`.
+- `remove` is refused when the license changed during the question; `-y` asks nothing.
 
 ```sh
 apvm license add reseller --email qa@example.test             # asks for the key
@@ -1321,6 +1324,7 @@ token never breaks a public build's clone.
 | `license file '<path>' can be read by other users (mode …)` / `belongs to another user` / `cannot be created: the folder … belongs to another user` / `cannot be made private on this file system` | apvm refuses a license file that is not private to its user. `chmod 600` it, run apvm as its owner (not with `sudo`), or point `APVM_LICENSES` at a file elsewhere (containers, WSL's `/mnt/c`). |
 | `license file '<path>' is a symbolic link …` / `is not valid (…)` | Not followed, not repaired. Point `APVM_LICENSES` at the real file; fix the place named, or delete the file and add the licenses again. |
 | `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. From `build --license`: `<NAME>` is the license's name, not its key; `apvm license add` stores one. |
+| `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
 | `'<plugin>' takes no license: only wp-rocket does` (`build --license`) | Drop `--license`. Nothing was built. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |

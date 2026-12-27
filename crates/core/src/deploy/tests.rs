@@ -26,6 +26,7 @@ use crate::build::plugins::{BuildArtifact, BuildVariant, Builder};
 use crate::build::progress::BuildStep;
 use crate::build::{ArtifactOrigin, BuildContext, BuildResult};
 use crate::git::{RefSource, ResolvedRef};
+use crate::license::LicenseError;
 use crate::projects::{Project, ProjectRegistry};
 use crate::{Config, NullReporter};
 
@@ -666,6 +667,77 @@ fn the_build_carries_the_request_other_repository() {
     assert_eq!(
         build_request(&request, &selection, dir).from_repo,
         Some(repo)
+    );
+}
+
+/// The key and the email of [`reseller`].
+const LICENSE_SECRETS: [&str; 2] = ["fakekey1", "qa@example.test"];
+
+/// A license named `reseller`.
+fn reseller() -> License {
+    let [key, email] = LICENSE_SECRETS;
+    License::new("reseller", email, key).expect("a license")
+}
+
+/// Check that `text` has neither the key nor the email of [`reseller`].
+fn assert_no_secret(text: &str) {
+    for secret in LICENSE_SECRETS {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[test]
+fn the_build_carries_the_request_license_also_once_approved() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&known_hints(), "wp-rocket", &[]).expect("ok");
+    let plain = BuildPackageRequest::new("wp-rocket", "pr:7");
+    assert_eq!(plain.license, None);
+    assert_eq!(build_request(&plain, &selection, dir).license, None);
+
+    let asked = plain.license(Some(reseller()));
+    let approved = asked.clone().fork_approval(ForkApproval::Any);
+    for request in [&asked, &approved] {
+        let built = build_request(request, &selection, dir);
+        assert_eq!(built.license, Some(reseller()));
+    }
+    // `None` clears one set before.
+    let cleared = approved.license(None);
+    assert_eq!(build_request(&cleared, &selection, dir).license, None);
+}
+
+#[test]
+fn neither_requests_nor_their_log_line_show_a_key_or_an_email() {
+    let build = BuildPackageRequest::new("wp-rocket", "pr:7").license(Some(reseller()));
+    let install = InstallBuildRequest::new(build.clone(), Targets::new());
+    for text in [
+        build.log_line(),
+        format!("{build:?}"),
+        format!("{install:#?}"),
+    ] {
+        assert!(text.contains("reseller"), "control: {text}");
+        assert_no_secret(&text);
+    }
+}
+
+#[test]
+fn the_log_line_names_a_license_only_when_set() {
+    let base = "build: project wp-rocket ref 'pr:7' variants - version - no-cache no";
+    let plain = BuildPackageRequest::new("wp-rocket", "pr:7");
+    assert_eq!(plain.log_line(), base);
+    let licensed = plain.license(Some(reseller()));
+    assert_eq!(licensed.log_line(), format!("{base} license 'reseller'"));
+    // After every other suffix, the limits included.
+    let full = licensed
+        .fork_approval(ForkApproval::Any)
+        .local(Some(LocalSource::new("/r")))
+        .from_repo(Some(GitHubRepo::parse("o/r").unwrap()))
+        .limits(limits(minutes(120), None));
+    assert_eq!(
+        full.log_line(),
+        format!(
+            "{base} approval any local '/r' repo 'o/r' build-timeout 2 h \
+             build-step-timeout none license 'reseller'"
+        )
     );
 }
 
@@ -1676,6 +1748,97 @@ async fn install_build_refuses_a_zero_limit_before_any_site() {
             "{error}"
         );
         assert_eq!(error_code(&error), "invalid_input");
+    }
+}
+
+#[tokio::test]
+async fn install_build_refuses_a_license_the_project_does_not_take_before_any_site() {
+    let dir = tempfile::tempdir().expect("dir");
+    let apvm = apvm(dir.path());
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    // Its site is unknown: `Error::Sites` means that the planner ran.
+    let install = async |project: &str| {
+        let build = BuildPackageRequest::new(project, "branch:develop").license(Some(reseller()));
+        let request = InstallBuildRequest::new(build, Targets::new().with_sites(["shop"]));
+        apvm.install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+            .await
+            .expect_err("no such site")
+    };
+    // `backwpup` needs variants too, but giving them would not help.
+    for project in ["imagify", "backwpup"] {
+        let error = install(project).await;
+        assert!(
+            matches!(
+                &error,
+                Error::License(LicenseError::NotSupported { project: named }) if named == project
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error_code(&error), "invalid_input");
+        assert_no_secret(&format!("{error} {error:?}"));
+    }
+    let error = install("nope").await;
+    assert!(matches!(error, Error::ProjectNotFound(_)), "{error:?}");
+    let error = install("wp-rocket").await;
+    assert!(matches!(error, Error::Sites(_)), "control: {error:?}");
+}
+
+#[test]
+fn a_license_is_checked_and_without_one_nothing_is() {
+    let registry = ProjectRegistry::with_known_projects();
+    let temp = std::env::temp_dir();
+    let elsewhere = temp.join("apvm-cache-that-does-not-exist");
+    let request = |project: &str| BuildPackageRequest::new(project, "develop");
+    let licensed = |project: &str| request(project).license(Some(reseller()));
+
+    // Each would be refused with a license.
+    for project in ["wp-rocket", "imagify", "nope"] {
+        let checked = request(project).check_license(&registry, &temp);
+        assert!(checked.is_ok(), "{project}: {checked:?}");
+    }
+    let fine = licensed("wp-rocket").check_license(&registry, &elsewhere);
+    assert!(fine.is_ok(), "{fine:?}");
+    let refused = |project: &str, cache: &Path| {
+        let error = licensed(project).check_license(&registry, cache);
+        let error = error.expect_err(project);
+        assert_eq!(error_code(&error), "invalid_input", "{error:?}");
+        assert_no_secret(&format!("{error} {error:?}"));
+        error
+    };
+    let error = refused("imagify", &elsewhere);
+    assert!(matches!(error, Error::License(_)), "{error:?}");
+    let error = refused("nope", &elsewhere);
+    assert!(matches!(error, Error::ProjectNotFound(_)), "{error:?}");
+    let error = refused("wp-rocket", &temp);
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_licensed_package_in_the_cache_is_refused_before_any_site_or_build() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut apvm = apvm(dir.path());
+    // Set afterwards: a cache in the shared directory must not be made.
+    apvm.config.cache_dir = std::env::temp_dir();
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    let build = rocket_request().build.license(Some(reseller()));
+    let request = InstallBuildRequest::new(build.clone(), Targets::new().with_sites(["shop"]));
+    // Its site is unknown: `Error::Sites` would mean that the planner ran.
+    let installed = apvm
+        .install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+        .await
+        .expect_err("in the cache");
+    let built = apvm.build_package(build, &NullReporter).await;
+    for error in [installed, built.expect_err("in the cache")] {
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+        assert!(error.to_string().contains("APVM_CACHE_DIR"), "{error}");
     }
 }
 

@@ -35,24 +35,24 @@ use crate::license::{License, LicenseError};
 use crate::process::test_support::{during, lines, lines_written, must_end, runtime};
 use crate::projects::ProjectRegistry;
 
-const KEY: &str = "fakekey1";
+pub(super) const KEY: &str = "fakekey1";
 const OTHER_KEY: &str = "fakekey2";
-const EMAIL: &str = "qa@example.test";
+pub(super) const EMAIL: &str = "qa@example.test";
 
 /// What a build delivers without a license, and with that named `reseller`.
 const PLAIN: &str = "plugin.zip";
-const LICENSED: &str = "plugin-licensed-reseller.zip";
+pub(super) const LICENSED: &str = "plugin-licensed-reseller.zip";
 
 /// The license's file in the zip.
 const ENTRY: &str = "wp-rocket/licence-data.php";
 
 /// The license `reseller`, with [`KEY`].
-fn reseller() -> License {
+pub(super) fn reseller() -> License {
     License::new("reseller", EMAIL, KEY).unwrap()
 }
 
 /// The files of the stand-in for WP Rocket.
-const FILES: [(&str, &str); 3] = [
+pub(super) const FILES: [(&str, &str); 3] = [
     (
         "wp-rocket/wp-rocket.php",
         "<?php\n/* Plugin Name: WP Rocket */\n",
@@ -62,7 +62,7 @@ const FILES: [(&str, &str); 3] = [
 ];
 
 /// A zip of `files`.
-fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, content) in files {
         zip.start_file(*name, SimpleFileOptions::default()).unwrap();
@@ -86,7 +86,7 @@ fn unzipped(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 /// Whether `bytes` hold `needle`, also inside a zip, or a zip in it.
-fn holds(bytes: &[u8], needle: &str) -> bool {
+pub(super) fn holds(bytes: &[u8], needle: &str) -> bool {
     let needle_bytes = needle.as_bytes();
     bytes.windows(needle.len()).any(|part| part == needle_bytes)
         || unzipped(bytes).is_some_and(|files| {
@@ -97,7 +97,7 @@ fn holds(bytes: &[u8], needle: &str) -> bool {
 
 /// The files under `dir` that hold `needle` ([`holds`]); one that goes
 /// meanwhile is skipped.
-fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+pub(super) fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -111,7 +111,7 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
 }
 
 /// The sorted names in the folder `dir`.
-fn names_in(dir: &Path) -> Vec<String> {
+pub(super) fn names_in(dir: &Path) -> Vec<String> {
     let entries = std::fs::read_dir(dir).unwrap();
     let mut names: Vec<_> = entries
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -122,18 +122,18 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 /// The project `test`, which takes a license, its cache, and an output
 /// directory.
-struct Lab {
-    fixture: Fixture,
+pub(super) struct Lab {
+    pub(super) fixture: Fixture,
     out: TempDir,
     /// The zip builds deliver, and files their scripts read and write.
-    marks: TempDir,
+    pub(super) marks: TempDir,
 }
 
 /// The file in [`Lab::marks`] with a line for each run of the builder.
 const RUNS: &str = "runs";
 
 /// While this file is in [`Lab::marks`], builds stall in their build step.
-const STALL: &str = "stall";
+pub(super) const STALL: &str = "stall";
 
 impl Lab {
     /// One that builds the stand-in for WP Rocket.
@@ -144,7 +144,7 @@ impl Lab {
     /// One whose builds make a zip of these `bytes`. Their script leaves its
     /// environment in the workspace. A stall fails after some 2 minutes, so
     /// that it does not outlive a killed test run.
-    fn packaging(bytes: &[u8]) -> Self {
+    pub(super) fn packaging(bytes: &[u8]) -> Self {
         let marks = TempDir::new().unwrap();
         let zip = marks.path().join("source.zip");
         std::fs::write(&zip, bytes).unwrap();
@@ -157,6 +157,7 @@ impl Lab {
             ),
             plugin_zip: Some(zip),
             license_file: true,
+            slug: Some("wp-rocket"),
             ..SourceBuilder::default()
         };
         Self {
@@ -178,7 +179,7 @@ impl Lab {
     }
 
     /// GitHub, with the fork PR 7 and the repository `other/repo`.
-    fn github(&self) -> GitHubClient {
+    pub(super) fn github(&self) -> GitHubClient {
         let head = set_pull_head(self.fixture.origin.path(), 7, "pr work");
         let pr = pr_json("test/repo", "jay/fork", &head);
         let other = repo_json("other/repo", false, "main");

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags};
-use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionread};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Action, LocalModes, tcflow, tcgetattr};
 
@@ -91,6 +91,35 @@ impl Terminal {
             master.write_all(&typed).expect("typed");
         });
         self
+    }
+
+    /// Type `typed` now.
+    pub fn type_now(&self, typed: &[u8]) {
+        (&self.master).write_all(typed).expect("typed");
+    }
+
+    /// The side a program gets, as its stdin, stdout or stderr.
+    pub fn slave(&self) -> Stdio {
+        self.slave.try_clone().expect("the terminal").into()
+    }
+
+    /// What is shown next, or `None` when nothing is within the limit. Not
+    /// for a terminal that shows characters of several bytes.
+    pub fn shown_next(&self) -> Option<String> {
+        let more = self.shown.recv_timeout(self.limit).ok()?;
+        Some(lossy(&more))
+    }
+
+    /// The terminal's mode, to compare: whether it shows what is typed, and
+    /// what each key does.
+    pub fn mode(&self) -> String {
+        format!("{:?}", tcgetattr(&self.slave).expect("the terminal's mode"))
+    }
+
+    /// How many bytes were typed that no program has read, up to the last
+    /// whole line.
+    pub fn unread(&self) -> u64 {
+        ioctl_fionread(&self.slave).expect("the terminal's input")
     }
 
     /// This terminal, but nothing waits longer than `limit`.

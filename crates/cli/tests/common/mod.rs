@@ -24,6 +24,7 @@
 #![allow(dead_code)]
 
 pub mod rocket;
+pub mod shell;
 pub mod terminal;
 
 use std::ffi::OsStr;

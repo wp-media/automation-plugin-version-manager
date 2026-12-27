@@ -218,7 +218,8 @@ fn ensure_free(store: &LicenseStore, name: &str) -> Result<(), LicenseError> {
     Ok(())
 }
 
-/// `license remove`: find the license, confirm (unless `-y`), remove it.
+/// `license remove`: find the license, confirm (unless `-y`), remove it. Once
+/// confirmed, only the license that was asked about.
 ///
 /// # Arguments
 ///
@@ -228,8 +229,8 @@ fn ensure_free(store: &LicenseStore, name: &str) -> Result<(), LicenseError> {
 ///
 /// # Errors
 ///
-/// An unknown name (not repeated), those of [`confirm_change`], and the
-/// store's.
+/// An unknown name (not repeated), those of [`confirm_change`],
+/// [`Failure::Changed`] when it changed during the question, and the store's.
 fn remove(
     store: &LicenseStore,
     args: &RemoveArgs,
@@ -248,10 +249,18 @@ fn remove(
     if !confirm_change(console, args.yes, &question, refusal)? {
         return Ok(Outcome::Declined);
     }
-    store
-        .remove(license.name())
-        .map(Outcome::Removed)
-        .map_err(failure)
+    if args.yes {
+        let removed = store.remove(license.name()).map_err(failure)?;
+        return Ok(Outcome::Removed(removed));
+    }
+    if !store.remove_unchanged(&license).map_err(failure)? {
+        return Err(Failure::Changed(format!(
+            "license '{}' changed while you were confirming; nothing was removed: \
+             run the command again",
+            license.name()
+        )));
+    }
+    Ok(Outcome::Removed(license))
 }
 
 /// A license as a sentence names it: `'reseller' (qa@example.test)`.
