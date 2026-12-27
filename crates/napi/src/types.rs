@@ -800,7 +800,8 @@ impl JsBuildEvent {
 ///
 /// The build commands run with the PHP of this system. Built with a newer one
 /// than the lowest the plugin supports, the zip may fail on sites with an older
-/// PHP. Nothing here tells so (the CLI does).
+/// PHP, unless the plugin's `composer.json` pins that lowest one
+/// (`config.platform.php`). Nothing here tells so (the CLI does).
 ///
 /// # TypeScript
 ///

@@ -32,8 +32,8 @@ mod runner;
 pub(crate) mod stand_ins;
 
 pub use context::BuildContext;
-pub(crate) use php::lowest_php;
 pub use php::{PhpDiffers, PhpVersion};
+pub(crate) use php::{lowest_php, pinned_php};
 pub use progress::{
     BuildEvent, BuildPhase, BuildStep, ClosureReporter, NullReporter, ProgressReporter, SystemBuild,
 };

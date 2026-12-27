@@ -199,7 +199,7 @@ const output = await apvm.build(
 
 #### The system's PHP
 
-The build commands run with the PHP of this system, and Composer picks libraries for it: built with a newer PHP than the plugin's lowest one (`Requires PHP` of its main file), the zip may fail on sites with an older PHP. The CLI warns of it; here no event, result or error does. To compare them, read `composer --version`, which prints its PHP since Composer 2.7.
+The build commands run with the PHP of this system, and Composer picks libraries for it: built with a newer PHP than the plugin's lowest one (`Requires PHP` of its main file), the zip may fail on sites with an older PHP. Not if its `composer.json` names the lowest one in `config.platform.php`, as BackWPup's does: Composer then picks for that. The CLI warns of it; here no event, result or error does. To compare them, read `composer --version`, which prints its PHP since Composer 2.7.
 
 #### Time limits
 

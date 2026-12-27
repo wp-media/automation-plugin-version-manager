@@ -142,7 +142,7 @@ The key is absent when there are none.
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
-| `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip. Not when nothing was built |
+| `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
 | `default_license_not_used` | `build`, `wp install` | a default license is set, but not used: never with `--json`, nor for installs. The zip has no license; `--license <NAME>` puts one into it, `--no-license` silences this |
 | `default_license_unusable` | `license add`, `edit`, `list`, `show`, `remove` | the default license can't be used, and why; or this change dropped one that was not stored any more |

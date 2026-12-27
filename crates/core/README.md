@@ -276,7 +276,7 @@ Built-in implementations:
 - **`ClosureReporter`** — wraps an `Fn(&BuildEvent)` closure (used by CLI)
 - **`NullReporter`** — discards all events (used in tests)
 
-`BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure. `SystemBuild` holds facts about a build on this system, for the consumer to word: `php: Some(PhpDiffers { used, lowest })` when it runs with another PHP than the plugin's lowest one (`Requires PHP` of `Builder::main_file` in the checkout). It comes at most once, right before the first command, and only for a request with `check_php(true)` (default `false`: no process is started for it).
+`BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure. `SystemBuild` holds facts about a build on this system, for the consumer to word: `php: Some(PhpDiffers { used, lowest, pinned })` when it runs with another PHP than the plugin's lowest one (`Requires PHP` of `Builder::main_file` in the checkout). `pinned` is the PHP Composer picks libraries for instead of `used`: `config.platform.php` of the plugin's `composer.json`. A newer `used` is not reported when `pinned` is not above `lowest`. It comes at most once, right before the first command, and only for a request with `check_php(true)` (default `false`: no process is started for it).
 
 `BuildPhase` names the phases of the [pipeline](#build-pipeline). It is `#[non_exhaustive]`: a `match` in another crate needs a `_` arm, and `BuildPhase::ALL` lists every phase, to test that none is forgotten.
 

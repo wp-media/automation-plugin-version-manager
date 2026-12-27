@@ -361,12 +361,16 @@ log):
 ```text
 ⚠ This system builds with PHP 8.3, and wp-rocket supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one.
 ⚠ This system builds with PHP 7.4, but wp-rocket needs PHP 8.0 or later at this commit: the build may fail, or the zip may lack what it needs.
+⚠ wp-rocket supports PHP 7.4 or later, but its composer.json makes Composer pick libraries for PHP 8.2: the plugin may fail on sites with an older one.
 ```
 
-Never for the cache, a release download, a plugin without that header, or when
-neither `composer --version` nor `php --version` tells its PHP within 10 s. The
-zip *may* need the newer PHP: check it on a site with the lowest one, or build with
-that PHP.
+The third is for a plugin whose `composer.json` names a PHP above its lowest one for
+Composer to pick libraries for (`config.platform.php`); building with an older PHP
+does not help then. One that names its lowest PHP or an older one (BackWPup) gets no
+warning about a newer PHP. Never for the cache, a release download, a plugin without
+that header, or when neither `composer --version` nor `php --version` tells its PHP within 10 s. The
+zip *may* need the newer PHP: check it on a site with the lowest one, or (first text)
+build with that PHP.
 
 **Git reference formats are extensive** — see
 [references/git-refs.md](references/git-refs.md) for the full guide
@@ -1050,8 +1054,8 @@ identity (see the probe under `apvm site`). Full reference:
   starts (stdin and stderr terminals; stderr with `--json`), before any
   site is locked; `--trust-fork` builds it unasked; `-y` never approves
   it; declined / no terminal / moved since the yes: `not_approved`,
-  nothing changed; a yes logs `build approved: commit <sha7>`. Another PHP than the
-  plugin's lowest one is warned of as in `apvm build` and logged (`advice: …`).
+  nothing changed; a yes logs `build approved: commit <sha7>`. The system's PHP is
+  warned of as in `apvm build` and logged (`advice: …`).
   `--repo <DIR> [--uncommitted]` (needs `<PLUGIN>`) builds from a local
   clone as `apvm build --repo` does: opened first (relative to the CWD,
   its root used), so a path that is no repository is `invalid_input`

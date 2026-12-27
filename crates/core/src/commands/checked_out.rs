@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
 use crate::build::progress::{BuildEvent, ProgressReporter, SystemBuild};
-use crate::build::{BuildRunner, PhpDiffers, ProducedArtifact, lowest_php};
+use crate::build::{BuildRunner, PhpDiffers, ProducedArtifact, lowest_php, pinned_php};
 use crate::commands::trust;
 use crate::error::{Error, Result};
 use crate::git::BuildWorkspace;
@@ -108,8 +108,9 @@ pub(crate) async fn build_checked_out(
 }
 
 /// Report a [`BuildEvent::SystemBuild`] when the PHP of this system is not the
-/// lowest one the plugin supports at the commit checked out. Nothing is asked
-/// when the plugin names none, and nothing here fails the build.
+/// lowest one the plugin supports at the commit checked out, unless that does
+/// not matter ([`PhpDiffers::between`]). Nothing is asked when the plugin names
+/// none, and nothing here fails the build.
 ///
 /// # Arguments
 ///
@@ -121,11 +122,15 @@ async fn tell_system(
     runner: &BuildRunner<'_>,
     reporter: &dyn ProgressReporter,
 ) {
-    let Some(lowest) = lowest_php(spec.builder, &spec.workspace.repo_path()) else {
+    let checkout = spec.workspace.repo_path();
+    let Some(lowest) = lowest_php(spec.builder, &checkout) else {
         return;
     };
-    let used = runner.used_php().await;
-    if let Some(differs) = used.and_then(|used| PhpDiffers::between(used, lowest)) {
+    let Some(used) = runner.used_php().await else {
+        return;
+    };
+    let pinned = pinned_php(spec.builder, &checkout);
+    if let Some(differs) = PhpDiffers::between(used, lowest, pinned) {
         reporter.report(&BuildEvent::SystemBuild(SystemBuild { php: Some(differs) }));
     }
 }
@@ -600,7 +605,7 @@ mod tests {
 
             built.unwrap();
             let php = |major, minor| PhpVersion { major, minor };
-            let differs = PhpDiffers::between(php(8, 3), php(8, 0));
+            let differs = PhpDiffers::between(php(8, 3), php(8, 0), None);
             assert!(differs.is_some());
             assert_eq!(*told.lock().unwrap(), [differs]);
             assert_eq!(tools.runs("composer").len(), 1);

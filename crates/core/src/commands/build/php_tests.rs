@@ -13,7 +13,7 @@ use crate::build::progress::{BuildEvent, BuildPhase, ClosureReporter, SystemBuil
 use crate::build::stand_ins::{StandIns, in_child};
 use crate::build::{ArtifactOrigin, PhpDiffers, PhpVersion};
 use crate::error::Result;
-use crate::git::testutil::commit_change;
+use crate::git::testutil::{commit_change, git_stdout};
 use crate::process::test_support;
 
 /// The plugin's main file, with `header` among its headers.
@@ -92,12 +92,12 @@ fn told(events: &[BuildEvent]) -> Vec<SystemBuild> {
 fn instead_of_7_4(used: (u32, u32)) -> [SystemBuild; 1] {
     let php = |(major, minor)| PhpVersion { major, minor };
     [SystemBuild {
-        php: PhpDiffers::between(php(used), php((7, 4))),
+        php: PhpDiffers::between(php(used), php((7, 4)), None),
     }]
 }
 
 /// Where the one artifact of a build came from.
-fn origin(output: Result<BuildOutput>) -> ArtifactOrigin {
+fn origin_of(output: Result<BuildOutput>) -> ArtifactOrigin {
     let artifacts = output.unwrap().result.artifacts;
     assert_eq!(artifacts.len(), 1, "{artifacts:?}");
     artifacts[0].origin
@@ -114,7 +114,7 @@ fn a_build_tells_it_once_and_what_the_cache_or_a_release_has_never() {
         let main = || build("branch:main", &out);
 
         let (output, events) = run(&fixture, main(), false);
-        assert_eq!(origin(output), ArtifactOrigin::Built);
+        assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert_eq!(told(&events), differs);
         assert_eq!(tools.runs("composer").len(), 1);
 
@@ -128,14 +128,46 @@ fn a_build_tells_it_once_and_what_the_cache_or_a_release_has_never() {
             (build("release:v1.0.0", &out), false, "a release"),
         ] {
             let (output, events) = run(&fixture, request, is_warm);
-            assert_eq!(origin(output), ArtifactOrigin::Cache, "{what}");
+            assert_eq!(origin_of(output), ArtifactOrigin::Cache, "{what}");
             assert!(told(&events).is_empty(), "{what}");
             assert!(tools.runs("composer").is_empty(), "{what}: asked");
         }
 
         let (output, events) = run(&fixture, main().no_cache(true), false);
-        assert_eq!(origin(output), ArtifactOrigin::Built);
+        assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert_eq!(told(&events), differs, "built again, told again");
+    });
+}
+
+#[test]
+fn a_newer_php_is_told_only_if_composer_picks_for_a_newer_one() {
+    let name = "a_newer_php_is_told_only_if_composer_picks_for_a_newer_one";
+    in_child(module_path!(), name, |tools| {
+        let out = TempDir::new().unwrap();
+        for (used, pin, expected) in [
+            ("8.3.38", "7.4", None),
+            ("8.3.38", "8.1", Some(((8, 3), Some((8, 1))))),
+            ("5.6.40", "7.4", Some(((5, 6), Some((7, 4))))),
+        ] {
+            tools.composer_with_php(used);
+            let fixture = fixture(FROM_7_4);
+            let origin = fixture.origin.path();
+            let json = format!(r#"{{"config":{{"platform":{{"php":"{pin}"}}}}}}"#);
+            std::fs::write(origin.join("composer.json"), json).unwrap();
+            git_stdout(origin, &["add", "composer.json"]);
+            commit_change(origin, &main_file(FROM_7_4), "2025-03-01T10:00:00");
+
+            let (output, events) = run(&fixture, build("branch:main", &out), false);
+
+            assert_eq!(origin_of(output), ArtifactOrigin::Built);
+            let php = |(major, minor)| PhpVersion { major, minor };
+            let expected = expected.map(|(used, pinned)| SystemBuild {
+                php: PhpDiffers::between(php(used), php((7, 4)), pinned.map(php)),
+            });
+            assert_eq!(told(&events), Vec::from_iter(expected), "{used} {pin}");
+            // No process is started in the checkout for it.
+            assert_eq!(tools.runs("composer").len(), 1);
+        }
     });
 }
 
@@ -146,7 +178,7 @@ fn a_warm_that_builds_tells_it_too() {
         tools.composer_with_php("5.6.40");
         let warm = WarmRequest::new("test", "branch:main").check_php(true);
         let (output, events) = run(&fixture(FROM_7_4), warm.into_build_request(), true);
-        assert_eq!(origin(output), ArtifactOrigin::Built);
+        assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert_eq!(told(&events), instead_of_7_4((5, 6)));
     });
 }
@@ -166,7 +198,7 @@ fn a_build_nobody_asked_about_its_php_starts_no_process_for_it() {
             (" * Requires PHP: >=7.4\n", build("branch:main", &out)),
         ] {
             let (output, events) = run(&fixture(header), request, false);
-            assert_eq!(origin(output), ArtifactOrigin::Built);
+            assert_eq!(origin_of(output), ArtifactOrigin::Built);
             assert!(told(&events).is_empty(), "{header:?}");
             for tool in ["composer", "php"] {
                 assert!(tools.runs(tool).is_empty(), "{header:?}: {tool}");
@@ -183,13 +215,13 @@ fn nothing_is_told_of_the_lowest_php_or_an_unknown_one_and_the_build_goes_on() {
         tools.composer_with_php("7.4.3");
         let patch = fixture(" * Requires PHP: 7.4.33\n");
         let (output, events) = run(&patch, build("branch:main", &out), false);
-        assert_eq!(origin(output), ArtifactOrigin::Built);
+        assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert!(told(&events).is_empty(), "only another patch version");
         assert_eq!(tools.runs("composer").len(), 1, "asked");
 
         tools.put("composer", "exit 1");
         let (output, events) = run(&fixture(FROM_7_4), build("branch:main", &out), false);
-        assert_eq!(origin(output), ArtifactOrigin::Built);
+        assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert!(told(&events).is_empty(), "a broken composer");
         assert_eq!(tools.runs("composer").len(), 1, "asked");
     });
