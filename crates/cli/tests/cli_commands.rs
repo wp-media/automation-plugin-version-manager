@@ -903,10 +903,10 @@ fn installs_help_says_what_limits_its_build_and_how_to_change_it() {
          and so is opening the `--repo` clone before it.",
         "Waiting for an identical build counts: at most a quarter of --build-timeout, or \
          --build-step-timeout if shorter (15 min by default).",
-        "--build-timeout <SECS> With `<PLUGIN>`: stop the build",
+        "--build-timeout <SECS> With <PLUGIN>: stop the build",
         "Limits the build only, not the work on the sites",
         "[default: 3600]",
-        "--build-step-timeout <SECS> With `<PLUGIN>`: stop the build",
+        "--build-step-timeout <SECS> With <PLUGIN>: stop the build",
         "[default: 1800]",
     ] {
         assert!(help.contains(part), "{help}");

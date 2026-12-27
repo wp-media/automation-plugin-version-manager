@@ -1455,7 +1455,7 @@ PLUGINS group): the zips', then the build's.
   terminal: `PR #N is from a fork; re-run with --trust-fork to build it`;
   both `not_approved`, exit 1, nothing changed, the run log ending
   `failed: not_approved: …`. A yes adds `build approved: commit <sha7>`
-  to the run log (the `build:` line ends ` approval any` with
+  to the run log (the `build:` line has ` approval any` with
   `--trust-fork`).
   **Local clones (`--repo <DIR> [--uncommitted]`, need `<PLUGIN>`):**
   `apvm build --repo`'s meaning ([refs](git-refs.md#local-repository-refs---repo)):
@@ -1472,7 +1472,7 @@ PLUGINS group): the zips', then the build's.
   uncommitted changes]; built after confirmation; not cached)` (the root
   escaped); `Reference:` and `Build complete:` end
   ` (local: …)`, `Source: not cached (local build)`; the run log's
-  `build:` line ends ` local '<root>'[ +uncommitted]`. An untrusted clone
+  `build:` line has ` local '<root>'[ +uncommitted]`. An untrusted clone
   asks as a fork PR does (`⚠  <root> is not a repository of <owner> on
   github.com …`; no terminal: `Local repository '<root>' <reason>;
   re-run with --trust-fork to build it`; declined: `… was not approved;
@@ -1487,7 +1487,7 @@ PLUGINS group): the zips', then the build's.
   wp-rocket · PR #3 (repo: <o/r>; built after confirmation; not cached)`;
   `Reference:` ends ` (repo: <o/r as typed>)`, `Build complete:` ` (repo:
   <canonical>)`, `Source: not cached (other repository)`; the run log's
-  `build:` line ends ` repo '<o/r>'`. A repository of the registry
+  `build:` line has ` repo '<o/r>'`. A repository of the registry
   owner is trusted; another owner's asks as a fork PR does (`⚠  This
   build uses code from <o/r>, not from <registry>.` …; no terminal:
   `Repository <o/r> is not <registry>'s own code; re-run with

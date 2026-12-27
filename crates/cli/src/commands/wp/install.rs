@@ -126,30 +126,24 @@ pub struct InstallArgs {
     /// `--from-repo` (need `<PLUGIN>`)
     #[command(flatten)]
     origin: OriginArgs,
-    /// With `<PLUGIN>`: stop the build when it takes longer than this in
-    /// all, in seconds (at most 86400: 24 h)
-    ///
-    /// Limits the build only, not the work on the sites; starts anew once you
-    /// approve untrusted code. Waiting for another build of the same artifacts
-    /// counts: at most a quarter of this time, or --build-step-timeout if
-    /// shorter (15 min by default). Opening the --repo clone comes before the
-    /// build and is stopped when it alone takes this long.
+    /// `--build-timeout`: the longest the build may take in all, in seconds
+    /// (needs `<PLUGIN>`)
     #[arg(
         long,
+        help = BUILD_TIMEOUT_HELP,
+        long_help = BUILD_TIMEOUT_LONG_HELP,
         value_name = "SECS",
         requires = "plugin",
         value_parser = limit_parser,
         default_value_t = BuildLimits::DEFAULT_BUILD.as_secs()
     )]
     build_timeout: u64,
-    /// With `<PLUGIN>`: stop the build when one of its steps takes longer
-    /// than this, in seconds (at most 86400: 24 h)
-    ///
-    /// The steps of `apvm build --step-timeout`, opening the --repo clone
-    /// included. --build-timeout still ends the whole build: raise both for a
-    /// step that needs longer than that.
+    /// `--build-step-timeout`: the longest one step of the build may take, in
+    /// seconds (needs `<PLUGIN>`)
     #[arg(
         long,
+        help = BUILD_STEP_TIMEOUT_HELP,
+        long_help = BUILD_STEP_TIMEOUT_LONG_HELP,
         value_name = "SECS",
         requires = "plugin",
         value_parser = limit_parser,
@@ -255,6 +249,30 @@ const FROM_REPO_LONG_HELP: &str = "With <PLUGIN>: build from another GitHub repo
      (invalid_input). A repository of the registry repository's owner is trusted; another \
      owner's asks first once the plan is confirmed (see --trust-fork). A private one needs a \
      token that can read it. Conflicts with --repo.";
+
+/// `--build-timeout`'s help (a constant, as rustdoc takes a bare `<PLUGIN>`
+/// in a doc comment for an HTML tag).
+const BUILD_TIMEOUT_HELP: &str = "With <PLUGIN>: stop the build when it takes longer than this \
+     in all, in seconds (at most 86400: 24 h)";
+
+/// `--build-timeout`'s long help.
+const BUILD_TIMEOUT_LONG_HELP: &str = "With <PLUGIN>: stop the build when it takes longer than \
+     this in all, in seconds (at most 86400: 24 h)\n\n\
+     Limits the build only, not the work on the sites; starts anew once you approve untrusted \
+     code. Waiting for another build of the same artifacts counts: at most a quarter of this \
+     time, or --build-step-timeout if shorter (15 min by default). Opening the --repo clone \
+     comes before the build and is stopped when it alone takes this long.";
+
+/// `--build-step-timeout`'s help.
+const BUILD_STEP_TIMEOUT_HELP: &str = "With <PLUGIN>: stop the build when one of its steps takes \
+     longer than this, in seconds (at most 86400: 24 h)";
+
+/// `--build-step-timeout`'s long help.
+const BUILD_STEP_TIMEOUT_LONG_HELP: &str = "With <PLUGIN>: stop the build when one of its steps \
+     takes longer than this, in seconds (at most 86400: 24 h)\n\n\
+     The steps of `apvm build --step-timeout`, opening the --repo clone included. \
+     --build-timeout still ends the whole build: raise both for a step that needs longer than \
+     that.";
 
 /// `--variants`' help in `wp install` (`apvm build`'s defaults to the
 /// builder's variants; an install never chooses silently, plan §6.9).

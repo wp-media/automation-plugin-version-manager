@@ -841,8 +841,8 @@ only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
 (`build_failed`; `build_timed_out` when it reached a [time
 limit](#time-limits): 1 h in all or 30 min per step, unless `--build-timeout` or
-`--build-step-timeout` says otherwise, each of which then ends the run log's
-`build:` line, e.g. ` build-timeout 2 h build-step-timeout 90 min`; `invalid_input` for a missing git reference or an
+`--build-step-timeout` says otherwise, each of which the run log's
+`build:` line then has, e.g. ` build-timeout 2 h build-step-timeout 90 min`; `invalid_input` for a missing git reference or an
 unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
 the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;
@@ -856,14 +856,14 @@ included); shown as `Source   wp-rocket · HEAD (local: /src/wp-rocket[, +
 uncommitted changes]; built after confirmation; not cached)`; an untrusted
 clone asks as a fork PR does (`not_approved` when refused); `--uncommitted`
 on a ref that is not `HEAD` is `invalid_input`; the run log's `build:` line
-ends ` local '<root>'[ +uncommitted]`;
+has ` local '<root>'[ +uncommitted]`;
 `--from-repo <OWNER/REPO>` (needs `<PLUGIN>`, conflicts with `--repo`) builds
 from another GitHub repository as `apvm build --from-repo` does, never cached:
 a `release:` ref is `invalid_input` before any site (`--dry-run` included);
 shown as `Source   wp-rocket · pr:3 (repo: <owner/repo>; built after
 confirmation; not cached)`; another owner's repository asks as a fork PR does
 (`not_approved` when refused); not found is `invalid_input`; the run log's
-`build:` line ends ` repo '<owner/repo>'`;
+`build:` line has ` repo '<owner/repo>'`;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;

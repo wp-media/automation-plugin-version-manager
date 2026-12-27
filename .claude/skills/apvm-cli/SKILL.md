@@ -897,7 +897,7 @@ identity (see the probe under `apvm site`). Full reference:
   limit: `--build-step-timeout <SECS>` per step, default 1800, and
   `--build-timeout <SECS>` in all, default 3600; both need `<PLUGIN>` and
   limit the build only, not the sites; an `advice:` line names the one to
-  raise; one that is not the default ends the run log's `build:` line, e.g.
+  raise; the run log's `build:` line has one that is not the default, e.g.
   ` build-step-timeout 90 min`), nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
   `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
@@ -915,14 +915,14 @@ identity (see the probe under `apvm site`). Full reference:
   changes]; built after confirmation; not cached)`; never cached
   (`--no-cache` accepted, redundant); an untrusted clone asks as a fork PR
   does (or `--trust-fork`); `--uncommitted` on a ref that is not `HEAD` is
-  `invalid_input`; the run log's `build:` line ends ` local '<root>'[
+  `invalid_input`; the run log's `build:` line has ` local '<root>'[
   +uncommitted]`. `--from-repo <OWNER/REPO>` (needs `<PLUGIN>`; conflicts
   with `--repo`) builds from another GitHub repository as `apvm build
   --from-repo` does: a `release:` ref is `invalid_input` before any site;
   shown as `Source   wp-rocket · PR #3 (repo: <o/r>; built after
   confirmation; not cached)`; another owner's repository asks as a fork
   PR does (or `--trust-fork`); not found: `invalid_input`; the run log's
-  `build:` line ends ` repo '<o/r>'`. A `--ver` the
+  `build:` line has ` repo '<o/r>'`. A `--ver` the
   build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
   max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves is swept by a later build after

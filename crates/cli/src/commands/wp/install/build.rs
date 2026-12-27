@@ -512,8 +512,8 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
 /// [`build_request`] with the approval a run starts with
 /// ([`approval::initial_approval`]: [`ForkApproval::Any`] under
 /// `--trust-fork`, else [`ForkApproval::Deny`]), so the run log's `build:`
-/// line ends ` approval any` with `--trust-fork` (plan S15), and the
-/// `--from-repo` repository (the line then ends ` repo '<owner/repo>'`).
+/// line has ` approval any` with `--trust-fork` (plan S15), and the
+/// `--from-repo` repository (the line then has ` repo '<owner/repo>'`).
 ///
 /// # Arguments
 ///
