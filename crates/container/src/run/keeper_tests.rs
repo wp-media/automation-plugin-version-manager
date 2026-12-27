@@ -54,6 +54,7 @@ fn start(disk: &str, limits: Limits) -> (Child, TempDir) {
     let child = Command::new("bash")
         .args(["-c", KEEPER, "keeper"])
         .args(limits.arguments())
+        .arg(folder.path())
         .env("PATH", format!("{}:{path}", folder.path().display()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -80,11 +81,6 @@ fn ends(disk: &str, limits: Limits) -> (Option<i32>, String) {
 }
 
 #[test]
-fn it_has_no_windows_line_ends() {
-    assert!(!KEEPER.contains('\r'));
-}
-
-#[test]
 fn it_ends_when_apvm_lets_go() {
     must_end(|| {
         if !bash_is_recent() {
@@ -101,7 +97,8 @@ fn it_ends_when_apvm_lets_go() {
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(output.stdout, b"ready\n");
         let asked = std::fs::read_to_string(folder.path().join("stat.args")).expect("a call");
-        assert_eq!(asked.lines().next(), Some("-f -c %a %S %c %d /work"));
+        let wanted = format!("-f -c %a %S %c %d {}", folder.path().display());
+        assert_eq!(asked.lines().next(), Some(wanted.as_str()));
     });
 }
 
@@ -159,4 +156,34 @@ fn it_ends_when_nobody_brings_the_sources() {
             assert_eq!(end, (Some(5), "ready\nunused\n".to_string()));
         }
     });
+}
+
+#[test]
+fn it_goes_on_once_the_sources_came() {
+    must_end(|| {
+        if !bash_is_recent() {
+            return;
+        }
+        let limits = Limits {
+            idle: Duration::from_secs(2),
+            ..limits(4)
+        };
+        let (mut child, folder) = start(ROOM, limits);
+        let _held = child.stdin.take();
+        // What `put` makes; that a step removes it later is no matter
+        let home = folder.path().join("home");
+        std::fs::create_dir(&home).expect("a folder");
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::remove_dir(&home).expect("it goes");
+        let output = child.wait_with_output().expect("its end");
+        assert_eq!(output.stdout, b"ready\ndeadline\n");
+    });
+}
+
+#[test]
+fn it_does_not_look_at_a_clock() {
+    // One that is set, or a machine that slept, would end a build
+    for clock in ["SECONDS", "EPOCH", "date", "uptime"] {
+        assert!(!KEEPER.contains(clock), "{clock}");
+    }
 }

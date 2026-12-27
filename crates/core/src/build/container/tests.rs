@@ -437,6 +437,7 @@ fn a_whole_build_runs_in_order_and_delivers_the_zip() {
                     "image ls",
                     "image ls",
                     "ps",
+                    "volume",
                     "run php7.4",
                     "put",
                     "step cat p.php > ../seen",
@@ -649,7 +650,10 @@ fn an_engine_that_hangs_at_the_end_does_not_fail_a_good_build() {
             let builder = Scripted::packing();
             let pids = setup.state.join("pids");
             let clock = async {
-                setup.docker.called(11).await; // `cat`, the last call before the end
+                // Copying the zip out: the last call before the end
+                while !setup.calls().iter().any(|call| call.starts_with("cat ")) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 lines_written(&pids, 1).await;
                 while !setup.told().contains(&"Build done".to_string()) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
