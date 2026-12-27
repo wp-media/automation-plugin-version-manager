@@ -27,6 +27,8 @@ pub mod plugins;
 pub mod progress;
 mod result;
 mod runner;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by container builds"))]
+mod sources;
 
 pub use context::BuildContext;
 pub use progress::{
