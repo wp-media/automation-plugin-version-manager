@@ -294,7 +294,7 @@ fn add(
     License::check_email(&email).map_err(failure)?;
     let key = input::key(args.key_stdin, input)?;
     let license = License::new(name, &email, &key).map_err(failure)?;
-    let default = Known::read(store);
+    let default = Known::read_to_change(store);
     let replaced = store.add(license.clone(), args.replace).map_err(failure)?;
     default.tell_after_change(store, console);
     Ok(Outcome::Saved { license, replaced })
@@ -368,7 +368,7 @@ fn remove(
 ) -> Result<Outcome, Failure> {
     let license = store.get(&args.name).map_err(failure)?;
     store.check_writable().map_err(failure)?;
-    let question = removal_question(&license, Known::read(store).is(&license));
+    let question = removal_question(&license, Known::read_to_change(store).is(&license));
     let refusal = || {
         format!(
             "not removing license '{}': it needs a confirmation, and stdin is not a terminal; \
@@ -380,7 +380,7 @@ fn remove(
         return Ok(Outcome::Declined);
     }
     // Again: it may have changed during the question.
-    let default = Known::read(store);
+    let default = Known::read_to_change(store);
     let license = remove_confirmed(store, license, args.yes)?;
     default.tell_after_change(store, console);
     let was_default = default.is(&license);

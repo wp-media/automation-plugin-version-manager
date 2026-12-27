@@ -56,7 +56,29 @@ impl LicenseStore {
     /// default's name, [`LicenseError::Io`] when either file, or its folder,
     /// cannot be read.
     pub fn default_license(&self) -> Result<Option<License>, LicenseError> {
-        self.default_license_with(&SystemAccess)
+        self.default_license_with(&SystemAccess, Purpose::Read)
+    }
+
+    /// [`default_license`](Self::default_license) as the next change of the
+    /// licenses will find it, for a front end that tells what a change does to
+    /// the default. Changes nothing itself.
+    ///
+    /// The two differ for root and a default's file of another user: root may
+    /// read that, but its changes of the licenses leave it alone.
+    ///
+    /// # Returns
+    ///
+    /// As [`default_license`](Self::default_license). A license returned here
+    /// is the default that a rename moves and a removal clears.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`default_license`](Self::default_license);
+    /// [`LicenseError::File`] also when either file is another user's. But for
+    /// `DefaultNotStored`, a change that still succeeds leaves the default's
+    /// file as it is.
+    pub fn default_license_to_change(&self) -> Result<Option<License>, LicenseError> {
+        self.default_license_with(&SystemAccess, Purpose::Change)
     }
 
     /// Whether something is at the default's path; `false` when that cannot be
@@ -77,7 +99,8 @@ impl LicenseStore {
     /// it is removed. Not so while its file cannot be used (open to others,
     /// say): changes of the licenses leave that alone, so the name in it counts
     /// again once the file is repaired and a license has that name. A front end
-    /// should tell when [`default_license`](Self::default_license) fails.
+    /// should tell when
+    /// [`default_license_to_change`](Self::default_license_to_change) fails.
     ///
     /// # Returns
     ///
@@ -110,19 +133,22 @@ impl LicenseStore {
         self.clear_default_with(&SystemAccess)
     }
 
-    /// [`default_license`](Self::default_license) with replaceable `access`.
+    /// [`default_license`](Self::default_license), or for `Change`
+    /// [`default_license_to_change`](Self::default_license_to_change), with
+    /// replaceable `access`.
     ///
     /// # Errors
     ///
-    /// Those of [`default_license`](Self::default_license).
+    /// Those of these two.
     pub(super) fn default_license_with(
         &self,
         access: &impl Access,
+        purpose: Purpose,
     ) -> Result<Option<License>, LicenseError> {
-        let Some(name) = self.default_name(access, Purpose::Read)? else {
+        let Some(name) = self.default_name(access, purpose)? else {
             return Ok(None);
         };
-        let mut licenses = self.list_with(access)?;
+        let mut licenses = self.load(access, purpose)?;
         match position(&licenses, &name) {
             Ok(index) => Ok(Some(licenses.swap_remove(index))),
             Err(LicenseError::NotFound { known }) => Err(LicenseError::DefaultNotStored { known }),

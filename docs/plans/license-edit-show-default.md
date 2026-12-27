@@ -238,7 +238,7 @@ The table of §2, in `cli/src/commands/build/default_license.rs` (`use_of`: the 
 
 The rows of §3 "Results", in `cli/src/commands/license/default.rs`: the command, `Known` (what the other `license` commands know and tell about the default) and `WHERE_IT_COUNTS` (paragraph E; a test holds the help of `license default` to the same words). For later changes:
 
-- `Known::read` comes right before a change (`remove`: once more for its question). `is()` gives the three-valued `default`/`was_default`; `tell()` is T3, `tell_after_change()` T3b, or T3 for a file that was left alone. A command that fails or is declined tells neither.
+- `Known::read_to_change` (core's `default_license_to_change`) comes right before a change and after any question (`remove`: once more for its question). `Known::read` is for commands that only look: root may read another user's default file, but its changes leave that alone. `is()` gives the three-valued `default`/`was_default`; `tell()` is T3, `tell_after_change()` T3b, or T3 for a file that was left alone. A command that fails or is declined tells neither.
 - T3b is left out when a default exists after the change: another apvm was in the middle of renaming it.
 - A new `license` command that changes something calls both; one that only looks calls `tell()`.
 - E stands after an empty line in the text.

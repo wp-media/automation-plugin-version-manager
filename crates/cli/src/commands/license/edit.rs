@@ -73,7 +73,7 @@ pub fn edit(
     }
     let license = with_changes(&old, args, input)?;
     let changed = changes(&old, &license);
-    let default = Known::read(store);
+    let default = Known::read_to_change(store);
     if changed.is_empty() {
         // The same values again: nothing to write.
         default.tell(console);

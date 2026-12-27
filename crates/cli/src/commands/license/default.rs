@@ -62,8 +62,8 @@ pub fn default(store: &LicenseStore, args: &DefaultArgs) -> Result<Outcome, Fail
     Ok(Outcome::DefaultSet { license, changed })
 }
 
-/// What a command knows about the default license. A change of the licenses
-/// reads it first, as the change may drop or move the default.
+/// What a command knows about the default license. A command that changes the
+/// licenses reads it right before that, as the change may drop or move it.
 pub enum Known {
     /// Its name, or that there is none.
     Certain(Option<String>),
@@ -76,10 +76,22 @@ pub enum Known {
 }
 
 impl Known {
-    /// What is known about the default of `store`, whose licenses are known to
-    /// be readable.
+    /// What is known about the default of `store`, for a command that only
+    /// looks. Its licenses are known to be readable.
     pub fn read(store: &LicenseStore) -> Self {
-        match store.default_license() {
+        Self::from_found(store.default_license())
+    }
+
+    /// [`read`](Self::read) for a command that changes the licenses: a file
+    /// that root could read, but whose default its change leaves alone, is
+    /// [`Unusable`](Self::Unusable).
+    pub fn read_to_change(store: &LicenseStore) -> Self {
+        Self::from_found(store.default_license_to_change())
+    }
+
+    /// What the store's answer means.
+    fn from_found(found: Result<Option<License>, LicenseError>) -> Self {
+        match found {
             Ok(license) => Self::Certain(license.map(|license| license.name().to_string())),
             Err(error @ LicenseError::DefaultNotStored { .. }) => Self::NotStored(error),
             Err(error) => Self::Unusable(error),
