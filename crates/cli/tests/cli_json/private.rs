@@ -1,5 +1,5 @@
-//! What no sample file may hold: GitHub tokens, license keys, and paths of the machine it
-//! was written on.
+//! What no sample file may hold: GitHub tokens, license keys, and paths of the
+//! machine it was written on.
 
 use std::path::Path;
 
