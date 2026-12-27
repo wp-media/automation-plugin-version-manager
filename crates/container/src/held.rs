@@ -14,10 +14,10 @@
 //! on for good (both seen in tests). So nothing stops it while it starts:
 //!
 //! - A start that is given up goes on in the background until the container
-//!   runs, and only then its stdin closes ([`undo`]): Docker under load can
-//!   miss an end of stdin that comes before the start, and the container then
-//!   never sees it.
-//! - A Ctrl-C does not reach it ([`shield_from_interrupt`]), and Node.js's
+//!   runs, and only then its stdin closes: Docker under load can miss an end
+//!   of stdin that comes before the start, and the container then never sees
+//!   it.
+//! - A Ctrl-C does not reach it (`shield_from_interrupt`), and Node.js's
 //!   `process.exit()` does not kill it (it is in no
 //!   [`ProcessScope`](apvm_process::ProcessScope)).
 //! - It outlives an apvm that ends meanwhile, and ends by itself. Two things
