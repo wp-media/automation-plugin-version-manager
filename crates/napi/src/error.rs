@@ -823,6 +823,10 @@ mod tests {
             apvm_core::Error::Config("bad".to_string()),
             apvm_core::LicenseError::InvalidKey.into(),
             apvm_core::LicenseError::NameHoldsKey.into(),
+            apvm_core::LicenseError::KeyTyped {
+                argument: "output".to_string(),
+            }
+            .into(),
             apvm_core::Error::ReleaseNotFound {
                 tag: "v9".to_string(),
                 repo: "wp-media/backwpup-pro".to_string(),

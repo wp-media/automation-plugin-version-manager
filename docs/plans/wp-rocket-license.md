@@ -71,7 +71,7 @@ Status: **planned** for **3.8.0** ([issue #1](https://github.com/wp-media/automa
 | D13 | **`apvm uninstall`** keeps `~/.apvm`, licenses included, as it keeps the token. Its text does not change | Removing the last license deletes `licenses.json` |
 | D14 | **Library:** the caller gives a `License` value; the core reads no default path. **napi takes a stored name only** | Same rule as config and inventory. One way in means one place where a key can come from |
 | D15 | **`--uncommitted` leaves out licensed zips:** untracked files, and files newly added to the index, whose name matches `*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder). A committed one is built as committed, with a warning if it changed. One that appears while the changes are read refuses the build. One warning per file. The rule is wider than apvm's own names, so a copy such as `… (1).zip` is caught too | §1, first trap. A name is all there is to go by; a file left out by mistake is told |
-| D16 | **An unknown license name is never repeated**, and refused arguments of `apvm license` are not quoted, on stderr either | It may be the key, typed in the wrong place |
+| D16 | **An unknown license name is never repeated**, and refused arguments of `apvm license` or next to `--license` are not quoted, on stderr either. **With `--license`, a value that contains any stored key** (ASCII case ignored) **is refused** before anything is done or shown (`LicenseStore::get_unless_typed`). Also when a branch such as `features/x` contains the key `features`: real keys look random, and the error names the way out (the commit, another folder). Compared as typed: a key in the working directory's path refuses nothing | It may be the key, typed in the wrong place |
 
 ## 3. Security: what this protects, and what not
 
@@ -442,7 +442,7 @@ Refusal hint for `Exists`: `pass --replace to replace it`. Declined, or changed 
   > Only for wp-rocket. The zip is named `…-licensed-<NAME>.zip` and holds your key: do not share it. The build is cached without the license.
 
   Add `"license"` to `warm_cache`'s `conflicts_with_all`.
-- `commands/license.rs`: `pub fn stored(name: &str, path: &Path) -> apvm_core::Result<License>`. `BuildArgs::run` calls it, then `registry.license_file(…)`, after the plugin is known and before `--repo` is opened and the header is printed. `execute` and `reply` get the licenses path from `main.rs`. The `Job` holds the `License`, so an approved retry uses the same one.
+- `commands/license.rs`: `pub fn stored(name: &str, typed: &[Typed], file: &Path) -> apvm_core::Result<License>`. `BuildArgs::run` calls it first, before the plugin is looked up, with all that was typed (`SourceArgs::typed`, `OriginArgs::typed` and the output; D16), then `registry.license_file(…)`, before `--repo` is opened and the header is printed. `execute` and `reply` get the licenses path from `main.rs`. The `Job` holds the `License`, so an approved retry uses the same one.
 - The name is shown only once the store has found it (D16): before that, errors, header and logs do not hold it.
 - Header: `  License: reseller` after `Variants`. Summary (`build_summary`, shared): `  License: reseller` after `Version`. Then, for `apvm build` only, a warning on stderr: `The zip holds the key of license 'reseller': do not share it.` With `--json` it is a notice of kind `license_in_zip`.
 
@@ -469,7 +469,7 @@ Refusal hint for `Exists`: `pass --replace to replace it`. Declined, or changed 
 **Goal:** the same option for installs.
 
 - Move the field from `BuildArgs` to `SourceArgs`; `apvm build` does not change.
-- `wp/install.rs`: `mut_arg("license", …requires("plugin"))`, as its siblings, with its own help (built only after the confirmation; the uploaded and temporary copies are removed). `prepared` reads the license and calls `BuildPackageRequest::check_license` with the configuration's cache directory **before any site is reached**, also with `--dry-run`. The licenses path comes with `BuildContext`.
+- `wp/install.rs`: `mut_arg("license", …requires("plugin"))`, as its siblings, with its own help (built only after the confirmation; the uploaded and temporary copies are removed). `prepared` reads the license first (`license::stored` with `SourceArgs::typed` and `OriginArgs::typed`: D16) and calls `BuildPackageRequest::check_license` with the configuration's cache directory **before any site is reached**, also with `--dry-run`. The licenses path comes with `BuildContext`.
 - `wp/install/build.rs`: `ApvmPackager::license(…)`; `source_text`: `(built after confirmation; cache used when possible; license reseller)`; the summary line comes from P4B. No "do not share" warning: the file is temporary.
 - `wp/install/json.rs`: `Source.license` (name or `null`); `Built.license` is there since P3.
 - Say in the docs: constants in `wp-config.php` win; on multisite the file stays; a same-version reinstall keeps it until WP Rocket's next check. **On a site that already has a license:** a new version with the same email deletes the file and keeps the old key; the same version with another email is unlicensed until WP Rocket's settings are saved. To switch, install with `--if-installed reinstall`: it deletes WP Rocket's data, the old license included (`wp_rocket_settings`, `inc/Engine/WPRocketUninstall.php`).

@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
 description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm license` (WP Rocket), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a stuck lock), `apvm wp` (list, check, install, activate, remove plugins there; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, runs any apvm subcommand, or hits an apvm error (token, cache, build, SSH, site).
-when_to_use: Trigger on requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "add a server or WP site to apvm", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifact paths under `~/.apvm/` or the WP Media plugin version manager.
+when_to_use: Trigger on requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "build WP Rocket with my license", "add a server, WP site or group to apvm", "which plugins are on the qa sites", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifact paths under `~/.apvm/` or the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -139,6 +139,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
+| `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Not in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
@@ -292,10 +293,43 @@ Code on a non-GitHub remote: clone it yourself and build the clone with
 `--repo` ([recipe](references/git-refs.md#building-from-other-sources)), or
 install it on sites with `apvm wp install … --repo`.
 
+#### WP Rocket with its license (`--license`)
+
+```sh
+apvm license add reseller --email qa@example.test    # once; the user types the key
+apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>-licensed-reseller.zip
+```
+
+- The zip's `licence-data.php` gets the license's key and email. **It holds the
+  key: never share, commit or upload it, nor print that file.** It is `0600`
+  (Linux, macOS), and apvm warns on stderr: `Warning: The zip holds the key of
+  license 'reseller': do not share it.` (`--json`: notice `license_in_zip`). The
+  header and the summary say `License: reseller`. Email and key are not shown.
+- Every source works (`--repo`, `--from-repo`, forks, `--no-cache`). The cache holds the
+  build without the license, so any license, or none, reuses it. An `[OUTPUT]`
+  inside the cache directory is refused.
+- An unknown name is refused before anything is built and not repeated (it may be the
+  key). So is any other value that contains the key of **any** stored license, in any
+  case (plugin, reference, output, `--ver`, `--variants`, `--repo`, `--from-repo`): it
+  would end up in output, file names and the cache. When arguments are refused, what
+  stands next to `--license` is not repeated either (`invalid value '…' for '--timeout <SECS>'`).
+- **In a clone:** the zip is left out of later `--repo … --uncommitted` builds by its
+  name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
+- **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
+  win over the file. WP Rocket checks the key on the first admin page after an install or
+  a version change, then deletes the file (not on multisite; a reinstall of the same
+  version keeps it until then). A site that **already has a license** may not take over
+  the new one: a new version with the same email keeps the old key; the same version
+  with another email is unlicensed until WP Rocket's settings are saved.
+- `apvm wp install` and the Node.js bindings cannot add a license yet: build the zip,
+  then `apvm wp install --zip <FILE>` (its run log records the zip's SHA-256, from which
+  someone with the same build and the email could guess the key).
+
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
-a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
-`Source:` summary (`all built` / `all from cache` / `1 built, 2 from cache` /
-`not cached (local build)` / `not cached (other repository)` / ...).
+`License: <name>` with `--license`, a per-artifact provenance line (`built` /
+`cache` / `downloaded`), and a `Source:` summary (`all built` / `all from cache` /
+`1 built, 2 from cache` / `not cached (local build)` / `not cached (other
+repository)` / ...).
 
 git and the build tools (npm, composer, gulp) run non-interactively: their
 output is captured and their stdin is closed, so a tool that would ask a
@@ -552,9 +586,10 @@ apvm config unset token
 ### `apvm license <SUBCMD>`
 
 Stores **WP Rocket licenses** (a name, the purchase's email, the key) in one
-private file, `~/.apvm/licenses.json` or `APVM_LICENSES`. It only stores them:
-no other command uses one yet. The key is never printed, not even masked, and
-there is no option that takes it.
+private file, `~/.apvm/licenses.json` or `APVM_LICENSES`. `apvm build wp-rocket …
+--license <NAME>` [puts one into the zip](#wp-rocket-with-its-license---license); no
+other command uses them yet. The key is never printed, not even masked, and there is
+no option that takes it.
 
 | Subcommand | Description |
 |---|---|
@@ -1226,7 +1261,7 @@ token never breaks a public build's clone.
 | Plugin     | `--ver`        | Variants             | Default variants | WordPress slug(s) | Notes                                                   |
 |------------|---------------|----------------------|------------------|-------------------|---------------------------------------------------------|
 | `backwpup` | Required, defaults to `9.99.99` | `free`, `pro-de`, `pro-en` | `free, pro-en`   | `free` → `backwpup`; `pro-de`, `pro-en` → `backwpup-pro` (marker: `inc/Pro/License/License.php`) | Private. Supports GitHub Release downloads (`release:`). Free and pro form a family (conflict when both active, shared data). |
-| `wp-rocket`| Optional      | _(none)_             | _(all)_          | `wp-rocket`       | Public. `--ver` rewrites source version into the artifact. |
+| `wp-rocket`| Optional      | _(none)_             | _(all)_          | `wp-rocket`       | Public. `--ver` rewrites source version into the artifact. The only one that takes `--license <NAME>`. |
 | `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. Imagify publishes git tags but no release assets — build from the tag instead of `release:`. |
 
 ---
@@ -1289,10 +1324,13 @@ token never breaks a public build's clone.
 | `Error: N of M checks not met` / `… could not be made` (exit 1 / 3) | `apvm wp status`/`is-*`: the table's `✗` rows were definitively not met (exit 1), or only `?` rows remain (unreachable site, probe failed, `pro-?`: exit 3; rerun, or `apvm site test <site>`). With `--quiet` nothing is printed: read the exit code. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
 | `Error: <path>: invalid inventory:` + `servers[N].…` lines | The inventory file was edited by hand into an invalid state. apvm never rewrites it: fix the listed fields (or point `APVM_INVENTORY` elsewhere). |
-| `license file '<path>' can be read by other users (mode …)` / `belongs to another user` / `cannot be created: the folder … belongs to another user` / `cannot be made private on this file system` | `apvm license` refuses a file that is not private to its user. `chmod 600` it, run apvm as its owner (not with `sudo`), or point `APVM_LICENSES` at a file elsewhere (containers, WSL's `/mnt/c`). |
+| `license file '<path>' can be read by other users (mode …)` / `belongs to another user` / `cannot be created: the folder … belongs to another user` / `cannot be made private on this file system` | apvm refuses a license file that is not private to its user. `chmod 600` it, run apvm as its owner (not with `sudo`), or point `APVM_LICENSES` at a file elsewhere (containers, WSL's `/mnt/c`). |
 | `license file '<path>' is a symbolic link …` / `is not valid (…)` | Not followed, not repaired. Point `APVM_LICENSES` at the real file; fix the place named, or delete the file and add the licenses again. |
-| `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. |
+| `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. From `build --license`: `<NAME>` is the license's name, not its key; `apvm license add` stores one. |
 | `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
+| `<argument> contains a stored license key, which is not repeated here: …` (`build --license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If a branch or folder really contains it by chance, use the commit or PR number, or another folder. Never ask for the key or read the license file. |
+| `'<plugin>' takes no license: only wp-rocket does` (`build --license`) | Drop `--license`. Nothing was built. |
+| `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |
 | `cannot lock the inventory with <path>.lock: another process held it for 10 s` | Another apvm process is stuck holding the inventory lock (apvm adds: `edits hold the lock for milliseconds, so that process is likely stuck: stop it, then retry`). Nothing was written. |

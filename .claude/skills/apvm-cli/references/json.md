@@ -53,8 +53,9 @@ of the inventory's reads.
   what it asks about is not done. In text mode a terminal on stdin is enough,
   except for the code of a build, and `cache clear` and `uninstall` read a piped
   answer.
-- A license key is in no document and on no stderr, not even masked, and what is
-  typed to `license` is not repeated when it is refused.
+- A license key is in no document and on no stderr, not even masked. What is
+  typed to `license`, or next to `--license`, is not repeated when it is refused:
+  a bad value is `…` (`invalid value '…' for '--timeout <SECS>'`).
 - A stored token is always masked, and the documents of a failed `config`
   command never repeat what was typed. In what a build's command printed,
   `[REDACTED]` replaces apvm's GitHub token and the values of the credential
@@ -70,7 +71,7 @@ Limits:
 - `wp is-installed` and `is-active` refuse `--json` with `--quiet`.
 - A `wp` change that ends before its report (refused, declined, failed build)
   does not hold the plan: get it with `--dry-run --json`.
-- A secret typed outside `config` and `license` (`apvm <secret>`), or as the value of
+- A secret typed outside `config`, `license` and `--license` (`apvm <secret>`), or as the value of
   `config set cache-dir`, is shown like any other text.
 
 ## Examples
@@ -97,8 +98,8 @@ aborted  {operation, aborted: true, ok: true}
   `location` names the flag or argument, or the place in a file, and is `""` for
   a problem of the whole (nothing selected, a file too large); `problems` may
   be empty. What to do is in `message` or a [`hint`](#notices) (for refused
-  arguments the tips and the usage, except with `config`; with `license` no tip
-  that quotes an argument, but one that says so); for connection tests
+  arguments the tips and the usage, except with `config`; with `license` or `--license` no tip
+  that quotes an argument, and with `license` one that says so); for connection tests
   in `error.remedies`.
 - `aborted`: you declined a question; nothing changed, exit 0. `operation` is
   `cache clear`, `license remove`, `server remove`, `site remove`, `site unlock`, `group remove`
@@ -141,6 +142,7 @@ The key is absent when there are none.
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
+| `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
 | `reference` | `build`, `wp install` | the text's `Reference:` line without its label (`PR #12 (branch: x) @ a1b2c3d`), when the reference was resolved but no build finished |
 | `unknown_token_prefix` | `config set` | the token does not look like a GitHub token (it is saved) |
 | `config_exposed` | `config set`, `unset` | other users may read the file that holds the token |
@@ -192,8 +194,9 @@ there is no report (`error`, `aborted`).
 - With `--warm-cache`, `output_dir` is `null` and each `path` is in the cache,
   or `null` when the file could not be cached (exit 0; a `build` notice says why).
 - `local` is set with `--repo`, `from_repo` with `--from-repo`.
-- `license` is the name of the license in the zip: `null`, as no command puts one
-  in yet.
+- `license` is the name of the license in the zip (`--license`), else `null`; the
+  file is then `wp-rocket-<version>-licensed-<name>.zip`. An unknown name, another
+  plugin, or a value that contains a stored key is `invalid_input`; an output directory in the cache is `build_failed`.
 
 ## list and info
 

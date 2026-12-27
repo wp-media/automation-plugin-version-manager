@@ -279,3 +279,79 @@ fn name_and_email_can_be_checked_before_the_key_is_known() {
         Err(LicenseError::InvalidEmail)
     ));
 }
+
+/// The argument [`refuse_typed_keys`] refuses among `typed`, whose keys are
+/// [`KEY`] and one of a word's letters. The error never holds a key.
+fn refused_argument(typed: &[(&str, &OsStr)]) -> Option<String> {
+    let license = |name, key| License::new(name, EMAIL, key).expect("valid");
+    let licenses = [license("a", "Features"), license(NAME, KEY)];
+    let error = refuse_typed_keys(&licenses, typed).err()?;
+    let told = format!("{error} {error:?}").to_lowercase();
+    assert!(!told.contains(KEY) && !told.contains("features"), "{told}");
+    match error {
+        LicenseError::KeyTyped { argument } => Some(argument),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_stored_key_is_found_wherever_it_is_typed() {
+    for value in [
+        "fakekey1",
+        "FakeKEY1",
+        "pr:fakekey1",
+        " fakekey1 ",
+        "dir/fakekey1/x",
+        "3.23.5-fakekey1",
+        "xfakekey1x",
+        "ffakekey1",
+        // The other license's, also where a word was meant.
+        "branch:features/new",
+    ] {
+        let typed = [("--repo", OsStr::new("x")), ("--ver", OsStr::new(value))];
+        assert_eq!(
+            refused_argument(&typed).as_deref(),
+            Some("--ver"),
+            "{value}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let typed = [("[OUTPUT]", OsStr::from_bytes(b"\xfffakekey1"))];
+        assert_eq!(refused_argument(&typed).as_deref(), Some("[OUTPUT]"));
+    }
+}
+
+#[test]
+fn a_value_without_a_whole_stored_key_is_fine() {
+    for value in [
+        "",
+        ".",
+        "fakekey",
+        "akekey1",
+        "fake-key1",
+        "feature/x",
+        "develop",
+    ] {
+        assert_eq!(
+            refused_argument(&[("x", OsStr::new(value))]),
+            None,
+            "{value}"
+        );
+    }
+    assert_eq!(refused_argument(&[]), None);
+    assert!(refuse_typed_keys(&[], &[("x", KEY)]).is_ok());
+}
+
+#[test]
+fn a_key_typed_in_the_wrong_place_is_refused_with_what_to_do() {
+    let argument = "--ver".to_string();
+    let error = Error::from(LicenseError::KeyTyped { argument });
+    assert_eq!(
+        error.to_string(),
+        "--ver contains a stored license key, which is not repeated here: a license is given \
+         by its name, and its key only to 'apvm license add'. If the value is meant as it is, \
+         pass it another way: a commit or pull request instead of a branch, another directory"
+    );
+}

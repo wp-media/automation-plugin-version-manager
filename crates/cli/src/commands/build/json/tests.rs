@@ -31,6 +31,7 @@ fn args() -> BuildArgs {
         },
         output: PathBuf::from("."),
         warm_cache: false,
+        license: None,
         timeout: 3600,
         step_timeout: 1800,
         origin: OriginArgs::default(),
@@ -531,7 +532,8 @@ async fn run_untrusted(answer: Option<bool>, verbose: bool) -> (Recorder, Vec<St
         ask: &mut |_| panic!("asked on the console"),
         notices: Vec::new(),
     };
-    let answered = reply(&args, &apvm, verbose, &mut ask, &mut console).await;
+    let licenses = dir.path().join("no-licenses.json");
+    let answered = reply(&args, &apvm, &licenses, verbose, &mut ask, &mut console).await;
     finish(answered, &mut console).expect_err("nothing is built");
     let notices = console.notices;
     let recorder = Recorder {
@@ -597,7 +599,9 @@ async fn the_text_output_has_the_reference_once() {
             verbose: verbose == "verbose",
             notes: None,
         };
-        let ran = args.run(&apvm, &view, &mut |_| Ok(Some(true))).await;
+        let licenses = dir.path().join("no-licenses.json");
+        let mut yes = |_: &str| Ok(Some(true));
+        let ran = args.run(&apvm, &licenses, &view, &mut yes).await;
         assert!(matches!(ran, Err(BuildFailure::Core(_))), "refused");
         return;
     }

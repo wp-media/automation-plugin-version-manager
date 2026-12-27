@@ -44,7 +44,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 `<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`,
 `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default). `--timeout` and `--step-timeout` are
-`--build-timeout` and `--build-step-timeout` there.
+`--build-timeout` and `--build-step-timeout` there; `--license` is only of `build`.
 
 ### Arguments
 
@@ -66,6 +66,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
 | `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
 | `--from-repo <OWNER/REPO>` | | Build `<GIT_REF>` from another github.com repository (never cached; not `release:`; conflicts with `--repo` and `--warm-cache`). See [Other GitHub repositories](#other-github-repositories) |
+| `--license <NAME>`  |       | Put a stored WP Rocket license into the delivered zip (only `wp-rocket`; conflicts with `--warm-cache`). See [License in the zip](#license-in-the-zip) |
 | `--timeout <SECS>`  |       | Stop the build when it takes longer in all (default 3600; 1 to 86400). See [Time limits](#time-limits) |
 | `--step-timeout <SECS>` |   | Stop the build when one step takes longer (default 1800; 1 to 86400)       |
 | `--verbose`         |       | Show full command output instead of spinner                                |
@@ -297,6 +298,44 @@ publishing the advisory deletes its fork. Details:
 apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
 ```
 
+### License in the zip
+
+```sh
+apvm license add reseller --email qa@example.test    # once; asks for the key
+apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>-licensed-reseller.zip
+```
+
+`--license <NAME>` puts a [stored license](#license-command) into WP Rocket's
+`licence-data.php` in the delivered zip, from any source (`--repo`, `--from-repo`,
+a fork, `--no-cache` too). The header and the summary say `License: reseller`,
+and a warning follows on stderr: `Warning: The zip holds the key of license
+'reseller': do not share it.` An unknown name, another plugin or an unusable
+license file is refused before anything is built. The name is then not repeated,
+nor are refused arguments next to `--license`: they may be the key. Any other value
+that contains the key of a stored license (plugin, reference, output, `--ver`,
+`--variants`, `--repo`, `--from-repo`; any case) is refused too, unrepeated: it would
+show in the output, file names and the cache. If a branch or a folder contains it by
+chance, use the commit or pull request, or another folder.
+
+- **The zip holds the key**, so whoever has it has the license. It is `0600` on
+  Linux and macOS.
+- **The cache never holds it:** the plugin is built and cached without a license, and
+  only the delivered copy gets it. So any license, or none, reuses the same build.
+  An output directory inside the cache directory is refused.
+- **In a clone** (`.` is the default output), the zip is left out of later
+  `--repo … --uncommitted` builds, with a warning, by its name only: renamed,
+  unpacked or committed, it is packed, key included. Better deliver elsewhere.
+- **On a site**, `WP_ROCKET_KEY` and `WP_ROCKET_EMAIL` in `wp-config.php` win over the
+  file. On the first admin page after an install or a version change, WP Rocket checks
+  the key and deletes the file (not on multisite; reinstalling the same version does
+  not trigger it).
+- **A site that already has a license** may not take over the new one. A new version
+  with the same email: the old key stays. The same version with another email:
+  unlicensed until WP Rocket's settings are saved.
+- **To install it:** `apvm wp install` cannot add a license yet; pass the built zip with
+  `--zip`. The run log then has the zip's SHA-256: with the email and the same
+  build, someone could guess the key from it.
+
 ### Special Keyword Refs
 
 Instead of specifying an exact tag or release version, you can use keyword shortcuts that dynamically resolve to the latest or previous reference.
@@ -508,7 +547,7 @@ APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 
 ## License Command
 
-Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). It only stores them: builds do not use one yet.
+Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). `apvm build wp-rocket … --license <NAME>` [puts one into the zip](#license-in-the-zip); `apvm wp install` and the Node.js bindings cannot yet.
 
 ```sh
 # Asks for the key without showing it (and for the email without --email)
