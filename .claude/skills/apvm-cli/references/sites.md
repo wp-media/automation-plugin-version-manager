@@ -1509,23 +1509,30 @@ PLUGINS group): the zips', then the build's.
   `Source   wp-rocket · develop (built after confirmation; cache used when
   possible; license reseller)`, the summary has `License: reseller`, the run
   log's `build:` line has ` license 'reseller'`; the key and email are nowhere.
+  The zip's SHA-256, from which the key could be guessed, is only in the message
+  of an `upload_corrupted`.
   The zip is removed here and on the server at the end. After Ctrl-C or a kill
-  it stays in `apvm-deploy-*` in this machine's temporary directory, only yours
-  to read, until a build installed 24 h or more later removes it; on Windows
-  until you delete it. (The staging directory on the server: see below.)
+  it can stay, key included, on both: in `apvm-deploy-*` in this machine's
+  temporary directory, only yours to read, until a build installed 24 h or more
+  later removes it (on Windows until you delete it); and on the server in
+  `<remote_tmp_dir>/apvm.XXXXXXXXXX`, only for the plugin files' owner to read,
+  until an install on that site 24 h or more later.
   What WP Rocket then does with it:
 
   | On the site | Result |
   |---|---|
   | `WP_ROCKET_KEY`, `WP_ROCKET_EMAIL` in `wp-config.php` | they win over the zip's |
-  | no license yet | checked on the first admin page after an install or a version change, then saved; the file is deleted (not on multisite) |
-  | WP Rocket of the same version, no license | the file stays until WP Rocket's next check |
+  | no license yet; WP Rocket is new there or changes version | checked on the first admin page, then saved; the file is deleted (not on multisite) |
+  | no license yet, same version (`--force`, often a PR's build) | **unlicensed** until WP Rocket's settings are saved (*Validate License*): no admin page checks the key |
   | a license, new version, same email | the file is deleted and the **old key stays** |
   | a license, new version, other email | the new license is taken over |
+  | a license, same version, same email | the zip's key is used at once, unchecked; the file stays, and the saved key is still the old one |
   | a license, same version, other email | **unlicensed** until WP Rocket's settings are saved |
 
-  To switch licenses, use `--if-installed reinstall`: it deletes WP Rocket's
-  data, the old license included.
+  To switch licenses, or to have the key checked over the same version, use
+  `--if-installed reinstall`: it deletes WP Rocket's data, the old license
+  included. On a multisite only that of the site in the inventory: the other
+  sites keep their saved license, and the rows above hold for each.
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
   regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the

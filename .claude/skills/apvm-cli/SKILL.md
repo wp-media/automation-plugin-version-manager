@@ -318,11 +318,12 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
 - **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
   win over the file. WP Rocket checks the key on the first admin page after an install or
-  a version change, then deletes the file (not on multisite; a reinstall of the same
-  version keeps it until then). A site that **already has a license** may not take over
-  the new one: a new version with the same email keeps the old key; the same version
-  with another email is unlicensed until WP Rocket's settings are saved. To switch,
-  reinstall (`apvm wp install … --if-installed reinstall`: deletes WP Rocket's data).
+  a version change, then deletes the file (not on multisite). Over the **same version**
+  (`--force`, often a PR's build) it does not: a site without a license, or with one of
+  another email, is unlicensed until WP Rocket's settings are saved. A new version with
+  the same email keeps the old key. To avoid all of it, reinstall (`apvm wp install …
+  --if-installed reinstall`: deletes WP Rocket's data, on a multisite one site's only).
+  All cases: [sites.md](references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds).
 - **To install it:** `apvm wp install … wp-rocket <GIT_REF> --license <NAME>`, not `--zip`
   with the built zip: that run log records the zip's SHA-256, from which someone with the
   same build and the email could guess the key.
@@ -1020,8 +1021,10 @@ identity (see the probe under `apvm site`). Full reference:
   max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves (`apvm-deploy-*`, only yours to
   read, with the key for `--license`) is swept by a later build after
-  a day; on Windows delete it yourself. Binding that adds a reason asks again
-  (`confirmation_required` without a terminal, unless `-y`). A run that
+  a day; on Windows delete it yourself. Ctrl-C during an upload or install can
+  leave the zip, key included, on the server too (`<remote_tmp_dir>/apvm.*`,
+  private to the plugin files' owner; swept by an install there after a day).
+  Binding that adds a reason asks again (`confirmation_required` without a terminal, unless `-y`). A run that
   fails before its report ends its log with `failed: <code>: <message>`
   and prints `Log: <path>` on stderr.
 - **Output:** the plan (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`),

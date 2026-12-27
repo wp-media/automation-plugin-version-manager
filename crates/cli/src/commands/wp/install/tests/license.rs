@@ -104,6 +104,8 @@ fn the_help_in_install_is_about_sites() {
     for part in [
         "With <PLUGIN>",
         "before any site is reached",
+        "After Ctrl-C or a kill it can stay on either",
+        "Over the same version WP Rocket does not check the key",
         "--if-installed reinstall",
     ] {
         assert!(entry.contains(part), "{entry}");

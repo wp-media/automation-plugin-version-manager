@@ -330,12 +330,14 @@ any text.
   unpacked or committed, it is packed, key included. Better deliver elsewhere.
 - **On a site**, `WP_ROCKET_KEY` and `WP_ROCKET_EMAIL` in `wp-config.php` win over the
   file. On the first admin page after an install or a version change, WP Rocket checks
-  the key and deletes the file (not on multisite; reinstalling the same version does
-  not trigger it).
-- **A site that already has a license** may not take over the new one. A new version
-  with the same email: the old key stays. The same version with another email:
-  unlicensed until WP Rocket's settings are saved. To switch, install with
-  `--if-installed reinstall`: it deletes WP Rocket's data, the old license included.
+  the key and deletes the file (not on multisite).
+- **Over the same version** (`--force`, often a PR's build) WP Rocket checks nothing: a
+  site without a license stays unlicensed until WP Rocket's settings are saved, and so
+  does one with a license of another email. With the same email, the new key is used at
+  once, and the file stays.
+- **A new version** on a site that has a license with the same email: the old key stays.
+- **To start afresh**, install with `--if-installed reinstall`: it deletes WP Rocket's
+  data, the old license included (on a multisite, only that of the site named).
 - **To install it:** `apvm wp install -s shop wp-rocket pr:12 --license reseller`
   ([details](#wp-command)). Better than `--zip` with the built zip: that run log has the
   zip's SHA-256, and with the email and the same build, someone could guess the key from it.
@@ -940,7 +942,7 @@ confirmation; not cached)`; another owner's repository asks as a fork PR does
 `build:` line has ` repo '<owner/repo>'`;
 `--license <NAME>` (needs `<PLUGIN>`, only `wp-rocket`) puts a stored license
 into the zip installed, as [`apvm build --license`](#license-in-the-zip) does
-(read there what WP Rocket does on a site that already has one): looked up
+(read there when WP Rocket takes it over): looked up
 before any site (`--dry-run` included), refusals are `invalid_input` and never
 repeat a stored key, also one typed as a site, group or server id or in a `--zip`
 path (without `--license`, see the limit there);
@@ -951,7 +953,9 @@ the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;
 a temp dir left by Ctrl-C (`apvm-deploy-*`, readable only by you; with
 `--license` its zip holds the key) is removed by a later build once a day old,
-on Windows only by you. A
+on Windows only by you; during an upload or install the zip can stay on the
+server too (`apvm.*` in the site's `--tmp-dir`, readable only by the plugin
+files' owner), until an install there a day later. A
 bare `N`/`#N` shows as `PR #N or branch N`. A run that fails before its
 report ends its log with `failed: <code>: <message>` and prints `Log:
 <path>`. If binding the built packages adds a confirmation reason (`network_restore`, `network_switch`), it asks again

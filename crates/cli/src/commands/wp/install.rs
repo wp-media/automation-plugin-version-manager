@@ -219,9 +219,12 @@ const LICENSE_LONG_HELP: &str = "With <PLUGIN>: put this stored WP Rocket licens
      Only for wp-rocket. The license is looked up before any site is reached; the zip is built \
      once the plan is confirmed. The build is cached without the license, and the zip with the \
      key is removed from this machine and from the server's temporary folder at the end of the \
-     run. On the site, WP_ROCKET_KEY and WP_ROCKET_EMAIL in wp-config.php win over it. A site \
-     that already has a license may keep it: to switch, install with --if-installed reinstall, \
-     which deletes WP Rocket's data.";
+     run. After Ctrl-C or a kill it can stay on either, private to its owner, until an install \
+     a day later removes it (on Windows, delete it here yourself).\n\n\
+     On the site, WP_ROCKET_KEY and WP_ROCKET_EMAIL in wp-config.php win over it. Over the same \
+     version WP Rocket does not check the key: a site without a license stays unlicensed until \
+     WP Rocket's settings are saved. A site that already has a license may keep it. To avoid \
+     both, install with --if-installed reinstall, which deletes WP Rocket's data.";
 
 /// `--trust-fork`'s help in `wp install` (`apvm build`'s does not say
 /// that `-y` never approves; "local clone" is `--repo`'s, "another
