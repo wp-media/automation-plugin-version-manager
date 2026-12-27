@@ -214,7 +214,7 @@ The version bump and the release are one common step with the license plan, afte
 
 ## 7. Not verified
 
-- octocrab 0.55.6 with a token against the real GitHub (private repositories, `release:` of BackWPup). That it sends the token, once, was seen on a local server.
+- octocrab 0.55.6 with a token against the real GitHub (private repositories, `release:` of BackWPup). Tests with a local fake pin that the token is sent once, and not to another host after a redirect.
 - macOS and Windows, and `npm test` with the built addon: CI, in P3.
 - Effect on binary size and build time.
 - That nobody uses our Rust crates from git.
