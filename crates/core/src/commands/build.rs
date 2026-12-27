@@ -3814,7 +3814,9 @@ mod tests {
         let mut registry = ProjectRegistry::new();
         registry.register(Project {
             name: "test-public".to_string(),
-            repo_url: "https://github.com/test/public-repo.git".to_string(),
+            // Nowhere, and local: the lookup of the reference must not reach
+            // the network.
+            repo_url: "file:///nonexistent/apvm-public-repo".to_string(),
             owner: "test".to_string(),
             repo: "public-repo".to_string(),
             default_branch: "main".to_string(),

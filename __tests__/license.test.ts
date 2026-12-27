@@ -268,10 +268,10 @@ describe('a default license of the CLI, without a build', () => {
 
   afterAll(() => Promise.all([file, `${file}.default`].map((path) => rm(path, { force: true }))));
 
-  // Pull requests and releases need GitHub's API, so they cannot be built
-  // here. But a call with any license reads the file first, and then refuses
-  // a stored key as its project without repeating it: one that quotes it had
-  // no license.
+  // Pull requests, commits and releases need GitHub's API, so they cannot be
+  // built here. But a call with any license reads the file first, and then
+  // refuses a stored key as its project without repeating it: one that quotes
+  // it had no license.
   it('is taken by no method', async () => {
     writeFileSync(file, LICENSES, { mode: 0o600 });
     writeFileSync(`${file}.default`, defaultOf('reseller'), { mode: 0o600 });
@@ -513,6 +513,8 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0)('a default l
   /** What `seen` gives for a build without a license. */
   const PLAIN = [null, 'wp-rocket-1.0.zip'];
 
+  // Not buildFromCommit(): GitHub's API is asked for the commit, and does not
+  // know the scratch repository's. 'is taken by no method' covers it.
   it('never licenses a build or the cache', () => {
     const { told, ...rest } = staged(
       dir,
@@ -522,20 +524,18 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0)('a default l
       ${SEEN}
       const outputDir = at('out');
       git('tag', 'v1.0');
-      const commit = git('rev-parse', 'HEAD').toString().trim();
       const builds = [
         seen(await apvm.build({ ...rocket, outputDir }, onEvent)),
         seen(await apvm.build({ ...rocket, outputDir, license: null }, onEvent)),
         seen(await apvm.build({ ...rocket, outputDir, license: undefined }, onEvent)),
         seen(await apvm.buildFromBranch('wp-rocket', 'develop', outputDir, '1.0', undefined, onEvent)),
         seen(await apvm.buildFromTag('wp-rocket', 'v1.0', outputDir, '1.0', undefined, onEvent)),
-        seen(await apvm.buildFromCommit('wp-rocket', commit, outputDir, '1.0', undefined, onEvent)),
       ];
       const warm = (await apvm.warmCache(rocket, onEvent)).license;
       console.log(JSON.stringify({ builds, warm, holding: holding(), told }));
     `,
     );
-    expect(rest).toStrictEqual({ builds: Array(6).fill(PLAIN), warm: null, holding: ['licenses.json'] });
+    expect(rest).toStrictEqual({ builds: Array(5).fill(PLAIN), warm: null, holding: ['licenses.json'] });
     expect((told as object[]).length).toBeGreaterThan(0);
   }, TEST_TIMEOUT_MS);
 
