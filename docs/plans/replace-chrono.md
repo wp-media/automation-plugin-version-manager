@@ -1,6 +1,6 @@
 # Replace chrono
 
-Status: **planned** for **3.9.0**.
+Status: **in progress** for **3.9.0**; P1 done.
 
 ## TL;DR
 
@@ -8,7 +8,7 @@ Status: **planned** for **3.9.0**.
 - **What:** octocrab 0.54 → 0.55, which itself moved from chrono to `jiff`, and our own few uses of chrono → `jiff`. chrono then leaves the dependency tree completely.
 - **For users nothing changes:** same `--json`, text, Node.js values, cache and files; 3.8.0 and 3.9.0 read each other's files. Only exception: cached builds dated outside the years 0 to 9999 (R3), which takes a broken clock or file system.
 - **For Rust callers** some public types change (`DateTime<Utc>` → `Timestamp`); told in the release notes.
-- **How:** first golden tests that pin today's formats, then four small replacements proven against them.
+- **How:** golden tests pin today's formats (done); four small replacements are proven against them.
 
 ## 1. Facts
 
@@ -133,7 +133,7 @@ Rust ≥ 1.97, edition 2024. **jiff 1.1.1**, **octocrab 0.55.6**. Everything els
 
 | Phase | Depends on | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|
-| P1 golden tests | – | – | S | easy |
+| P1 golden tests: **done** | – | – | S | easy |
 | P2A octocrab | P1 | P2C | XS | easy |
 | P2B update check | P2A (`Cargo.toml`, lock) | P2C | XS | easy |
 | P2C ages | P1 | P2A, P2B | S | medium |
@@ -143,11 +143,19 @@ All are independent of the license plan. Every phase ends with the validation su
 
 **Existing tests:** where a phase changes a type, tests that name the old type must be translated (same values, same assertions); say so in the commit message. The golden tests of P1 must not change.
 
-### P1. Golden tests (tests only)
+### P1. Golden tests (done)
 
-**Goal:** today's texts and limits are pinned against chrono. **Rule:** no chrono type, trait or function in these tests: values go in as integers through SQL, as file text or as argument strings, and come out as text.
+They pin today's texts and limits and name no date library, so **they must pass unchanged** after each later phase. A change to one of them means a format changed.
 
-Values for the CLI and napi tests (`Z` for the CLI, `+00:00` for napi):
+| File | Tests |
+|---|---|
+| `cli/src/commands/cache/json/tests.rs` | `info_writes_every_time_exactly_as_released_versions_do` (the table, with `Z`), `info_has_the_oldest_and_the_newest_time_each_in_its_field` |
+| `napi/src/cache_types.rs` | `usage_writes_every_time_exactly_as_released_versions_do` (the table, with `+00:00`) |
+| `storage/tests/integration.rs` | `a_stored_time_out_of_range_is_corrupt_metadata_that_names_the_value`, `repair_rounds_the_time_of_a_build_directory_down_to_the_millisecond` (Unix), `the_copy_of_a_corrupt_database_is_named_after_the_time_in_milliseconds` |
+| `core/src/maintenance.rs` | `an_age_finds_exactly_the_builds_unused_for_longer`, `an_age_may_reach_back_to_the_earliest_instant_and_no_further` (the limit to about 38 years; P3 pins `EARLIEST_MS` exactly, with a fixed `now`) |
+| `cli/src/update_check.rs` | `a_state_file_is_written_back_byte_for_byte`, `every_spelling_of_an_instant_loads_as_that_instant` (`.12Z` too: 3.8.0's reader takes what 3.9.0 will write), `a_last_check_that_is_no_instant_loads_as_the_default_state`. A written `.120Z` is not pinned: D4 |
+
+The table (`GOLDEN_TIMES` in both files):
 
 | ms | Text without the offset |
 |---|---|
@@ -160,20 +168,6 @@ Values for the CLI and napi tests (`Z` for the CLI, `+00:00` for napi):
 | `1791541351123` | `2026-10-09T10:22:31.123` |
 | `253402207200999` | `9999-12-30T22:00:00.999` |
 | `-62167219200000` | `0000-01-01T00:00:00` |
-
-| File | Tests |
-|---|---|
-| `cli/src/commands/cache/json/tests.rs` | Each row: `Cache::seeded()`, `UPDATE builds SET built_at_ms = ?1` through `rusqlite` (as `clear_empties_a_cache_whose_rows_cannot_be_read_back`), `CacheAction::Info`: `oldest_build` and `newest_build` are exactly the text. One test with two different values in the two builds (`-1` and `1791541351120`): each in its field |
-| `napi/src/cache_types.rs` | The same rows: store a build in a temp `ArtifactStore`, set the column, reopen, `JsCacheUsage::new(dir, Some(store.usage()?))` |
-| `storage/tests/integration.rs` | (1) `built_at_ms = i64::MAX`: `usage()` fails with a text that contains `stored timestamp 9223372036854775807ms is out of range`. (2) `#[cfg(unix)]`: `repair` of a store without its database takes the build directory's time, rounded **down**: mtime `UNIX_EPOCH + 1_791_541_351.123_999_999 s` → row `1791541351123`; `UNIX_EPOCH − 1.000_5 s` → row `-1001`. Set it with `File::open(dir)?.set_modified(…)` after the last file is written; read the column with `rusqlite` |
-| `core/src/maintenance.rs` | Through `CacheMaintenance::clean` on a seeded cache, `dry_run`: with `last_used_at_ms` set to eight days ago (from `SystemTime`), `7d` finds the build and `9d` does not; `0m` finds it. Accepted, removing nothing: `626000w`, `999999w`, `13783000w`. Refused with `Error::Config` whose message is exactly `'<spec>' is out of range`: `13785000w`, `100000000w`, `153722867280912m`, `153722867280913m`, `9223372036854775807m`; and `'99999999999999999999d' has an invalid amount` |
-| `cli/src/update_check.rs` | `load_state` then `save_state` of a file with `"last_check": "2026-12-27T08:14:00.123456789Z"` and `"latest_version": "3.8.0"` gives the same bytes (two spaces of indentation, no line end at the end); so does one with `…:00Z`. These load with a `last_check` equal to that instant (compare through `serde_json::to_value` of the state): `…:00.120Z` and `…:00.12Z` give the **same** state, so do `10:14:00+02:00` and `08:14:00Z`. No offset, `""`, a number: the default state. **No** golden text for a written `.120Z`: D4 |
-
-`13783000w` and `13785000w` enclose the limit to about 38 years. It moves with the clock: the first is accepted since 2013, the second is refused until 2051; say so in a comment. P3 pins `EARLIEST_MS` exactly, with a fixed `now`.
-
-The case `…:00.12Z` also proves that 3.8.0's reader takes what 3.9.0 will write.
-
-**Done:** all pass on unchanged code. As a check that they are not ornamental: change `to_rfc3339()` in napi to `to_rfc3339_opts(Nanos, false)` once, see the test fail, undo.
 
 ### P2A. octocrab 0.55
 

@@ -472,6 +472,7 @@ impl From<&CacheStatus> for JsCacheStatus {
 mod tests {
     use std::path::PathBuf;
 
+    use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact};
     use chrono::{DateTime, Utc};
 
     use super::*;
@@ -500,6 +501,43 @@ mod tests {
         DateTime::parse_from_rfc3339(rfc3339)
             .expect("a valid RFC 3339 test timestamp")
             .with_timezone(&Utc)
+    }
+
+    /// Stored times (`built_at_ms`) and the text of each in a usage report,
+    /// without its `+00:00`: no fraction for a whole second, else three
+    /// digits, trailing zeros kept. The CLI pins the same times with a `Z`.
+    const GOLDEN_TIMES: [(i64, &str); 9] = [
+        (0, "1970-01-01T00:00:00"),
+        (-1, "1969-12-31T23:59:59.999"),
+        (951_782_400_000, "2000-02-29T00:00:00"),
+        (1_791_541_351_000, "2026-10-09T10:22:31"),
+        (1_791_541_351_100, "2026-10-09T10:22:31.100"),
+        (1_791_541_351_120, "2026-10-09T10:22:31.120"),
+        (1_791_541_351_123, "2026-10-09T10:22:31.123"),
+        (253_402_207_200_999, "9999-12-30T22:00:00.999"),
+        (-62_167_219_200_000, "0000-01-01T00:00:00"),
+    ];
+
+    /// Store one build in a new cache at `dir`.
+    fn seed_build(dir: &Path) {
+        let source = tempfile::tempdir().expect("temp dir");
+        let zip = source.path().join("wp-rocket.zip");
+        std::fs::write(&zip, b"artifact").expect("source file");
+        let metadata = BuildMetadata::new(
+            "wp-rocket",
+            "3.17.4",
+            BuildSource::PullRequest(1),
+            "a".repeat(40),
+            "develop".to_string(),
+        );
+        let artifact = SourceArtifact {
+            variant_id: None,
+            path: zip,
+            target_name: "wp-rocket.zip".to_string(),
+        };
+        ArtifactStore::open(dir)
+            .and_then(|store| store.store(&metadata, &[artifact]))
+            .expect("a stored build");
     }
 
     // ---- inputs ---------------------------------------------------------
@@ -577,6 +615,26 @@ mod tests {
                 releases_bytes: 20.0,
             }]
         );
+    }
+
+    #[test]
+    fn usage_writes_every_time_exactly_as_released_versions_do() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("cache");
+        seed_build(&dir);
+        for (ms, text) in GOLDEN_TIMES {
+            let changed = rusqlite::Connection::open(dir.join("apvm.db"))
+                .and_then(|db| db.execute("UPDATE builds SET built_at_ms = ?1", [ms]))
+                .expect("update");
+            assert_eq!(changed, 1);
+            let report = ArtifactStore::open(&dir)
+                .and_then(|store| store.usage())
+                .expect("usage");
+            let usage = JsCacheUsage::new(&dir, Some(report));
+            let expected = Some(format!("{text}+00:00"));
+            assert_eq!(usage.oldest_build, expected, "{ms} ms");
+            assert_eq!(usage.newest_build, expected, "{ms} ms");
+        }
     }
 
     #[test]

@@ -480,21 +480,61 @@ mod tests {
         (src, artifact)
     }
 
-    /// Store a single-artifact build last used `age` ago; returns the path
-    /// of the stored artifact.
-    fn seed_build(dir: &Path, project: &str, commit: &str, age: chrono::Duration) -> PathBuf {
-        let store = ArtifactStore::open(dir).unwrap();
-        let (_src, artifact) = source(&format!("{project}-1.0.0.zip"));
-        let metadata = BuildMetadata::new(
+    /// The metadata of version 1.0.0 of `project`, built now.
+    fn build_metadata(project: &str, commit: &str) -> BuildMetadata {
+        BuildMetadata::new(
             project,
             "1.0.0",
             BuildSource::PullRequest(1),
             commit,
             "develop".to_string(),
         )
-        .with_built_at(Utc::now() - age);
-        let stored = store.store(&metadata, &[artifact]).unwrap();
+    }
+
+    /// Store a single-artifact build; returns the path of the stored
+    /// artifact.
+    fn store_build(dir: &Path, metadata: &BuildMetadata) -> PathBuf {
+        let store = ArtifactStore::open(dir).unwrap();
+        let (_src, artifact) = source(&format!("{}-1.0.0.zip", metadata.project));
+        let stored = store.store(metadata, &[artifact]).unwrap();
         stored.build.artifacts[0].path.clone()
+    }
+
+    /// Store a single-artifact build last used `age` ago; returns the path
+    /// of the stored artifact.
+    fn seed_build(dir: &Path, project: &str, commit: &str, age: chrono::Duration) -> PathBuf {
+        let metadata = build_metadata(project, commit).with_built_at(Utc::now() - age);
+        store_build(dir, &metadata)
+    }
+
+    /// A cache with one build, last used eight days ago. The time goes into
+    /// the database as a number: no date library is involved.
+    fn cache_unused_for_eight_days() -> (tempfile::TempDir, CacheMaintenance) {
+        let (root, dir) = temp_cache();
+        store_build(&dir, &build_metadata("wp-rocket", COMMIT_A));
+        let eight_days_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            - std::time::Duration::from_secs(8 * 86_400);
+        let changed = rusqlite::Connection::open(dir.join("apvm.db"))
+            .unwrap()
+            .execute(
+                "UPDATE builds SET last_used_at_ms = ?1",
+                [i64::try_from(eight_days_ago.as_millis()).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let cache = CacheMaintenance::new(&dir);
+        (root, cache)
+    }
+
+    /// How many builds a dry run finds unused for longer than `age`.
+    fn builds_older_than(cache: &CacheMaintenance, age: &str) -> Result<u64> {
+        let request = CleanRequest::default()
+            .older_than(Some(age.to_string()))
+            .dry_run(true);
+        let report = cache.clean(&request)?.expect("cache exists");
+        Ok(report.builds_deleted)
     }
 
     /// Cache a single-asset release.
@@ -891,6 +931,58 @@ mod tests {
         let report = cache.clean(&project).unwrap().unwrap();
         assert_eq!((report.builds_deleted, report.releases_deleted), (1, 0));
         assert_eq!(counts(&cache), (0, 1));
+    }
+
+    #[test]
+    fn an_age_finds_exactly_the_builds_unused_for_longer() {
+        let (_root, cache) = cache_unused_for_eight_days();
+        for (age, found) in [
+            ("0m", 1),
+            // Each unit on both sides of eight days; an hour of margin.
+            ("11460m", 1),
+            ("11580m", 0),
+            ("191h", 1),
+            ("193h", 0),
+            ("7d", 1),
+            ("9d", 0),
+            ("1w", 1),
+            ("2w", 0),
+        ] {
+            assert_eq!(builds_older_than(&cache, age).unwrap(), found, "{age}");
+        }
+    }
+
+    #[test]
+    fn an_age_may_reach_back_to_the_earliest_instant_and_no_further() {
+        // The earliest instant is the start of the year -262143. The limit
+        // moves with the clock: 13783000w is accepted since 2013, 13785000w
+        // is refused until 2051.
+        let (_root, cache) = cache_unused_for_eight_days();
+        for age in ["626000w", "999999w", "13783000w"] {
+            assert_eq!(builds_older_than(&cache, age).unwrap(), 0, "{age}");
+        }
+        for age in [
+            "13785000w",
+            "100000000w",
+            // The last amount of minutes `parse_duration` can represent, and
+            // the next: the same message on both sides.
+            "153722867280912m",
+            "153722867280913m",
+            "9223372036854775807m",
+        ] {
+            let err = builds_older_than(&cache, age).unwrap_err();
+            let expected = format!("'{age}' is out of range");
+            assert!(
+                matches!(&err, Error::Config(message) if *message == expected),
+                "{err}"
+            );
+        }
+        let err = builds_older_than(&cache, "99999999999999999999d").unwrap_err();
+        assert!(
+            matches!(&err, Error::Config(message)
+                if message == "'99999999999999999999d' has an invalid amount"),
+            "{err}"
+        );
     }
 
     #[test]

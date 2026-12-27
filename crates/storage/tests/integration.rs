@@ -3893,3 +3893,99 @@ fn repair_never_adopts_part_of_a_build_it_cannot_fully_read() {
     assert!(base.join(build).join("a.zip").exists());
     assert!(locked.exists());
 }
+
+// ============================================================================
+// Stored times: range and rounding
+// ============================================================================
+
+#[test]
+fn a_stored_time_out_of_range_is_corrupt_metadata_that_names_the_value() {
+    let root = tempfile::tempdir().unwrap();
+    let base = closed_store_with_a_build(root.path());
+    rusqlite::Connection::open(base.join("apvm.db"))
+        .unwrap()
+        .execute("UPDATE builds SET built_at_ms = ?1", [i64::MAX])
+        .unwrap();
+
+    let err = ArtifactStore::open(&base).unwrap().usage().unwrap_err();
+    assert!(matches!(err, Error::Data { .. }), "{err:?}");
+    let text = err.to_string();
+    assert!(
+        text.contains("stored timestamp 9223372036854775807ms is out of range"),
+        "{text}"
+    );
+}
+
+/// Set the modification time of the directory `dir`. `false` when the file
+/// system cannot keep `time` exactly, so there is nothing to test on it;
+/// those of Linux must, so the test never skips itself there.
+#[cfg(unix)]
+fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> bool {
+    let handle = std::fs::File::open(dir).unwrap();
+    let set = handle.set_modified(time);
+    let kept = set.is_ok() && handle.metadata().unwrap().modified().unwrap() == time;
+    assert!(kept || !cfg!(target_os = "linux"), "{time:?}: {set:?}");
+    if !kept {
+        eprintln!("skipped: the file system cannot keep {time:?}");
+    }
+    kept
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_rounds_the_time_of_a_build_directory_down_to_the_millisecond() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let times = [
+        // Not to the nearest millisecond...
+        (
+            UNIX_EPOCH + Duration::new(1_791_541_351, 123_999_999),
+            1_791_541_351_123_i64,
+        ),
+        // ...and, before 1970, not towards zero: -1.0005 s.
+        (UNIX_EPOCH - Duration::new(1, 500_000), -1001),
+    ];
+    for (modified, expected_ms) in times {
+        let root = tempfile::tempdir().unwrap();
+        let base = closed_store_with_a_build(root.path());
+        delete_database(&base);
+        if !set_dir_modified(&base.join("backwpup/commits/5.6.0/a1b2c3d"), modified) {
+            continue;
+        }
+
+        let (store, report) = ArtifactStore::repair(&base).unwrap();
+        assert_eq!(report.builds_adopted, 1);
+        let built_at_ms: i64 = rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .query_row("SELECT built_at_ms FROM builds", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(built_at_ms, expected_ms, "{modified:?}");
+    }
+}
+
+#[test]
+fn the_copy_of_a_corrupt_database_is_named_after_the_time_in_milliseconds() {
+    /// The current time in Unix milliseconds.
+    fn now_ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    }
+    let root = tempfile::tempdir().unwrap();
+    let base = closed_store_with_a_build(root.path());
+    delete_database(&base);
+    std::fs::write(base.join("apvm.db"), b"garbage, not a database").unwrap();
+
+    let before = now_ms();
+    let (_store, report) = ArtifactStore::repair(&base).unwrap();
+    let after = now_ms();
+
+    let copy = report.quarantined_database.expect("copy kept");
+    assert_eq!(copy.parent(), Some(base.as_path()));
+    let name = copy.file_name().unwrap().to_str().unwrap();
+    let stamp = name
+        .strip_prefix("apvm.db.corrupt-")
+        .and_then(|stamp| stamp.parse::<u128>().ok())
+        .unwrap_or_else(|| panic!("no plain number after the prefix: {name}"));
+    assert!((before..=after).contains(&stamp), "{before} {name} {after}");
+}
