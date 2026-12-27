@@ -12,6 +12,7 @@ mod common;
 mod lab;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -44,6 +45,10 @@ impl Shop {
         if !rocket::has_tools(&rocket::path(&lab.sandbox), &["rsync", "zip"]) {
             return None;
         }
+        // The server checks uploads by their hash, which it prints.
+        let sums = ["sha256sum", "shasum"];
+        let (name, tool) = sums.iter().find_map(|it| Some((it, lab::which(it)?)))?;
+        symlink(tool, lab.path("bin").join(name)).expect("link");
         key::store(&lab.sandbox);
         fs::create_dir(lab.sandbox.scratch().join("tmp")).expect("temporary directory");
         let shop = Self { lab };
@@ -159,6 +164,13 @@ impl Shop {
     }
 }
 
+/// The SHA-256 hashes in `text`.
+fn hashes_in(text: &str) -> Vec<&str> {
+    text.split(|it: char| !it.is_ascii_hexdigit())
+        .filter(|word| word.len() == 64)
+        .collect()
+}
+
 /// `text` without the log lines that `RUST_LOG` adds, for stdout parsed as one
 /// document.
 #[track_caller]
@@ -199,6 +211,8 @@ fn the_zip_installed_has_the_license_and_the_key_is_nowhere_else() {
         "{}",
         shop.logs()
     );
+    // The key could be guessed from the zip's hash.
+    assert_eq!(hashes_in(&shop.logs()), [""; 0]);
 
     // Once more, from the cache, which has it without the key.
     let again = ["--force", "-y", "--json"];
@@ -223,6 +237,8 @@ fn the_zip_installed_has_the_license_and_the_key_is_nowhere_else() {
     assert_eq!(told["build"]["license"], Value::Null);
     assert_eq!(told["packages"][0]["file"], "wp-rocket-1.0.zip");
     assert_eq!(shop.uploaded_license(), EMPTY_LICENSE);
+    // Proof that the search for hashes finds one.
+    assert_ne!(hashes_in(&shop.logs()), [""; 0]);
 }
 
 /// Run `apvm wp install <args>` with `env`, which must be refused as
