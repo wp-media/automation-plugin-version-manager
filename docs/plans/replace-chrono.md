@@ -1,6 +1,6 @@
 # Replace chrono
 
-Status: **in progress** for **3.9.0**; P1 and P2A done.
+Status: **in progress** for **3.9.0**; P1, P2A and P2C done.
 
 ## TL;DR
 
@@ -110,7 +110,6 @@ pub fn rfc3339_with_offset(at: Timestamp) -> String { printer(at).timestamp_with
 const EARLIEST_MS: i64 = -8_334_601_228_800_000;
 ```
 
-- `parse_duration`: grammar and texts as they are. Seconds = amount × 60, 3600, 86400 or 604800 with `checked_mul`; more than `i64::MAX / 1000` seconds (chrono's limit) is `out of range`.
 - `cutoff`: if `now` in milliseconds minus the age in milliseconds (`checked_sub`) is below `EARLIEST_MS`: today's `'<spec>' is out of range`. Else `now.checked_sub(age).unwrap_or(Timestamp::MIN)`.
 
 ## 4. Risks
@@ -136,7 +135,7 @@ Rust ≥ 1.97, edition 2024. **jiff 1.1.1**, **octocrab 0.55.6**. Everything els
 | P1 golden tests: **done** | – | – | S | easy |
 | P2A octocrab: **done** | P1 | P2C | XS | easy |
 | P2B update check | P2A (`Cargo.toml`, lock) | P2C | XS | easy |
-| P2C ages | P1 | P2A, P2B | S | medium |
+| P2C ages: **done** | P1 | P2A, P2B | S | medium |
 | P3 the cache | P2A–P2C | – | M | medium |
 
 All are independent of the license plan. Every phase ends with the validation suite of AGENTS.md (`fmt`, `clippy`, `test`, `doc`), with throwaway `APVM_*` paths.
@@ -185,14 +184,9 @@ Checked against the real GitHub, without a token, next to the released 3.8.0: a 
 
 **Done:** P1 tests unchanged and green. By hand, on a terminal (`script -qec`) with a throwaway `HOME`: the released 3.8.0 runs `list` with a file written by this version (`last_check` = now, `latest_version` `99.0.0`): it shows the notice and leaves the file untouched, i.e. it could read it. The same the other way round.
 
-### P2C. Ages without a chrono type
+### P2C. Ages without a chrono type (done)
 
-**Goal:** `parse_duration` returns `std::time::Duration` (§3, D5). **File:** `core/src/maintenance.rs` only.
-
-- `cutoff` still gets and returns `DateTime<Utc>` here: convert with `chrono::Duration::from_std`, error → the same `out of range`. `EARLIEST_MS` comes in P3.
-- Tests: `Duration::from_mins(45)`, `from_hours(12)`, and `from_secs(30 * 86_400)` (`from_days` is unstable in Rust 1.100). Add: `153722867280912m` parses, `153722867280913m` does not (chrono's limit); `0m` is zero.
-
-**Done:** suite green, P1 tests unchanged.
+`parse_duration` returns `std::time::Duration`; amounts up to chrono's limit (`MAX_AGE_SECS`) parse. `cutoff` still gets and returns `DateTime<Utc>` and converts with `chrono::Duration::from_std`: P3 replaces it (§3).
 
 ### P3. The cache, and chrono out
 
