@@ -231,6 +231,8 @@ fn a_license_is_in_the_delivered_zip_and_the_key_nowhere_else() {
     assert_eq!(built["artifacts"][0]["filename"], LICENSED);
     assert_eq!(built["artifacts"][0]["origin"], "built");
     assert_eq!(notices(&built, "license_in_zip"), [WARNING]);
+    let delivered = fs::metadata(licensed.join(LICENSED)).expect("delivered");
+    assert_eq!(built["artifacts"][0]["size"], delivered.len());
 
     // The same build once more: from the cache, which has it without the key.
     let (cached, again) = lab.deliver("again", &LICENSE);
@@ -272,7 +274,9 @@ fn a_license_is_in_the_delivered_zip_and_the_key_nowhere_else() {
     let mut expected = [licensed, again, fresh].map(|dir| dir.join(LICENSED));
     expected.sort();
     assert_eq!(lab.holding_the_key(), expected);
-    let left = names_in(&lab.sandbox.scratch().join("tmp"));
+    let mut left = names_in(&lab.sandbox.scratch().join("tmp"));
+    // macOS's `git` is a launcher that keeps a file of its own there.
+    left.retain(|name| !name.starts_with("xcrun_db"));
     assert_eq!(left, [""; 0], "temporary files are left");
 }
 
@@ -370,7 +374,7 @@ fn text_names_the_license_and_is_the_same_without_one() {
     let Some(lab) = Lab::new() else { return };
     let build = |more: &[&str]| {
         let mut command = lab.command(&[&["build"], &DEVELOP[..], more].concat());
-        // Text as most people see it: no log lines, no `--verbose` ones.
+        // No log lines. `--verbose` stays, as in every run here.
         command.env_remove("RUST_LOG");
         let out = lab.output_of(command);
         assert_exit(&out, 0);

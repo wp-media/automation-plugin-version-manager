@@ -200,9 +200,7 @@ fn with_licensed_zip() -> Option<Scene> {
 }
 
 /// The stand-in for WP Rocket ([`rocket`]) with the license `reseller`
-/// stored. Its zip is always the same, whatever `zip` this machine has; the
-/// size of the licensed one can still change with the crate that compresses
-/// the license's file.
+/// stored. Its zip is always the same, whatever `zip` this machine has.
 fn licensed() -> Option<Scene> {
     let scene = Scene::bare()?;
     let sandbox = scene.sandbox();

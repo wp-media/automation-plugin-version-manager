@@ -13,6 +13,10 @@ const NUMBERS: [(&str, &str); 5] = [
     ("bytes", "<BYTES>"),
 ];
 
+/// What the name of a zip with a license contains. Its size depends on the
+/// crate that compresses the license's file, so it gets a name.
+const LICENSED: &str = "-licensed-";
+
 /// A time up to the seconds, as RFC 3339 writes it: `0` is any digit.
 const TIME: &[u8] = b"0000-00-00T00:00:00";
 
@@ -110,7 +114,8 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The name of the `value` of `key`, when it is one of [`NUMBERS`] or the
+/// The name of the `value` of `key`, when it is one of [`NUMBERS`], the size
+/// of a [`LICENSED`] zip, right after its path, or the
 /// `account`'s own: `uid`, `gid`, or the `{id, name}` of a user or group.
 /// Another number there is no change of machine: it stays, and the sample
 /// fails.
@@ -131,6 +136,12 @@ fn value_name(key: &str, value: &str, before: &[&str], account: &Account) -> Opt
             "group" => (value == group.id).then_some("<GID>"),
             _ => None,
         },
+        "size" => {
+            let ("path", path) = field(before.last()?)? else {
+                return None;
+            };
+            (path.contains(LICENSED) && is_number(value)).then_some("<BYTES>")
+        }
         // Only right after the `id` of the same object.
         "name" => {
             let (id, before) = before.split_last()?;
@@ -294,6 +305,10 @@ mod tests {
                 "  \"groups\": [\n    \"<GIDS>\"\n  ],\n  \"n\": 1",
             ),
             (
+                "  \"path\": \"/x/a-licensed-b.zip\",\n  \"size\": 605,",
+                "  \"path\": \"/x/a-licensed-b.zip\",\n  \"size\": \"<BYTES>\",",
+            ),
+            (
                 "  \"log\": \"/x/2026-12-26T04-51-37Z-status.log\"",
                 "  \"log\": \"/x/<LOG-TIME>-status.log\"",
             ),
@@ -330,6 +345,10 @@ mod tests {
             "  \"elapsed_ms\": null,",
             "  \"elapsed_ms\": \"12\",",
             "  \"uid\": \"501\"",
+            "  \"path\": \"/x/a-licensed-b.zip\",\n  \"size\": null,",
+            // Not the size of a zip with a license.
+            "  \"path\": \"/x/a.zip\",\n  \"size\": 605,",
+            "  \"path\": \"/x/a-licensed-b.zip\"\n}\n  \"size\": 605,",
             // Another account: root, or the user and the group swapped.
             "  \"uid\": 0,",
             "  \"uid\": 20,\n  \"gid\": 501",
