@@ -1,6 +1,6 @@
 # Time limits for the build of an install
 
-Status: **released** in **3.8.0** (2026-12-27), with the [WP Rocket license](wp-rocket-license.md). Settles Q1 of [3.7.0-build-dedup](3.7.0-build-dedup.md#7-open-questions) and half of a row of [build-cancel-and-hardening §3](build-cancel-and-hardening.md#3-not-in-360) ("BC"; its rules, §2, stay in force). This file keeps the decisions, the rules for later changes, the limits, what is missing and what was not verified. The behavior is documented once, for users: [CLI](../../crates/cli/README.md#time-limits), [napi](../../crates/napi/README.md#time-limits) and [core](../../crates/core/README.md#time-limits-and-cancelling). Paths are under `crates/`.
+Status: **released** in **3.8.0** (2026-12-27), with the [WP Rocket license](wp-rocket-license.md). The five assets match `checksums.txt`, and `apvm update` from 3.7.0 to 3.8.0 was tested, the refreshed skill included. Settles Q1 of [3.7.0-build-dedup](3.7.0-build-dedup.md#7-open-questions) and half of a row of [build-cancel-and-hardening §3](build-cancel-and-hardening.md#3-not-in-360) ("BC"; its rules, §2, stay in force). This file keeps the decisions, the rules for later changes, the limits, what is missing and what was not verified. The behavior is documented once, for users: [CLI](../../crates/cli/README.md#time-limits), [napi](../../crates/napi/README.md#time-limits) and [core](../../crates/core/README.md#time-limits-and-cancelling). Paths are under `crates/`.
 
 ## TL;DR
 

@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::mpsc;
 
 use clap::CommandFactory;
 
@@ -152,87 +153,113 @@ fn the_root_found_once_goes_to_the_build_and_the_run_log() {
     assert!(notes.log[0].ends_with(" +uncommitted"), "{}", notes.log[0]);
 }
 
-/// The clock moves instead of the test waiting, so the real `git` (or the
-/// read of the directory before it) is what is too late, on every system.
-#[tokio::test(start_paused = true)]
-async fn a_clone_not_opened_in_time_ends_the_install_before_anything_is_reached() {
-    let repo = TempDir::new().expect("repo");
-    let dir = TempDir::new().expect("dir");
-    let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
-    let context = Context {
-        inventory: &inventory,
-        log_dir: &logs,
-        hints: &hints,
-    };
-    let path = repo.path().to_str().expect("UTF-8 temp path");
-    let args = parse(&["-s", "shop", "imagify", "HEAD", "--repo", path]).expect("parses");
-    let made = Rc::new(Cell::new(false));
-    let control = dir.path().join("control");
-    let mut install =
-        std::pin::pin!(args.execute(&context, &control, Some(context_recording(&made))));
-
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)));
-    assert!(first.await.is_pending(), "it is opening the clone");
-    tokio::time::advance(BuildLimits::DEFAULT_STEP).await;
-    let failure = install.await.expect_err("too late");
-
-    assert_eq!(failure.code(), "build_timed_out");
-    assert_eq!(failure.exit_code(), 1);
-    assert_eq!(
-        failure.to_string(),
-        "The build was stopped: step 'resolve the reference' did not finish within 30 min"
-    );
-    assert!(!made.get(), "apvm's instance was made");
-    assert!(!logs.exists(), "a run log was started");
-    assert!(!control.exists(), "a connection was prepared");
+/// Run `test` on a paused clock, with the only blocking thread taken: opening
+/// a clone starts with a read of its directory on such a thread, so it cannot
+/// end while `test` runs, as on a network mount that does not answer. A real
+/// `git` could: one that has answered before the clock is moved wins over the
+/// limit, as it should.
+///
+/// The thread is taken for a minute of real time at most, so an install that
+/// no limit ends fails the test instead of hanging it.
+fn while_no_clone_opens(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    // Dropped before the runtime, which waits for the thread.
+    let (_release, released) = mpsc::channel::<()>();
+    runtime.block_on(async {
+        tokio::task::spawn_blocking(move || released.recv_timeout(Duration::from_secs(60)));
+        test.await;
+    });
 }
 
-/// The limits given bound opening the clone too, each on its own, and also
-/// for a dry run.
-#[tokio::test(start_paused = true)]
-async fn a_clone_not_opened_within_the_limits_given_ends_the_install() {
-    let repo = TempDir::new().expect("repo");
-    let dir = TempDir::new().expect("dir");
-    let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
-    let context = Context {
-        inventory: &inventory,
-        log_dir: &logs,
-        hints: &hints,
-    };
-    let path = repo.path().to_str().expect("UTF-8 temp path");
-    for (options, stopped) in [
-        (
-            &["--build-step-timeout", "60"][..],
-            "step 'resolve the reference' did not finish within 1 min",
-        ),
-        (&["--build-timeout", "60"], "it did not finish within 1 min"),
-        (
-            &["--build-timeout", "60", "--dry-run"],
-            "it did not finish within 1 min",
-        ),
-    ] {
-        let build = ["-s", "shop", "imagify", "HEAD", "--repo", path];
-        let args = parse(&[&build[..], options].concat()).expect("parses");
+#[test]
+fn a_clone_not_opened_in_time_ends_the_install_before_anything_is_reached() {
+    while_no_clone_opens(async {
+        let repo = TempDir::new().expect("repo");
+        let dir = TempDir::new().expect("dir");
+        let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
+        let context = Context {
+            inventory: &inventory,
+            log_dir: &logs,
+            hints: &hints,
+        };
+        let path = repo.path().to_str().expect("UTF-8 temp path");
+        let args = parse(&["-s", "shop", "imagify", "HEAD", "--repo", path]).expect("parses");
         let made = Rc::new(Cell::new(false));
         let control = dir.path().join("control");
         let mut install =
             std::pin::pin!(args.execute(&context, &control, Some(context_recording(&made))));
 
         let first = std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)));
-        assert!(first.await.is_pending(), "{options:?}: opening the clone");
-        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(first.await.is_pending(), "it is opening the clone");
+        tokio::time::advance(BuildLimits::DEFAULT_STEP).await;
         let failure = install.await.expect_err("too late");
 
-        assert_eq!(failure.code(), "build_timed_out", "{options:?}");
+        assert_eq!(failure.code(), "build_timed_out");
+        assert_eq!(failure.exit_code(), 1);
         assert_eq!(
             failure.to_string(),
-            format!("The build was stopped: {stopped}"),
-            "{options:?}"
+            "The build was stopped: step 'resolve the reference' did not finish within 30 min"
         );
-        assert!(!made.get(), "{options:?}: apvm's instance was made");
-        assert!(!logs.exists(), "{options:?}: a run log was started");
-        assert!(!control.exists(), "{options:?}: a connection was prepared");
-    }
+        assert!(!made.get(), "apvm's instance was made");
+        assert!(!logs.exists(), "a run log was started");
+        assert!(!control.exists(), "a connection was prepared");
+    });
+}
+
+/// The limits given bound opening the clone too, each on its own, and also
+/// for a dry run.
+#[test]
+fn a_clone_not_opened_within_the_limits_given_ends_the_install() {
+    while_no_clone_opens(async {
+        let repo = TempDir::new().expect("repo");
+        let dir = TempDir::new().expect("dir");
+        let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
+        let context = Context {
+            inventory: &inventory,
+            log_dir: &logs,
+            hints: &hints,
+        };
+        let path = repo.path().to_str().expect("UTF-8 temp path");
+        for (options, stopped) in [
+            (
+                &["--build-step-timeout", "60"][..],
+                "step 'resolve the reference' did not finish within 1 min",
+            ),
+            (&["--build-timeout", "60"], "it did not finish within 1 min"),
+            (
+                &["--build-timeout", "60", "--dry-run"],
+                "it did not finish within 1 min",
+            ),
+        ] {
+            let build = ["-s", "shop", "imagify", "HEAD", "--repo", path];
+            let args = parse(&[&build[..], options].concat()).expect("parses");
+            let made = Rc::new(Cell::new(false));
+            let control = dir.path().join("control");
+            let mut install =
+                std::pin::pin!(args.execute(&context, &control, Some(context_recording(&made))));
+
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)));
+            assert!(first.await.is_pending(), "{options:?}: opening the clone");
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let failure = install.await.expect_err("too late");
+
+            assert_eq!(failure.code(), "build_timed_out", "{options:?}");
+            assert_eq!(
+                failure.to_string(),
+                format!("The build was stopped: {stopped}"),
+                "{options:?}"
+            );
+            assert!(!made.get(), "{options:?}: apvm's instance was made");
+            assert!(!logs.exists(), "{options:?}: a run log was started");
+            assert!(!control.exists(), "{options:?}: a connection was prepared");
+        }
+    });
 }
 
 #[test]
