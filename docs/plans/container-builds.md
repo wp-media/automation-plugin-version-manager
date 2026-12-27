@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1.1, P1.2, P2.3, P3.1 and P3.2 are done, P1.3 is in audit. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2.1-P2.3, P3.1 and P3.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -8,7 +8,7 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1,
 - **Each plugin is built with its own lowest PHP**, read from its `Requires PHP` header at the commit that is built.
 - **Only the build commands run in there.** GitHub, git, the token, licenses, the trust question, the cache and the delivery stay on the host. Nothing of the host is mounted: sources go in and zips come out through the engine's own pipes.
 - **What a malicious npm/composer script can do:** it cannot read your files, keys or token. It can reach the internet, your local network and services on this machine: a firewall is the follow-up plan. The question about untrusted code stays.
-- **One small image, made on first use** from text inside apvm, in about 15 s. Before that apvm tells the cost: about 90 MB to download, 470 MB of disk while it is made, 210 MB kept. No compose, no volumes, no build cache left behind.
+- **One small image, made on first use** from text inside apvm, in about 15 s. Before that apvm tells the cost: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept. No compose, no volumes, no build cache left behind.
 - **A cached build never touches the engine.** Container builds have their own mark in the cache key; nothing else of the cache changes.
 - **apvm recommends the container** where it helps: before it builds code of others, and when the system's PHP is not the plugin's lowest one (a warning, never a stop).
 - **The container dies with apvm** (Ctrl-C, `kill -9`, `process.exit()`, time limits).
@@ -43,10 +43,10 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1,
 | F24 | `apvm_process::output` keeps all a command prints in memory | `process/src/lib.rs` |
 | F30 | **Images made with `run` + `exec` + `commit` leave no build cache.** With `docker build` (BuildKit) 854 MB stayed after the images were removed (audit) | lab |
 | F31 | **Disk, `du` of the engine's data folder, rootless Docker 29** (containerd store: keeps each layer compressed and unpacked), MiB: empty 10; base + PHP 7.4 200; after one and after ten builds 200; another apvm's image beside it 376, old one removed 200; after `container clean` 10. Podman (no compressed copy): 138 | lab; `disk.sh` and `upd.sh` with the 3 MiB larger image of the second version |
-| F32 | **Cost of making**, MB (10⁶) to download / MiB peak / MiB kept, largest of all runs: base 55 / 263 / 156; PHP 7.4 33 / 267 / 34, 8.0 35 / 262 / 33, 8.1 40 / 276 / 43, 8.2 41 / 339 / 47, 8.3 42 / 341 / 46, 8.4 46 / 371 / 50, 8.5 49 / 444 / 59. arm64 all; amd64 by emulation base, 7.4, 8.2, 8.4, 8.5: 1–4 MiB more kept per PHP, peaks up to 40 MiB higher (sampled every 0.3 s, they differ as much between two runs). Base 8–12 s, PHP 4–14 s | lab, `size.sh`; peaks of the second version's runs included |
-| F33 | Two processes that make the same image at once both succeed; the loser's image stays untagged until `image prune -f --filter label=dev.apvm.image=<hash>` | lab |
+| F32 | **Cost of making as apvm does it**, MB (10⁶), download / peak / kept. arm64: base + PHP 7.4 87 / 323 / 197; alone PHP 8.0 35 / 171 / 34, 8.1 40 / 202 / 45, 8.2 42 / 207 / 47, 8.3 43 / 214 / 48, 8.4 46 / 233 / 52, 8.5 49 / 261 / 57. amd64 (by emulation): 88 / 339 / 200; 36 / 183 / 36, 40 / 213 / 47, 42 / 218 / 49, 42 / 230 / 51, 47 / 240 / 52, 50 / 287 / 62. The peak has PHP's tar in it (24–48 MB, a file of the host). The base alone never had more than 170. Rootless and rootful Docker 29 within 1 MB of each other; Podman 83 / 239 / 134, then 35–49 / 140–216 / 26–43; Docker with the older store (`overlay2`) 87 / 249 / 144, then as Podman. After the images are removed: as before, on all three. First image 8–10 s, each further one 2–4 s with the downloads from a local mirror | lab, `du -x` every 30 ms and bytes received |
+| F33 | Two processes that make the same image at once both succeed; the loser's image stays without a name until it is removed | lab |
 | F34 | Removing `alpine@sha256:…` in Docker also removes a tag `alpine:3.23` of the same image. `.RepoTags` of an image pulled by digest is `["…/alpine@sha256:…"]` on Docker 29 and `[]` on Podman. The rule of §3.3 kept the user's tagged image and removed the rest | lab, `race.sh`, both engines |
-| F35 | `docker commit` and `podman commit` write the container's environment into the image: a proxy with its password, from `~/.docker/config.json` or `http_proxy`. `--change 'ENV http_proxy= …'` removes it; at `run` the engine sets it again | lab |
+| F35 | `docker commit` and `podman commit` write the container's environment into the image: a proxy with its password, from `~/.docker/config.json` or `http_proxy`. `--change 'ENV http_proxy= …'` removes it from what the engine shows, but Docker's older store (`overlay2`) keeps it in `container_config`, which `docker save` writes out. Started with `--env http_proxy=` (every name, both cases) the container never has it; at `run` of the image the engine sets it again | lab |
 | F36 | **Podman's `containers.conf` joins or gives away much by default,** and each has an option against it, in `isolation()` of `container/src/run.rs`: `env_host`, `env`, `netns`, `pidns`, `ipcns`, `utsns`, `cgroupns`, `cgroups="disabled"` (no limit holds), `privileged` (all capabilities in spite of `--cap-drop ALL`). **`podman exec` reads `privileged` there too,** whatever the container has: a full bounding set, until the `exec` gets `--privileged=false` itself. Podman also copies this machine's `/etc/hosts` (`--no-hosts`), and `mounts.conf` puts files into `/run/secrets` (an empty mount there hides them). **`volumes`, `mounts` and `devices`: no option; a file named in `CONTAINERS_CONF_OVERRIDE` with `volumes=[]`, `mounts=[]`, `devices=[]` undoes them** (local Podman). `userns`, `init`, `umask`, `pids_limit`, `read_only`, `default_capabilities` do no harm. `--unsetenv-all` needs Podman 4.0; a proxy from apvm's environment stays with it | lab, Podman 5.4; `run_e2e.rs`; Podman's release notes |
 | F37 | `docker ps` takes 9 ms, `podman ps` 20 ms; an engine that accepts and never answers is ended by a 1 s limit | lab |
 | F38 | A step over the memory limit exits 137 and the container lives on. `fallocate` of 5 GiB was seen by the disk watch only after 11 s on btrfs, whose free-space number lags | lab |
@@ -60,9 +60,12 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1,
 | F46 | **`config.platform.php` in a `composer.json` is the PHP Composer picks libraries for, whatever runs it.** BackWPup pins `7.4`: its zip does not depend on the system's PHP that way (published plugin: platform check 70400). WP Rocket and Imagify pin none. Composer takes `7` as 7.0 and a number (`7.4` without quotes) as absent | the audit of P1.3, reproduced; Composer 2.11.3 (`show --platform`); their public `composer.json` |
 | F47 | With `DOCKER_HOST` set, Docker's context is `default`, whatever machine that is; `docker context inspect` with `{{.Name}} {{.Endpoints.docker.Host}}` tells the address too, without the engine | lab |
 | F48 | **An engine's `run` stopped between its `create` and its `start` leaves its container for good.** Killed: 5 of 40 starts on Docker, 13 of 40 on Podman, of status `created` (Podman also `initialized` and `Storage`, seen with `ps --external`), with volumes, on Podman also volumes alone. Interrupted by Ctrl-C: one ran on. **Docker under load can also miss an end of stdin that comes before the start:** one container of some 240, with 40 starts at once, ran on, and killing its client did not help. As apvm does it now (§3.4): the CLI and an apvm that goes on left none, with 1, 5 and 40 at once; `process.exit()` and Ctrl-C none but that one. 40 at once took up to 68 s to be gone | lab, `container/tests/engine_e2e.rs` and scripts around it |
-| F49 | When the container ends, an `exec` client in it ends within 0.1 s: status 137, on Podman also 255. Later ones: 1 (Docker), 125 (Podman). A process that a step leaves behind with stdout open holds Docker's client for 2 s, Podman's not at all | lab |
-| F50 | Without a terminal the engines' "detach" bytes (Ctrl-P Ctrl-Q) in the stdin of `exec -i` are bytes like others | lab |
-| F51 | Podman refuses `--filter status=dead`; `{{.State}}` and `{{.RunningFor}}` of `ps` are worded alike in both | lab |
+| F49 | **`docker image prune`, also with a label filter, makes every `docker pull` in progress fail** (`lease does not exist`): 8 of 8 on Docker 29 with the containerd store. Removing images one by one does not | lab |
+| F50 | **A download or a commit stopped half-way leaves what no command shows.** Podman: `/var/tmp/container_images_storage*` (up to 43 MB), layers without an image (a commit: 105 MB for good; a download: up to 123 MB until the same image is pulled and removed again), also when it stops itself because nobody reads its progress. Docker with the containerd store: up to 171 MB for 8 hours. As apvm does it (§3.3): none on Podman after 29 stops (`kill -9`, Ctrl-C) | lab |
+| F51 | With the containerd store and the system's containerd (rootful Docker 29) the images are in `/var/lib/containerd`, not in `.DockerRootDir`; `.Containerd.Address` tells which containerd it is | lab |
+| F52 | When the container ends, an `exec` client in it ends within 0.1 s: status 137, on Podman also 255. Later ones: 1 (Docker), 125 (Podman). A process that a step leaves behind with stdout open holds Docker's client for 2 s, Podman's not at all | lab |
+| F53 | Without a terminal the engines' "detach" bytes (Ctrl-P Ctrl-Q) in the stdin of `exec -i` are bytes like others | lab |
+| F54 | Podman refuses `--filter status=dead`; `{{.State}}` and `{{.RunningFor}}` of `ps` are worded alike in both | lab |
 
 ## 2. What the user gets
 
@@ -108,7 +111,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 | T7 | One line more in T6 if the plugin has private libraries (P7.2) | `It also gets the 3 private libraries backwpup needs, with their history, and could send them out.` |
 | T8 | A container build of untrusted code, before its private libraries are fetched: also with `--trust-fork` and in Node.js (a `BuildEvent::Warning`; P7.1) | `This code gets the 3 private libraries backwpup needs, with their history, and could send them out.` |
 | T9 | `container true`, but apvm runs in a container (notice `container_not_nested`) | `Note: apvm runs in a container itself, so it builds here` |
-| T10 | Before an image is made (notice `container_image`; numbers from §3.3, only what is missing). It does not ask (D16) | `Making the build image, once: about 90 MB to download, 470 MB of disk while it is made, 210 MB kept by <engine> (apvm container clean removes it)` |
+| T10 | Before an image is made (notice `container_image`; numbers from §3.3, only what is missing). It does not ask (D16) | `Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by <engine> (apvm container clean removes it)` |
 | T11 | Container build, no usable `Requires PHP` in the plugin's main file (a `BuildEvent::Warning`) | `wp-rocket does not say which PHP it needs (no 'Requires PHP' in wp-rocket.php): building with PHP 7.4, the oldest a container can have` |
 | T12 | Core's three refusals of untrusted code, container build: replaces `on this machine with your permissions` | `in a container, where they cannot read your files, keys or token but reach the internet and your network` |
 | T13 | Help of `--trust-fork`: replaces its last sentence (`Building runs that code's own … not a sandbox.`) | `Building runs that code's own npm/composer scripts: on the system with your permissions, only without well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …); with --container away from your files, keys and token, but not from your network.` |
@@ -218,7 +221,7 @@ Three shell scripts as `include_str!`; no Dockerfile, no builder: `docker build`
 
 ```sh
 # base.sh → localhost/apvm-build:<hash>-base, from docker.io/library/alpine@sha256:…
-set -eu
+set -eu; umask 022 # Docker's exec has umask 0
 apk upgrade --no-cache
 apk add --no-cache bash ca-certificates curl git nodejs npm patch rsync tar unzip zip
 curl -fsSL -o /usr/local/bin/composer https://getcomposer.org/download/2.11.4/composer.phar
@@ -231,7 +234,7 @@ install -d -o build -g build -m 0755 /work
 
 ```sh
 # php-out.sh, in docker.io/library/php@sha256:… (<version>-cli-alpine): PHP with its own libraries, as a tar on stdout
-set -eu
+set -eu; umask 022 # Docker's exec has umask 0
 exec 3>&1 1>&2
 apk add --no-cache patchelf
 mkdir -p /opt/php/bin /opt/php/lib /opt/php/ext
@@ -247,7 +250,7 @@ tar -C /opt -cf - php >&3
 
 ```sh
 # php-in.sh, in the base image, that tar on stdin → localhost/apvm-build:<hash>-php7.4
-set -eu
+set -eu; umask 022 # Docker's exec has umask 0
 tar -C /opt -xf -
 ln -s /opt/php/bin/php /usr/local/bin/php
 printf 'extension=/opt/php/ext/sodium.so\nmemory_limit=-1\n' > /usr/local/etc/php/conf.d/apvm.ini
@@ -256,14 +259,16 @@ composer --version
 ```
 
 - The official PHP binary is taken out of its image with its own libraries and loader, so PHP 7.4 (from Alpine 3.16) runs beside a current Node on a current Alpine, and all versions share the base. `ldd` of musl takes one file at a time.
-- **Each step:** `pull -q <image@digest>` (Alpine and PHP only); `run -i --rm --pull=never --privileged=false --name apvm-image-<pid>-<8 random hex> --label dev.apvm.container=1 <image> sh -c 'echo up; read -t 3600 -r _'` (a `Held`; the hour is for F48); `exec` the script; `commit --change 'LABEL dev.apvm.image=<hash>' --change 'LABEL dev.apvm.container=' --change 'CMD ["sh"]' --change 'ENV HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= NO_PROXY= no_proxy= ALL_PROXY= all_proxy= FTP_PROXY= ftp_proxy='` (F35); close stdin. So a killed apvm leaves no container here either. The PHP tar goes through a temporary file of the host (24–40 MB).
-- **Two apvm at once** may both make the image; the last one's tag stays (F33). If `run` fails after a good `pull`, both are done once more (F43: the other one's clean-up came between). No lock file.
+- **Each step:** `pull -q <image@digest>` (Alpine and PHP only); `run -i --rm --pull=never --privileged=false --name apvm-image-<pid>-<8 random hex> --label dev.apvm.container=1 <image> sh -c 'echo up; read -t 3600 -r _'` (a `Held`; the hour is for F48); `exec` the script; `commit [Podman: -q] --change 'LABEL dev.apvm.image=<hash>' --change 'LABEL dev.apvm.container=' --change 'CMD ["sh"]'`; close stdin. So a killed apvm leaves no container here either. The PHP tar goes through a file without a name of the host (24–48 MB). `run` also has `--user 0:0` and, for Podman, `--env-host=false --unsetenv-all --env PATH=… --read-only=false`: `containers.conf` could write the host's environment into the image.
+- **No proxy gets into an image** (F35): a container that becomes one is started with all ten proxy variables empty. PHP needs no network there. For the base, a first container of Alpine tells which proxies the engine gives (`exec … env`); if any, a second one becomes the image, and gets them only for its `exec`, through `--env APVM_PROXY_<n>` without a value: they are in no argument that `ps` shows.
+- **`pull` and `commit` are not stopped half-way** (F50): no Ctrl-C and no `ProcessScope` reaches them, they outlive a killed apvm, and given up they have 60 s more. Once apvm was killed nothing limits them but the engine: a stalled download was seen to run for over 400 s. Whole, their image is used or removed the next time.
+- **Two apvm at once** may both make the image; the last one's tag stays (F33); who finds the image there just before its `commit`, or after one that Docker refused (`already exists`, two at the same moment), takes that one. An image that is not there right after its `commit` is E5, never a success. If `run` fails after a good `pull`, both are done once more (F43: the other one's clean-up came between). No lock file.
 - `<hash>`: first 12 hex digits of SHA-256 over the three scripts, the commit options and the digests. A new apvm with other files makes a new image. Digests are the multi-arch index digests of Docker Hub.
-- **Cost, told before the first byte:** one table in `cost.rs`, in MB (10⁶), from F32 with a margin for the peak, download / peak / kept: base 56 / 290 / 168; PHP 7.4 34 / 300 / 37, 8.0 36 / 300 / 38, 8.1 41 / 320 / 48, 8.2 43 / 380 / 50, 8.3 45 / 380 / 52, 8.4 49 / 410 / 54, 8.5 52 / 490 / 63. With both missing: download and kept add up, peak = max(base peak, base kept + PHP peak). Shown rounded up to 10 MB. One table for amd64 and arm64, as they hardly differ; Podman needs less. CI measures it (P6.1).
-- **Enough space?** Only where it can be known: Linux, engine address `unix://` (Podman: `.Host.ServiceIsRemote` false), `info`'s `.Name` is this host's name, `.DockerRootDir`/`.Store.GraphRoot` exists here. Free space there (`rustix::fs::statvfs`) under the peak + 1 GiB (what process 1 keeps free): E8. Anything unknown: no check, no guess.
+- **Cost, told before the first byte:** one table in `image/cost.rs`, in MB (10⁶), from F32 with a margin, download / peak / kept: base 56 / 190 / 168; PHP 7.4 34 / 195 / 37, 8.0 37 / 205 / 38, 8.1 41 / 235 / 48, 8.2 43 / 240 / 50, 8.3 45 / 250 / 52, 8.4 49 / 265 / 54, 8.5 52 / 315 / 63. With both missing: download and kept add up, peak = max(base peak, base kept + PHP peak). Shown rounded up to 10 MB. One table for amd64 and arm64; Podman needs less. CI measures it (P6.1).
+- **Enough space?** Only where it can be known: Linux, engine address `unix://` (Podman: `.Host.ServiceIsRemote` false), `info`'s `.Name` is this host's name, the folder exists here: `.Store.GraphRoot`, `.DockerRootDir`, or with the system's containerd (F51) `root` of `/etc/containerd/config.toml`, else `/var/lib/containerd`. Free space there (`rustix::fs::statvfs`) under the peak + 1 GiB (what process 1 keeps free): clean up, old images too, and ask again; then E8. Anything unknown: no check, no guess.
 - **Updates:** pinned: Alpine, PHP, Composer; bumped with each apvm release (checklist, P8.1). Not pinned: Alpine's packages (its mirror keeps only the newest). PHP 7.4 and 8.0 get no fixes any more: acceptable, as it runs only in here, on code that is run anyway.
-- **Clean-up after making, and in `container clean`**, best effort, failures only logged at debug: `image prune -f --filter label=dev.apvm.image` (F33); then each of this apvm's pinned digests that the engine has and whose `.RepoTags`, without entries that contain `@sha256:`, is empty (F34) is removed by digest, never with `-f`. So an interrupted making leaves the pulled image (PHP 7.4: 108 MB) only until the next making or `clean`. An image with a real tag is the user's and stays; one that somebody pulled by exactly this digest and never tagged goes too (it can be pulled again). Never anything else without apvm's label.
-- **Old images** (label `dev.apvm.image` with another hash) made more than 24 hours ago are removed after each container build, unless in use: PHP images first, then the base (F44). So an update costs the old image's space only until the first container build; a CLI and an npm package of different versions make theirs anew at most once a day.
+- **Clean-up**, best effort, at most 60 s, failures only logged at debug; never `image prune` (F49), never `-f`. A pinned image is removed as soon as its container ended, so before the image with PHP is there: once it is, nothing would be made and nobody would look. After making, also after a failure, and in `container clean`: the images this apvm has just committed, by their id, if another one took the name; apvm's images without a name (`image ls -q --filter label=dev.apvm.image --filter until=600s --filter dangling=true`; F33. Younger ones stay for the next time, also with the old images: one that is just being committed has no name for a moment); then each of this apvm's pinned digests that the engine has and whose `.RepoTags`, without entries that contain `@sha256:`, is empty (F34) is removed by digest. So an interrupted making leaves the pulled image (PHP 7.4: 108 MB) only until the next making or `clean`. An image with a real tag is the user's and stays (Docker then also lists it by its digest); one that somebody pulled by exactly this digest and never tagged goes too (it can be pulled again). Never anything else without apvm's label. An image that a user built `FROM` apvm's inherits the label, and everything else both engines tell: once it has no name and no container, it goes too.
+- **Old images** (label `dev.apvm.image` with another hash) made more than 24 hours ago are removed after each container build, unless in use: PHP images first, then the base (F44), which stays with a PHP image that is in use. The engine tells the age (`--filter until=86400s`). So an update costs the old image's space only until the first container build; a CLI and an npm package of different versions make theirs anew at most once a day.
 
 ### 3.4 Container
 
@@ -443,10 +448,11 @@ Order, at most three workers:
 - A remote engine set with `DOCKER_HOST` has no context name (F47): P3.3's phase text should tell `address()`, which has no user in it, or the sources go there unsaid.
 - **Every command given to `Held::start` ends by itself after some time** (F48), as the keeper does at its deadline.
 
-### P2.2 — The image · M · medium · Depends: P2.1 · ∥ P2.3
-- `container/src/{image.rs,cost.rs,recipe/{base,php-out,php-in}.sh}`, `container/Cargo.toml` (`sha2`, `rustix`, `tempfile`). §3.3, E5, E8 before. Classify the reason: `429`, `toomanyrequests`, `rate limit` → download limit; `no space left on device` → disk; `x509`, `certificate` → certificate; `failed to do request`, `dial tcp`, `i/o timeout`, `no such host`, `Could not resolve host`, `temporary error` → network. First match in this order.
-- Tests: hash changes with each input; exact arguments and order; nothing made when both images exist; only PHP when the base exists, with its own cost; cost sums; space check: enough, too little, remote engine, other host name, folder missing (the last three: no check); failure texts, the lab's 429 message included. Clean-up: digest with `["…@sha256:…"]`, `[]`, `null` removed, with a real tag kept, absent, in use (the remove fails: no error); nothing without apvm's label otherwise; old images: 23 h, 25 h, in use, PHP before base. `run` that fails once after a good `pull` is retried once, twice is E5; a failed `pull` is not retried. Clean-up failures do not fail the build; dropped mid-way closes stdin.
-- Done: also a real-engine test: PHP 7.4 and 8.4 made, base shared, no proxy value in the image, no pinned image left, the user's `alpine:3.23` tag kept, two makers at once, `docker system df` shows no build cache.
+### P2.2 — The image · done · ∥ P2.3
+- `container/src/image.rs` with `image/{recipe,cost,space,tidy,calls}.rs` and `image/recipe/*.sh`. For P3.3: `engine.missing(php)` gives the `Cost` to tell (its `Display` is the middle of T10, from `about` to `kept`), then `engine.image(php)` checks the space (E8) and makes what is missing, and after a build `engine.remove_old_images()`. For P2.4: `tidy::tidy(engine, &[])` is the clean-up of §3.3, `recipe::sources()` the pinned images.
+- Causes of a failure (`cause_of`, first match): disk, certificate, network; Docker Hub's limit (`is_limited`) only for a `pull`. `ca-certificates` in a list of packages is no certificate problem, digits of a digest are no `429`.
+- Pins are in `php.rs`, `image/recipe.rs` (Alpine) and `image/recipe/base.sh` (Composer, its checksum); any change of them makes new images.
+- Real engine: `container/tests/image_e2e.rs`; with `APVM_E2E_SECRET` it checks that nothing of the engine's settings gets into an image.
 
 ### P2.3 — The container · done · ∥ P2.2
 §3.2 has what it offers, §3.4 the reasons. For later phases:
@@ -542,11 +548,10 @@ OrbStack machine `apvm-docker-lab` (Debian 13, arm64, isolated, limited to 15 GB
 
 - BackWPup itself: `backwpup-pro` and its libraries are private. F6 comes from the published plugin, F7 and F39 from stand-ins; that it has a local `gulp` follows from how `gulp-cli` works; that `master` is the default branch of `backwpup-shared` is a guess (P7.2 checks).
 - Docker Desktop, Colima, Podman machine, macOS and Windows hosts, WSL2, a remote engine, SELinux, rootful Podman (failed to start in the lab for a reason of that machine), a cloud server's metadata service.
-- amd64: images made and started by emulation; no plugin built; PHP 8.0, 8.1, 8.3 not measured there (the table's margin covers what the others differ by).
-- The images were last measured from `public.ecr.aws` (F45); the making's order with one retry was run as a script, not as apvm's code.
+- amd64: images made, measured and started by emulation; no plugin built.
 - F2 was compared with the first version's image, which had `gulp-cli` more. CI compares again.
 - Whether `docker ps` for the advice wakes a sleeping OrbStack or Desktop; the 1 s limit holds either way.
-- The told cost with engines other than Docker 29 with the containerd store and Podman 5.4.
+- The told cost with engines other than Docker 29 (both stores) and Podman 5.4.
 - E3's text for a stopped Podman machine; engines older than those two; Podman's words for a download limit.
 
 ## 10. For the user

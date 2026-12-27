@@ -21,6 +21,17 @@ thiserror = { workspace = true }
 # `docker` and `podman` on `PATH`
 which = { workspace = true }
 
+# The name of an image: a hash of what it is made of
+sha2 = { workspace = true }
+# PHP on its way from one container to the next, in a file without a name
+tempfile = { workspace = true }
+# A clean-up that fails is only logged
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The free space of the engine's disk (`statvfs`) and this machine's name
+rustix = { workspace = true }
+
 [features]
 # The fake engine for other crates' tests (`test_support`); never enabled in
 # release builds.
@@ -29,6 +40,3 @@ test-support = []
 [dev-dependencies]
 # A clock tests can move while a process runs, and checks that it is gone
 apvm-process = { workspace = true, features = ["test-support"] }
-# Folders for the fake engine, and a file system root with the files a
-# container has
-tempfile = { workspace = true }
