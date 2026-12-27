@@ -295,6 +295,36 @@ async fn has_no_rights(engine: &Engine) {
     nothing_is_left(engine, "rights").await;
 }
 
+/// What the filter of `image/recipe/base.sh` does by itself, in a container
+/// whose engine and AppArmor forbid no user namespace: the other tests cannot
+/// tell whose doing it was. A thread is made with `clone3`, which it denies.
+const FILTERED: &str = r#"
+filter='setpriv --seccomp-filter /usr/local/lib/apvm/no-userns.bpf'
+unshare -U echo free
+$filter unshare -U echo not filtered
+$filter node -e 'new (require("worker_threads").Worker)("console.log(\"thread\")", {eval: true})'
+"#;
+
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn the_filter_alone_forbids_a_user_namespace_and_no_thread() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let image = image(&engine).await;
+    let options = "run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+                   --security-opt seccomp=unconfined --security-opt apparmor=unconfined";
+    let options: Vec<&str> = options.split_whitespace().collect();
+    let script = format!("({FILTERED}) 2>&1");
+    let run = [&options[..], &[&image, "sh", "-c", &script]].concat();
+    let said = ask(&engine, &run).await.expect("its output");
+    println!("{said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 3, "{said}");
+    assert_eq!((lines[0], lines[2]), ("free", "thread"));
+    assert!(lines[1].ends_with("Operation not permitted"), "{said}");
+    nothing_is_left(&engine, "filter").await;
+}
+
 /// Podman's settings that no option undoes: a folder, a file, two devices.
 const ADDING_PODMAN: &str = r#"[containers]
 volumes = ["/tmp:/leak folder:ro", "/etc/hostname:/etc/leak"]
