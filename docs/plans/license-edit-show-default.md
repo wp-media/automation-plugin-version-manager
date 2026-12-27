@@ -181,7 +181,7 @@ Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2,
 
 | Phase | Depends on | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|
-| P1 store: change a license | – | – | XS | easy |
+| P1 store: change a license (done) | – | – | XS | easy |
 | P2 store: the default | P1 | P3 | M | medium |
 | P3 `license edit`, `show` | P1 | P2, P4, P6 | S | easy |
 | P4 `apvm build` uses the default, `--no-license`, `wp install` tells | P2 | P3, P6 | M | medium |
@@ -195,23 +195,14 @@ P1–P6 can run beside all of replace-chrono. P5 comes after P4, so that no merg
 
 For every phase: fake keys only, `APVM_CACHE_DIR`, `APVM_INVENTORY`, `APVM_LICENSES` on every run (`Sandbox` sets them); the validation suite of AGENTS.md. Existing tests stay unchanged unless named here; struct literals in them that need a new field (`View`, `SourceArgs`) are no change. Each refusal test also searches the output for the key (`common::key::assert_no_key`).
 
-### P1. Store: change a license
+### P1. Store: change a license (done)
 
-**Goal:** `LicenseStore` can replace one license by another value, also under another name. **Files:** `core/src/license/store.rs`, `store/tests.rs`, `core/README.md` (Licenses).
+`LicenseStore::update_unchanged(&self, old: &License, new: License) -> Result<bool, LicenseError>` in `core/src/license/store.rs`. For P2 and P3:
 
-```rust
-/// Puts `new` in the place of `old`, only while `old` is stored exactly so …
-/// Returns whether it did; if not, `old` is gone or was changed.
-/// Errors: `Exists` when another license has `new`'s name; those of `add`.
-pub fn update_unchanged(&self, old: &License, new: License) -> Result<bool, LicenseError>
-```
-
-- Look without the lock first, as `remove_at` does (nothing is created when `old` is not stored), then `edit` with the same look again. `old` missing → `Ok(false)` before `Exists` is considered.
-- `new` of the same name replaces in place; `save` sorts.
-
-**Tests:** email, key, name changed, alone and together; `Exists` leaves the file as it was; `old` changed or removed → `false`, file unchanged, no lock file made when there was none; changed between the look and the lock (as `a_license_replaced_while_the_lock_is_awaited_stays`); other licenses untouched.
-
-**Done:** suite green, README shows the method.
+- `false`: `old` is not stored exactly so any more; decided before `Exists` (another license has `new`'s name). Neither creates or writes anything when the look without the lock finds it.
+- `new` equal to `old` writes the file and gives `true`: "unchanged" (D14) is the caller's to find out.
+- It does not search `new`'s name for other licenses' keys (D17 is the front end's, through `get_unless_typed`).
+- It and `remove_at` go through `edit_at` (look, lock, look again, change) into `edit`.
 
 ### P2. Store: the default
 

@@ -234,27 +234,74 @@ impl LicenseStore {
     ///
     /// Those of [`remove`](Self::remove), but for `NotFound`.
     pub fn remove_unchanged(&self, license: &License) -> Result<bool, LicenseError> {
-        match self.remove_at(|licenses| index_of(licenses, |stored| stored == license)) {
-            Ok(_) => Ok(true),
-            Err(LicenseError::NotFound { .. }) => Ok(false),
-            Err(error) => Err(error),
-        }
+        was_found(self.remove_at(|licenses| index_of(licenses, |stored| stored == license)))
+    }
+
+    /// Puts `new` in the place of `old`, also under another name, but only
+    /// while `old` is stored exactly so, email and key included: for a front
+    /// end that asked the user for the new values first. Compared under the
+    /// lock.
+    ///
+    /// # Arguments
+    ///
+    /// * `old` - The license as it was read
+    /// * `new` - What takes its place. Its name may be `old`'s, but not that
+    ///   of another license, which is never replaced
+    ///
+    /// # Returns
+    ///
+    /// Whether it did. If not, `old` is gone or was changed, and nothing
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::Exists`] when `old` is stored and another license has
+    /// `new`'s name; otherwise as [`add`](Self::add).
+    pub fn update_unchanged(&self, old: &License, new: License) -> Result<bool, LicenseError> {
+        let name = new.name.clone();
+        was_found(self.edit_at(
+            |licenses| index_to_update(licenses, old, &name),
+            |licenses, index| licenses[index] = new,
+        ))
     }
 
     /// Removes the license whose index `find` returns.
     ///
     /// # Errors
     ///
-    /// `find`'s, or those of [`add`](Self::add).
+    /// Those of [`edit_at`](Self::edit_at).
     fn remove_at(
         &self,
         find: impl Fn(&[License]) -> Result<usize, LicenseError>,
     ) -> Result<License, LicenseError> {
+        self.edit_at(find, |licenses, index| licenses.remove(index))
+    }
+
+    /// Changes the license whose index `find` returns.
+    ///
+    /// # Arguments
+    ///
+    /// * `find` - Called without the lock and again under it, as the licenses
+    ///   may have changed in between
+    /// * `change` - Edits the licenses, given that index
+    ///
+    /// # Returns
+    ///
+    /// What `change` returned.
+    ///
+    /// # Errors
+    ///
+    /// `find`'s, or those of [`add`](Self::add).
+    fn edit_at<T>(
+        &self,
+        find: impl Fn(&[License]) -> Result<usize, LicenseError>,
+        change: impl FnOnce(&mut Vec<License>, usize) -> T,
+    ) -> Result<T, LicenseError> {
         // Without the lock first: with no such license, nothing is created.
         find(&self.list()?)?;
         self.edit(&SystemAccess, |licenses| {
             let index = find(licenses)?;
-            Ok(licenses.remove(index))
+            Ok(change(licenses, index))
         })
     }
 
@@ -505,6 +552,41 @@ fn index_of(licenses: &[License], is_it: impl Fn(&License) -> bool) -> Result<us
         .ok_or_else(|| LicenseError::NotFound {
             known: licenses.iter().map(|l| l.name().to_string()).collect(),
         })
+}
+
+/// Where `old` is in `licenses`, if a license called `new_name` may take its
+/// place.
+///
+/// # Errors
+///
+/// [`LicenseError::NotFound`] when `old` is not stored exactly so, whoever has
+/// the new name; then [`LicenseError::Exists`] when another license has it.
+fn index_to_update(
+    licenses: &[License],
+    old: &License,
+    new_name: &str,
+) -> Result<usize, LicenseError> {
+    let index = index_of(licenses, |stored| stored == old)?;
+    // Names are unique, so only a new one can be another license's.
+    if new_name != old.name && licenses.iter().any(|stored| stored.name == new_name) {
+        return Err(LicenseError::Exists {
+            name: new_name.to_string(),
+        });
+    }
+    Ok(index)
+}
+
+/// Whether the license to change was there, given the `result` of changing it.
+///
+/// # Errors
+///
+/// `result`'s, but for [`LicenseError::NotFound`].
+fn was_found<T>(result: Result<T, LicenseError>) -> Result<bool, LicenseError> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(LicenseError::NotFound { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// A path as shown in messages: control characters escaped.

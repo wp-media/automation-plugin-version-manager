@@ -186,6 +186,149 @@ fn a_license_replaced_while_the_lock_is_awaited_stays() {
 }
 
 #[test]
+fn a_license_is_updated_in_each_of_its_values() {
+    let changes = [
+        ("b", "new@example.test", KEY),
+        ("b", "qa@example.test", "fakekey2"),
+        ("z", "qa@example.test", KEY),
+        ("z", "new@example.test", "fakekey2"),
+        // Nothing new is no error either.
+        ("b", "qa@example.test", KEY),
+    ];
+    for (name, email, key) in changes {
+        let (dir, store) = store();
+        for name in ["a", "b", "c"] {
+            store.add(license(name), false).unwrap();
+        }
+        let new = License::new(name, email, key).unwrap();
+        assert!(store.update_unchanged(&license("b"), new.clone()).unwrap());
+
+        // The others are as they were, and the order is by the new name.
+        let mut expected = [license("a"), new, license("c")];
+        expected.sort_by(|a, b| a.name().cmp(b.name()));
+        assert_eq!(store.list().unwrap(), expected);
+        assert_eq!(entries(&dir), ["licenses.json", "licenses.json.lock"]);
+        #[cfg(unix)]
+        assert_eq!(mode_of(store.path()), 0o600);
+    }
+}
+
+#[test]
+fn an_update_never_takes_another_licenses_name() {
+    let (dir, store) = store();
+    store.add(license("a"), false).unwrap();
+    store.add(license("b"), false).unwrap();
+    fs::remove_file(dir.path().join("licenses.json.lock")).unwrap();
+    let before = fs::read(store.path()).unwrap();
+
+    let new = License::new("b", "new@example.test", "fakekey2").unwrap();
+    let error = store.update_unchanged(&license("a"), new).unwrap_err();
+    assert!(
+        matches!(&error, LicenseError::Exists { name } if name == "b"),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    // Told by the look without the lock.
+    assert_eq!(entries(&dir), ["licenses.json"]);
+}
+
+#[test]
+fn a_license_is_updated_as_it_was_seen_or_not_at_all() {
+    let (dir, store) = store();
+    let new = License::new("b", "new@example.test", "fakekey2").unwrap();
+    assert!(!store.update_unchanged(&license("a"), new.clone()).unwrap());
+    assert_eq!(entries(&dir), Vec::<String>::new());
+
+    // Gone, or stored with another email or key. That the new name is taken
+    // does not matter then.
+    let entry = |name: &str, email: &str, key: &str| {
+        format!(r#"{{"name":"{name}","email":"{email}","key":"{key}"}}"#)
+    };
+    let taken = entry("b", "qa@example.test", KEY);
+    for licenses in [
+        taken.clone(),
+        format!("{},{taken}", entry("a", "new@example.test", KEY)),
+        format!("{},{taken}", entry("a", "qa@example.test", "fakekey2")),
+    ] {
+        let text = format!(r#"{{"version":1,"licenses":[{licenses}]}}"#);
+        write_file(&store, &text);
+        assert!(!store.update_unchanged(&license("a"), new.clone()).unwrap());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), text);
+        assert_eq!(entries(&dir), ["licenses.json"]);
+    }
+}
+
+#[test]
+fn what_changes_while_the_lock_is_awaited_stops_an_update() {
+    let replaced = License::new("a", "new@example.test", KEY).unwrap();
+    // Meanwhile another apvm changes the license, or takes the new name.
+    for (meanwhile, exists) in [(replaced, false), (license("b"), true)] {
+        let (_dir, store) = store();
+        store.add(license("a"), false).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let updated = store.edit_at(
+            |licenses| {
+                let found = index_to_update(licenses, &license("a"), "b");
+                // After the first look, before the lock.
+                if calls.replace(calls.get() + 1) == 0 {
+                    assert!(found.is_ok());
+                    store.add(meanwhile.clone(), true).unwrap();
+                }
+                found
+            },
+            |licenses, index| licenses[index] = license("b"),
+        );
+        match updated.unwrap_err() {
+            LicenseError::Exists { name } if exists => assert_eq!(name, "b"),
+            LicenseError::NotFound { .. } if !exists => {}
+            error => panic!("{error:?}"),
+        }
+        assert_eq!(calls.get(), 2);
+        assert_eq!(store.get(meanwhile.name()).unwrap(), meanwhile);
+        assert_eq!(store.list().unwrap().len(), if exists { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn of_many_updates_of_one_license_only_the_first_lands() {
+    let (_dir, store) = store();
+    store.add(license("a"), false).unwrap();
+    let start = std::sync::Barrier::new(8);
+    let updated: Vec<String> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let (store, start) = (&store, &start);
+                scope.spawn(move || {
+                    let name = format!("t{n}");
+                    start.wait();
+                    let done = store.update_unchanged(&license("a"), license(&name));
+                    done.unwrap().then_some(name)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    assert_eq!(updated.len(), 1);
+    assert_eq!(stored(&store), updated);
+}
+
+#[test]
+fn an_update_of_a_broken_file_is_refused_without_the_key() {
+    let (dir, store) = store();
+    write_file(&store, KEY);
+    let error = store
+        .update_unchanged(&license("a"), license("b"))
+        .unwrap_err();
+    assert_no_key(&error);
+    assert!(reason(&store, error).starts_with("is not valid (line 1, column 1)"));
+    assert_eq!(fs::read_to_string(store.path()).unwrap(), KEY);
+    assert_eq!(entries(&dir), ["licenses.json"]);
+}
+
+#[test]
 fn an_unknown_name_is_never_repeated_and_creates_nothing() {
     let (dir, store) = store();
     for error in [store.get(KEY).unwrap_err(), store.remove(KEY).unwrap_err()] {
