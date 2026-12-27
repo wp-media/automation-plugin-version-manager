@@ -73,9 +73,9 @@ What `apvm build` does (first row that fits; "takes a license" = only `wp-rocket
 | T1b | – (never with `--json`) | `Note: No --license given: the default license is to be used; --no-license builds without one.` (before the error, when the default cannot be found) |
 | T2a | `default_license_not_used` | `Note: The default license is not used with --json: pass --license <NAME> to put one into the zip, or --no-license.` |
 | T2b | as T2a, but never with `--json` | `Note: The default license is used only when stdin, stdout and stderr are all terminals: pass --license <NAME> to put one into the zip, or --no-license.` |
-| T3 | `default_license_unusable` | `warn: the default license cannot be used: <error>` (`license list`, `show`, `add`, `edit`, `remove`) |
-| T3b | `default_license_unusable` | `warn: the default license was not stored any more, so there is none now` (`license add`, `edit`, `remove`, once they dropped it: D9) |
-| T4 | `default_license_not_used` (in the report's `warnings`) | `warn: the default license is not used for installs: pass --license <NAME> to put one on the sites, or --no-license` |
+| T3 | `default_license_unusable` | `warn  the default license cannot be used: <error>` (`license list`, `show`, `add`, `edit`, `remove`) |
+| T3b | `default_license_unusable` | `warn  the default license was not stored any more, so there is none now` (`license add`, `edit`, `remove`, once they dropped it: D9) |
+| T4 | `default_license_not_used` (in the report's `warnings`) | `warn  the default license is not used for installs: pass --license <NAME> to put one on the sites, or --no-license` |
 
 ## 3. Decisions
 
@@ -184,7 +184,7 @@ Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2,
 | P1 store: change a license (done) | – | – | XS | easy |
 | P2 store: the default (done) | P1 | P3 | M | medium |
 | P3 `license edit`, `show` (done) | P1 | P2, P4, P6 | S | easy |
-| P4 `apvm build` uses the default, `--no-license`, `wp install` tells | P2 | P3, P6 | M | medium |
+| P4 `apvm build` uses the default, `--no-license`, `wp install` tells (done) | P2 | P3, P6 | M | medium |
 | P5 `license default`, and the default in the other `license` commands | P2–P4 | P6 | S | easy |
 | P6 Node.js: proof and docs | P2 | P3–P5 | XS | easy |
 | P7 release 3.9.0 | all, and replace-chrono | – | S | medium |
@@ -224,27 +224,15 @@ In `cli/src/commands/license/edit.rs` (`edit`) and `license.rs` (`show`), withou
 - Tests: `license/tests/edit.rs` (`Meanwhile`: another apvm changes the file during the question). Samples `license-edit`, `--unchanged`, `--refused`, `license-show`, `--unknown`.
 - No option given: exit 2, naming the options there are (`usage.rs` keeps clap's list of missing arguments, which quotes nothing typed).
 
-### P4. `apvm build` uses the default
+### P4. `apvm build` uses the default (done)
 
-**Goal:** the table of §2. No command can set a default yet: the tests do it with `apvm_core::LicenseStore::set_default`. **Files:** `cli/src/commands/build.rs` (argument, `View`, calls), new `cli/src/commands/build/default_license.rs`, `build/json.rs`, `cli/src/prompt.rs` (`on_terminal` → `pub(crate)`, unchanged otherwise), `cli/src/usage.rs`, `cli/src/commands/wp/install.rs`, tests, `cli/tests/common/terminal.rs`, docs.
+The table of §2, in `cli/src/commands/build/default_license.rs` (`use_of`: the rows; `name`: gives `BuildArgs::license` the default's name and tells T1, T1b, T2) and, for `wp install`, `InstallArgs::leaves_default_out` (T4). For P5 and later changes:
 
-1. `SourceArgs::no_license` (`--no-license`, `conflicts_with = "license"`): `Leave the default license out of the zip`. In `SourceArgs::typed()` it is ignored by name. In `InstallArgs`: `mut_arg("no_license", |arg| arg.requires("plugin").help(…))`, its help: `With <PLUGIN>: say nothing about the default license, which installs never use`.
-2. `default_license.rs`: `fn all_terminals() -> bool` (`prompt::on_terminal()` and stdout), and pure `fn use_of(args: &BuildArgs, takes_license: bool, json: bool, all_terminals: bool) -> DefaultUse` with `Never`, `NotWithJson` (T2a), `NoTerminal` (T2b), `Counts`; the rows of §2 in their order (`--json` before the terminals), but for "no default set", which needs the file.
-3. `BuildArgs::run` gets the terminals from `View` (new field `all_terminals`, set by `execute` and `BuildArgs::reply` and passed to `json::reply`; tests set it); `--json` is `View::notes`. First thing in `run`: `Counts` → **`default_license()` itself, not `has_default()`:** `Ok(None)` → no license, nothing told; `Ok(Some)` → T1, then `license::stored(its name, typed, file)`, i.e. the path of `--license` from there; `Err` → T1b, then the error. `NotWithJson`, `NoTerminal` → T2a, T2b if `has_default()`. T2 through `view.tell("Note", "default_license_not_used", …)`, so the document has it, also that of a failed build; T1 and T1b with `status::print_line`: they have no document.
-4. `usage.rs`: `is_option_word` accepts, after the dashes, `license`/`licence`, or `no` + one of `DASHES` or more + `license`/`licence`; prefix and any case as today (D11). `quotes_no_value` knows both `--license` and `--no-license`. `license_as_a_value` says for a value of the second kind: `a value starts with a dash and 'no-license': the option is '--no-license', with two plain hyphens and before any '--'`; the text for `–license` stays.
-5. Long help of `--license` in `build`, one more sentence: `Without it, a default license is used when stdin, stdout and stderr are all terminals.` In `wp install`: `A default license is never used here.`
-6. `wp install`: T4 as a `RunWarning` in `InstallArgs::prepare`, exactly like `ignored_version` (warned, and in the report's `warnings`), when the build has neither option, the plugin takes a license and `has_default()`. `BuildContext::licenses` has the path; give `prepare` a bool, not the context. Whatever the terminals; nothing else changes: `Source` line, run log and `source.license` are as in 3.8.0.
-7. `common/terminal.rs`: `Terminal::run` always pipes stdout. Add a run that says for each of the three streams whether it is this terminal; `run` calls it.
-
-**No command that does not exist yet:** help, T1–T4 and the docs of this phase do not name `apvm license default`. The two errors of P2 do; they need a default file, which no command writes before P5.
-
-**Edge cases:** `[OUTPUT]` in the cache directory with a default is refused as with `--license` (T1 came before it). `| tee`, `> file`, `2>/dev/null`, `$(…)`, `</dev/null` and `--json` on a terminal: no license, T2. `--timeout` starts after all of this. An approved retry uses the same license (`Job::license`).
-
-**Tests:** `use_of`: every row and their order. Unit: no default → `licenses.json` broken or missing stops nothing and nothing is told; other plugins and `--warm-cache` touch no file. `cli_license_build.rs`, all three streams on the terminal: default → licensed zip, name, T1 before `Building`, `License:`, the warning, the key nowhere (`holding_the_key`); `--license agency` wins; `--no-license` → output identical to a run without a default; default gone, default file broken, its folder without access, `licenses.json` 0644, stored key as `--ver` → refused before anything is built, T1 or T1b before the error. **Each of the three streams alone not a terminal** (stdout a pipe is `| tee` and `$(…)`, a file is `> file`), none a terminal, and `--json` on three terminals → plain zip, T2 (`--json`: `license: null`, one notice), also with a broken `licenses.json`. No default: `text_names_the_license_and_is_the_same_without_one` unchanged. `usage.rs`: next to `--no-license=SECRETx`, `–no-license SECRETx`, `—no-license SECRETx`, `--no-licence=SECRETx`, `--no-license-SECRETx` and `list --no-license SECRETx`, nothing typed is quoted; `list --no-license` names the option, `build a b --no-licence` has the tip `--no-license`; `–no-license` as output, reference and `-s` value is refused. `wp install`: T4 with and without `--dry-run`, not with either option, not for `backwpup`, not for `--zip`; no key on the (fake) site. Samples (always `--json`): `build--default-license-not-used`, `wp-install--default-license-not-used` (dry run).
-
-**Docs:** the option and T2, T4 where options and notices are listed: `cli/README.md`, `SKILL.md` (build table, `wp install` row), `references/json.md` (kinds; "next to `--license` or `--no-license`"), `references/sites.md` (syntax, T4 in the warnings), AGENTS.md (`--no-license` for `build` and `wp install`; the new notes).
-
-**Done:** the table of §2 holds in tests with the real binary; without a default nothing differs from 3.8.0 but D22.
+- `name` calls `default_license()` where the default counts, `has_default()` only for notes. The name then goes the way of `--license`'s value (`BuildArgs::license_called`), which looks for typed keys.
+- `View::all_terminals` is the terminal check, made once per run; `--json` is decided before it.
+- `usage::license_option` is the one rule for both options (D11); `license_option_in` says which one a value was meant to be.
+- **Help and docs do not name `apvm license default` yet:** the help of `--license` and `--no-license` (`build.rs`, and `LICENSE_LONG_HELP`, `NO_LICENSE_HELP` in `wp/install.rs`), `cli/README.md` ("License in the zip" has when the default counts and `--no-license` in scripts), `SKILL.md` (`--license` section, with the rule for agents; error table).
+- Tests: `common::key::set_default` makes `reseller` the default; `common::terminal::Terminal::run_on` with `Streams` says which streams are the terminal, `then_at` answers a question that drops what was typed before it (the one about untrusted code). `cli_license_build.rs`, `cli_license_install.rs`; samples `build--default-license-not-used`, `wp-install--default-license-not-used`.
 
 ### P5. `apvm license default`
 

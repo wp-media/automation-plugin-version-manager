@@ -1,5 +1,6 @@
 //! `apvm wp install --license` end to end with the real binary: the zip that
 //! reaches the site has the license (issue #1), and the key is nowhere else.
+//! A default license never reaches a site.
 //!
 //! The plugin is a stand-in ([`common::rocket`]) packaged by the real `rsync`
 //! and `zip`, the server is `fake-ssh` ([`lab`]); no network. Every run has
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 use common::key::{self, KEY, assert_no_key, find_key, unzipped};
 use common::rocket::{self, EMPTY_LICENSE};
+use common::terminal::{Streams, Terminal};
 use common::{APVM, assert_exit, spawn_retrying_busy, stderr, stdout};
 use lab::{Lab, set_mode};
 
@@ -342,4 +344,52 @@ fn a_pasted_license_option_is_refused_unrepeated() {
     }
     assert_eq!(shop.lab.wp_calls(), [""; 0]);
     assert_eq!(shop.logs(), "", "a run was logged");
+}
+
+#[test]
+fn a_default_license_never_reaches_a_site_and_is_told_so() {
+    let Some(shop) = Shop::new() else { return };
+    // Without log lines, to compare.
+    let unlogged = |args: &[&[&str]]| {
+        let mut command = shop.command(&args.concat());
+        command.env_remove("RUST_LOG");
+        command
+    };
+    let install = |more: &[&str]| shop.output_of(unlogged(&[ROCKET, more]), 0);
+    let before = install(&["--dry-run"]);
+    key::set_default(&shop.lab.sandbox);
+
+    let text = "the default license is not used for installs: pass --license <NAME> to put one on \
+                the sites, or --no-license";
+    let warning = format!("warn  {text}\n");
+    let listed = json!([{"kind": "default_license_not_used", "message": text}]);
+    // The rest is as without a default, or with `--no-license`.
+    let planned = install(&["--dry-run"]);
+    assert_eq!(stdout(&planned), stdout(&before));
+    assert_eq!(stderr(&planned), format!("{warning}{}", stderr(&before)));
+    let silenced = install(&["--dry-run", "--no-license"]);
+    assert_eq!(stdout(&silenced), stdout(&before));
+    assert_eq!(stderr(&silenced), stderr(&before));
+    let document_of = |more: &[&str]| document(&install(more));
+    assert_eq!(document_of(&["--dry-run", "--json"])["warnings"], listed);
+
+    // Installed for real, by a program and at a terminal.
+    let told = document_of(&["--json"]);
+    assert_eq!(told["warnings"], listed);
+    assert_eq!(told["source"]["license"], Value::Null);
+    assert_eq!(told["build"]["license"], Value::Null);
+    assert_eq!(shop.uploaded_license(), EMPTY_LICENSE);
+    fs::remove_file(shop.uploaded()).expect("removed");
+    let terminal = Terminal::with(b"");
+    let out = terminal.run_on(unlogged(&[ROCKET, &["--force", "-y"]]), Streams::ALL);
+    let told = terminal.told();
+    assert_eq!(out.status.code(), Some(0), "{told}");
+    assert_eq!(told.matches(warning.trim_end()).count(), 1, "{told}");
+    assert_eq!(shop.uploaded_license(), EMPTY_LICENSE);
+
+    let told = document_of(&["--force", "-y", "--json", "--no-license"]);
+    assert_eq!(told["warnings"], json!([]));
+    assert_eq!(shop.uploaded_license(), EMPTY_LICENSE);
+    assert_eq!(shop.holding_the_key(), [""; 0].map(PathBuf::from));
+    assert!(!shop.logs().contains("license"), "{}", shop.logs());
 }

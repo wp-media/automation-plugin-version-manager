@@ -64,7 +64,8 @@ pub type CacheDir = Box<dyn Fn() -> Result<PathBuf, Failure>>;
 
 /// What `apvm wp install <PLUGIN> <GIT_REF>` needs besides the sites.
 pub struct BuildContext {
-    /// The license file, read only for `--license`.
+    /// The license file, read only for `--license`. A default license beside
+    /// it is only looked for, to tell that it is not used.
     pub licenses: PathBuf,
     /// Where builds are cached, which must hold no license.
     pub cache_dir: CacheDir,

@@ -38,6 +38,7 @@ fn source(plugin: &str, git_ref: &str, variants: Option<&[&str]>) -> SourceArgs 
         variants: variants.map(|names| names.iter().map(|name| name.to_string()).collect()),
         no_cache: false,
         license: None,
+        no_license: false,
     }
 }
 

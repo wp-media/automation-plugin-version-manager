@@ -7,7 +7,7 @@
 //!                 [--allow-file-mods] RUN
 //! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
 //!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
-//!                          [--license <NAME>]
+//!                          [--license <NAME> | --no-license]
 //!                          [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
 //!                         [--zip <FILE>]…
 //! ```
@@ -28,6 +28,8 @@
 //! before any site. `--license` puts a stored license into the built zip: it
 //! is looked up first of all, as what else was typed may be its key
 //! ([`InstallArgs::license`]); its name is shown and logged, never its key.
+//! The default license is never used, as a site's own could be lost; that one
+//! is set is warned about, unless `--no-license` is given.
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
@@ -52,7 +54,7 @@
 use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildLimits, BuildPackageRequest, License, LocalSource};
+use apvm_core::{BuildLimits, BuildPackageRequest, License, LicenseStore, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
@@ -62,6 +64,7 @@ use self::build::{ApvmPackager, BuildContext, BuildEngine};
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
+use crate::commands::build::default_license::NOT_USED;
 use crate::commands::build::{OriginArgs, SourceArgs, build_limits, limit_parser, local};
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 use crate::commands::license::Typed;
@@ -114,6 +117,7 @@ impl From<Policy> for IfInstalled {
     mut_arg("variants", |arg| arg.requires("plugin").help(VARIANTS_HELP).long_help(None)),
     mut_arg("no_cache", |arg| arg.requires("plugin")),
     mut_arg("license", |arg| arg.requires("plugin").help(LICENSE_HELP).long_help(LICENSE_LONG_HELP)),
+    mut_arg("no_license", |arg| arg.requires("plugin").help(NO_LICENSE_HELP)),
     mut_arg("trust_fork", |arg| arg.requires("plugin").help(TRUST_FORK_HELP).long_help(TRUST_FORK_LONG_HELP)),
     mut_arg("repo", |arg| arg.requires("plugin").help(REPO_HELP).long_help(REPO_LONG_HELP)),
     mut_arg("from_repo", |arg| arg.requires("plugin").help(FROM_REPO_HELP).long_help(FROM_REPO_LONG_HELP)),
@@ -224,7 +228,13 @@ const LICENSE_LONG_HELP: &str = "With <PLUGIN>: put this stored WP Rocket licens
      On the site, WP_ROCKET_KEY and WP_ROCKET_EMAIL in wp-config.php win over it. Over the same \
      version WP Rocket does not check the key: a site without a license stays unlicensed until \
      WP Rocket's settings are saved. A site that already has a license may keep it. To avoid \
-     both, install with --if-installed reinstall, which deletes WP Rocket's data.";
+     both, install with --if-installed reinstall, which deletes WP Rocket's data.\n\n\
+     A default license is never used here.";
+
+/// `--no-license`'s help in `wp install` (`apvm build`'s is about the zip it
+/// delivers).
+const NO_LICENSE_HELP: &str = "With <PLUGIN>: say nothing about the default license, which \
+     installs never use";
 
 /// `--trust-fork`'s help in `wp install` (`apvm build`'s does not say
 /// that `-y` never approves; "local clone" is `--repo`'s, "another
@@ -367,12 +377,14 @@ impl InstallArgs {
         build: Option<BuildContext>,
     ) -> Result<(Job<'static>, RunNotes, Option<ApvmPackager>), Failure> {
         let license = self.license(registry, build.as_ref())?;
+        let default_unused = self.leaves_default_out(registry, build.as_ref());
         let local = self.local_source().await?;
         let build = self.packager(build, local, license)?;
         let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
         let mut terminal = Terminal::new();
         let console = &mut terminal.console();
-        let (job, notes) = self.prepare(context, registry, shown, console).await?;
+        let prepared = self.prepare(context, registry, shown, default_unused, console);
+        let (job, notes) = prepared.await?;
         Ok((job, notes, build.map(|(_, packager)| packager)))
     }
 
@@ -408,6 +420,24 @@ impl InstallArgs {
         let request = build::build_request(source).license(Some(license.clone()));
         request.check_license(registry, &(build.cache_dir)()?)?;
         Ok(Some(license))
+    }
+
+    /// Whether a default license is set that the build could take, and nothing
+    /// says that it is known to be left out: no `--license`, no `--no-license`.
+    /// The license files are not read.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - apvm's projects
+    /// * `build` - The license file
+    fn leaves_default_out(&self, registry: &ProjectRegistry, build: Option<&BuildContext>) -> bool {
+        let (Some(source), Some(build)) = (&self.build, build) else {
+            return false;
+        };
+        source.license.is_none()
+            && !source.no_license
+            && registry.takes_license(&source.plugin)
+            && LicenseStore::new(&build.licenses).has_default()
     }
 
     /// All that was typed and is shown, logged or repeated in an error, but
@@ -503,8 +533,9 @@ impl InstallArgs {
     /// Inspect the zips and declare the build (both refused before any
     /// site is reached, as is a zip of a slug the build installs), show
     /// them (text only), and make the job and its run notes. `--ver` that
-    /// the builder ignores is warned about here and joins the notes (the run
-    /// has a console of its own, so a notice told on this one is lost).
+    /// the builder ignores and a default license that is not used are warned
+    /// about here and join the notes (the run has a console of its own, so a
+    /// notice told on this one is lost).
     ///
     /// # Arguments
     ///
@@ -512,6 +543,7 @@ impl InstallArgs {
     /// * `registry` - apvm's projects (the build's declaration)
     /// * `build` - The build's arguments and the packager's request (shown
     ///   as `Source` and logged), when the command has a build
+    /// * `default_unused` - [`Self::leaves_default_out`]
     /// * `console` - Where the packages, the source and warnings go
     ///
     /// # Errors
@@ -524,6 +556,7 @@ impl InstallArgs {
         context: &Context<'_>,
         registry: &ProjectRegistry,
         build: Option<(&SourceArgs, &BuildPackageRequest)>,
+        default_unused: bool,
         console: &mut Console<'_>,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
@@ -543,7 +576,11 @@ impl InstallArgs {
         let mut notes = run_notes(&packages);
         let mut builds = Vec::new();
         if let Some((source, request, declared)) = build {
-            if let Some(warning) = ignored_version(registry, source) {
+            let version = ignored_version(registry, source);
+            for warning in version
+                .into_iter()
+                .chain(default_unused.then(unused_default))
+            {
                 console.warn(&warning.message);
                 notes.warnings.push(warning);
             }
@@ -654,6 +691,17 @@ fn ignored_version(registry: &ProjectRegistry, source: &SourceArgs) -> Option<Ru
                 printable(&source.plugin)
             ),
         })
+}
+
+/// The warning that a default license is set, but not used.
+fn unused_default() -> RunWarning {
+    RunWarning {
+        kind: NOT_USED,
+        file: None,
+        message: "the default license is not used for installs: pass --license <NAME> to put one \
+                  on the sites, or --no-license"
+            .into(),
+    }
 }
 
 /// Show the inspected packages: as text ([`packages_text`]) on the output,

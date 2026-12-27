@@ -1219,6 +1219,7 @@ Every kind of `warnings`, by the list it is in:
 | | `same_install` | sites that are one WordPress install: changed one after the other, once per site |
 | | `duplicate_source` | the same package was given more than once: installed once |
 | | `version_ignored` | `install`: `--ver` has no effect for this plugin |
+| | `default_license_not_used` | `install`: a default license is set, but installs never use it |
 | | `package_symlinks` | `install --zip`, with `file`: entries that are symbolic links |
 | | `package_several_plugin_files` | the same: several files have a plugin header; which one is used |
 | | `package_ambiguous_variant` | the same: several variants match, so its variant is unknown |
@@ -1373,7 +1374,7 @@ apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --
                 [--allow-file-mods] RUN
 SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
-                         [--license <NAME>] [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
+                         [--license <NAME> | --no-license] [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
                         [--zip <FILE>]…
 ```
 
@@ -1517,7 +1518,11 @@ PLUGINS group): the zips', then the build's.
   later removes it (on Windows until you delete it); and on the server in
   `<remote_tmp_dir>/apvm.XXXXXXXXXX`, only for the plugin files' owner to read,
   until an install on that site 24 h or more later.
-  What WP Rocket then does with it:
+  **A default license is never used:** it could replace or switch off a site's
+  own. When one is set, an install of `wp-rocket` without a license warns:
+  `warn  the default license is not used for installs: pass --license <NAME> …`.
+  `--no-license` (needs `<PLUGIN>`) silences it.
+  What WP Rocket does with a license in the zip:
 
   | On the site | Result |
   |---|---|

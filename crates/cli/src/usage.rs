@@ -6,8 +6,8 @@
 //! ([`json_requested`]). Without it, clap prints and exits as it always does.
 //!
 //! clap quotes what it refuses. Of what is typed to `license`, or next to the
-//! option `--license`, which may be the key, nothing is quoted, in text or
-//! document ([`without_typed`]).
+//! options `--license` and `--no-license`, which may be the key, nothing is
+//! quoted, in text or document ([`without_typed`]).
 
 use std::ffi::{OsStr, OsString};
 
@@ -26,6 +26,10 @@ const REFUSED: u8 = 2;
 
 /// The option whose value may be a key typed by mistake.
 const LICENSE_OPTION: &str = "--license";
+
+/// The option next to which a key may be typed by mistake (`--no-license=KEY`).
+/// Taken for a value, it would let the default license into the zip.
+const NO_LICENSE_OPTION: &str = "--no-license";
 
 /// What starts an option, and what text editors turn `--` into
 /// (U+2010 to U+2015, the minus sign U+2212).
@@ -123,7 +127,7 @@ pub fn end(
 /// `error` without what was typed ([`without_typed`]) when that may be a
 /// license key: `args` [may be for the `license` command](may_hold_a_key),
 /// whose errors then have a tip that says so ([`NOT_REPEATED`]), or they
-/// [have the option `--license`](has_license_option) and `error` quotes a
+/// [have an option about licenses](has_license_option) and `error` quotes a
 /// value ([`quotes_no_value`]).
 ///
 /// # Arguments
@@ -153,24 +157,24 @@ fn redacted(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Option<cl
 }
 
 /// Whether `error` surely names nothing typed but options that apvm defines,
-/// or `--license` itself, for a command without it.
+/// or `--license` or `--no-license` itself, for a command without it.
 ///
 /// # Arguments
 ///
 /// * `error` - What clap returned
 fn quotes_no_value(error: &clap::Error) -> bool {
-    let is =
-        |kind, text: &str| matches!(error.get(kind), Some(ContextValue::String(it)) if it == text);
-    match error.kind() {
-        ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict => true,
-        ErrorKind::UnknownArgument => is(ContextKind::InvalidArg, LICENSE_OPTION),
+    match (error.kind(), error.get(ContextKind::InvalidArg)) {
+        (ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict, _) => true,
+        (ErrorKind::UnknownArgument, Some(ContextValue::String(it))) => {
+            [LICENSE_OPTION, NO_LICENSE_OPTION].contains(&it.as_str())
+        }
         _ => false,
     }
 }
 
-/// Whether one of `args` is the option `--license`, or [almost
-/// is](names_license_option); for a command that has the option, also without
-/// any dash (`build … license KEY`).
+/// Whether one of `args` is the option `--license` or `--no-license`, or
+/// [almost is](names_license_option); for a command that has them, also
+/// `license` without any dash (`build … license KEY`).
 ///
 /// What follows `--` counts, as clap quotes it too, but not for a command
 /// that passes it on whole (`wp run … -- plugin install x --license=1`): that
@@ -322,30 +326,40 @@ pub fn json_with_quiet(mut apvm: Command, args: &[OsString]) -> clap::Error {
     error
 }
 
-/// The refusal of a value that looks like the option `--license`
-/// ([`is_license_option`]) in a command clap accepted. With an argument left
+/// The refusal of a value that looks like an option about licenses
+/// ([`license_option_in`]) in a command clap accepted. With an argument left
 /// out, a pasted `–license` and the key after it pass for two others, which are
 /// shown: `build wp-rocket –license KEY`, `wp install -s –license KEY develop`.
-/// Quotes nothing typed.
+/// A pasted `–no-license` passes for the output directory, and the default
+/// license would be used. Quotes nothing typed.
 ///
 /// # Arguments
 ///
 /// * `apvm` - The program's definition
 /// * `args` - The raw arguments, the program's name first
-pub fn license_as_a_value(mut apvm: Command, args: &[OsString]) -> clap::Error {
+/// * `option` - The option meant, as [`license_option_in`] returns it
+pub fn license_as_a_value(
+    mut apvm: Command,
+    args: &[OsString],
+    option: &'static str,
+) -> clap::Error {
     // Gives each command its full name, for the error's usage line.
     apvm.build();
     let (_, command) = command_at(&apvm, args);
     let mut command = command.clone();
+    let (start, usage) = if option == NO_LICENSE_OPTION {
+        ("no-license", "--no-license")
+    } else {
+        ("license", "--license <NAME>")
+    };
     let mut error = command.error(
         ErrorKind::UnknownArgument,
-        "a value starts with a dash and 'license': the option is '--license <NAME>', with two \
-         plain hyphens and before any '--'",
+        format!(
+            "a value starts with a dash and '{start}': the option is '{usage}', with two plain \
+             hyphens and before any '--'"
+        ),
     );
-    error.insert(
-        ContextKind::InvalidArg,
-        ContextValue::String(LICENSE_OPTION.into()),
-    );
+    error.insert(ContextKind::InvalidArg, ContextValue::String(option.into()));
     // Its text has the usage already; `guidance` reads it from here.
     error.insert(
         ContextKind::Usage,
@@ -501,30 +515,41 @@ fn names_license(arg: &OsStr) -> bool {
     words_of(arg).any(starts_with_license)
 }
 
-/// [`names_license`] for the option `--license`, whose value may be a key, and
-/// whatever starts like it (`--license=…`, `--license-key`), with any number
-/// and kind of [`DASHES`]: a pasted `–license` is no option to clap.
+/// [`names_license`] for the option `--license`, whose value may be a key, for
+/// `--no-license`, and for whatever starts like them (`--license=…`,
+/// `--license-key`), with any number and kind of [`DASHES`]: a pasted
+/// `–license` is no option to clap.
 ///
 /// # Arguments
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_license_option(arg: &OsStr) -> bool {
-    words_of(arg).any(is_option_word)
+    words_of(arg).any(|word| license_option(word).is_some())
 }
 
-/// Whether `value` starts with what [`names_license_option`] looks for.
+/// The option meant by `value`, when it starts with what
+/// [`names_license_option`] looks for.
 ///
 /// # Arguments
 ///
 /// * `value` - A value clap took, compared as bytes: it may not be text
-pub fn is_license_option(value: &OsStr) -> bool {
-    is_option_word(value.as_encoded_bytes().trim_ascii_start())
+///
+/// # Returns
+///
+/// `--license`, `--no-license`, or `None` for any other value.
+pub fn license_option_in(value: &OsStr) -> Option<&'static str> {
+    license_option(value.as_encoded_bytes().trim_ascii_start())
 }
 
-/// Whether `word` starts with a dash or more, then `license` or `licence`.
-fn is_option_word(word: &[u8]) -> bool {
-    let name = without_dashes(word);
-    name.len() < word.len() && starts_with_license(name)
+/// The option meant by `word`: it starts with a dash or more, then `license` or
+/// `licence`; between them, for `--no-license`, `no` and a dash or more.
+fn license_option(word: &[u8]) -> Option<&'static str> {
+    let name = after_dashes(word)?;
+    if starts_with_license(name) {
+        return Some(LICENSE_OPTION);
+    }
+    let negated = starts_with(name, b"no").then(|| &name[b"no".len()..])?;
+    starts_with_license(after_dashes(negated)?).then_some(NO_LICENSE_OPTION)
 }
 
 /// Whether `word` starts with `license`, in any case, or `licence`.
@@ -532,15 +557,20 @@ fn starts_with_license(word: &[u8]) -> bool {
     starts_with(word, b"license") || starts_with(word, b"licence")
 }
 
-/// `word` without the [`DASHES`] it starts with.
-fn without_dashes(mut word: &[u8]) -> &[u8] {
-    while let Some(rest) = DASHES
-        .iter()
-        .find_map(|dash| word.strip_prefix(dash.as_bytes()))
-    {
-        word = rest;
+/// What follows the [`DASHES`] `word` starts with; `None` when it starts with
+/// none.
+fn after_dashes(word: &[u8]) -> Option<&[u8]> {
+    let mut rest = after_dash(word)?;
+    while let Some(next) = after_dash(rest) {
+        rest = next;
     }
-    word
+    Some(rest)
+}
+
+/// What follows the one of [`DASHES`] `word` starts with, if it does.
+fn after_dash(word: &[u8]) -> Option<&[u8]> {
+    let mut dashes = DASHES.iter();
+    dashes.find_map(|dash| word.strip_prefix(dash.as_bytes()))
 }
 
 /// The words of `arg`: what white space separates.
@@ -1352,6 +1382,154 @@ mod tests {
         ] {
             assert!(parse(&words(line)).is_ok(), "{line}");
         }
+    }
+
+    #[test]
+    fn what_is_typed_next_to_no_license_is_repeated_nowhere() {
+        for line in [
+            "build a b --no-license=SECRETx",
+            "build a b c --no-license SECRETx",
+            "build a b --no-license --nope SECRETx",
+            "build a b --no-license --timeout SECRETx",
+            "build a b --no-license --license SECRETx",
+            "build a b –no-license SECRETx",
+            "build a b —no-license SECRETx",
+            "build a b –no–license=SECRETx SECRETx",
+            "build a b --no-licence=SECRETx",
+            "build a b --no-license-SECRETx",
+            "build a b --NO-LICENSE=SECRETx",
+            "build a b -no-license SECRETx",
+            "build a b c -- --no-license=SECRETx",
+            "list --no-license SECRETx",
+            "list --no-license=SECRETx",
+            "list --no-licence=SECRETx",
+            "wp install a b --no-license=SECRETx",
+            "wp install -s a b c SECRETx --no-license",
+            "wp run -s SECRETx plugin install x --no-license=SECRETx",
+        ] {
+            let (text, document) = everything_told(&words(line));
+            for told in [&text, &document] {
+                let told = told.to_lowercase();
+                assert!(!told.contains("secretx"), "{line}: {told}");
+            }
+            assert!(text.starts_with("error: "), "{line}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_no_license_names_the_option() {
+        for (line, expected) in [
+            (
+                "list --no-license",
+                "unexpected argument '--no-license' found",
+            ),
+            (
+                "build a b --no-license=SECRETx",
+                "unexpected value '…' for '--no-license' found",
+            ),
+            (
+                "build a b --license x --no-license",
+                "'--license <NAME>' cannot be used with '--no-license'",
+            ),
+            (
+                "wp install -s a b c --no-license --license x",
+                "'--no-license' cannot be used with '--license <NAME>'",
+            ),
+            (
+                "wp install -s a --zip b --no-license",
+                "required arguments were not provided:\n  <PLUGIN>",
+            ),
+            // A misspelling is not quoted, but clap's tip is apvm's own name.
+            ("build a b --no-licence", "exists: '--no-license'"),
+        ] {
+            let (text, _) = everything_told(&words(line));
+            assert!(text.contains(expected), "{line}: {text}");
+        }
+        let (text, _) = everything_told(&words("build a b --no-licence"));
+        assert!(!text.contains("--no-licence"), "{text}");
+    }
+
+    #[test]
+    fn no_license_taken_for_a_value_is_refused() {
+        let message = "a value starts with a dash and 'no-license': the option is \
+                       '--no-license', with two plain hyphens and before any '--'";
+        for (line, usage) in [
+            // As the output directory: the default license would be used.
+            ("build wp-rocket develop –no-license", "Usage: apvm build "),
+            ("build a b —no-license", "Usage: apvm build "),
+            ("build a b –no–license", "Usage: apvm build "),
+            ("build a b –NO-LICENCE", "Usage: apvm build "),
+            ("build a b -- --no-license", "Usage: apvm build "),
+            // As the reference, the plugin or another option's value.
+            ("build wp-rocket –no-license", "Usage: apvm build "),
+            ("build –no-license develop", "Usage: apvm build "),
+            ("build a b --ver –no-license=SECRETx", "Usage: apvm build "),
+            (
+                "wp install -s –no-license wp-rocket develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a wp-rocket –no-license",
+                "Usage: apvm wp install ",
+            ),
+        ] {
+            let (text, document) = everything_told(&words(line));
+            assert!(
+                text.starts_with(&format!("error: {message}\n")),
+                "{line}: {text}"
+            );
+            assert!(text.contains(usage), "{line}: {text}");
+            assert!(!format!("{text}{document}").contains("SECRETx"), "{line}");
+            let document: Value = serde_json::from_str(&document).expect("one document");
+            assert_eq!(document["error"]["message"], message, "{line}");
+            assert_eq!(document["error"]["problems"][0]["location"], "--no-license");
+        }
+        // The first one is named.
+        let (text, _) = everything_told(&words("build a –license –no-license"));
+        assert!(text.contains("'--license <NAME>'"), "{text}");
+        // Not at the start, without a dash, or of a command without the option.
+        for line in [
+            "build a b ./–no-license",
+            "build a no-license",
+            "build a feature-no-license no-license",
+            "build a b –no-cache",
+            "info –no-license",
+        ] {
+            assert!(parse(&words(line)).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_dash_then_no_and_license_is_the_option_no_license() {
+        for arg in [
+            "--no-license",
+            "--NO-LICENCE=x",
+            "--no-license-key",
+            "a --no-license x",
+            "-no-license",
+            "–no-license",
+            "—no–license",
+            "−−no--license",
+        ] {
+            assert!(names_license_option(OsStr::new(arg)), "{arg}");
+            let word = arg.trim_start_matches("a ");
+            let option = license_option_in(OsStr::new(word));
+            assert_eq!(option, Some("--no-license"), "{arg}");
+        }
+        for arg in [
+            "no-license",
+            "--no",
+            "--no-",
+            "--nolicense",
+            "--not-license",
+            "--no-licens",
+            "x--no-license",
+            "--no-no-license",
+        ] {
+            assert!(!names_license_option(OsStr::new(arg)), "{arg}");
+        }
+        let license = license_option_in(OsStr::new(" --license=x"));
+        assert_eq!(license, Some("--license"));
     }
 
     #[test]

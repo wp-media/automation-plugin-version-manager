@@ -47,6 +47,33 @@ pub struct Terminal {
     limit: Duration,
 }
 
+/// Which of a program's streams are the [`Terminal`] it is started on. Another
+/// one is `/dev/null` (stdin) or a pipe (as good as a file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Streams {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+impl Streams {
+    /// A command typed at the terminal, nothing redirected.
+    pub const ALL: Self = Self {
+        stdin: true,
+        stdout: true,
+        stderr: true,
+    };
+
+    /// Every way to redirect at least one of the three.
+    pub fn redirected() -> impl Iterator<Item = Self> {
+        (0..7).map(|kept| Self {
+            stdin: kept & 1 != 0,
+            stdout: kept & 2 != 0,
+            stderr: kept & 4 != 0,
+        })
+    }
+}
+
 impl Terminal {
     /// A new terminal on which `typed` was typed: a line per answer.
     ///
@@ -93,6 +120,30 @@ impl Terminal {
         self
     }
 
+    /// This terminal, but `typed` is typed on it once it shows `question`: the
+    /// answer to a question that drops what was typed before it.
+    pub fn then_at(self, question: &str, typed: &[u8]) -> Self {
+        let mut master = self.master.try_clone().expect("the terminal");
+        let (question, typed) = (question.to_string(), typed.to_vec());
+        let (send, shown) = channel();
+        let source = self.shown;
+        thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut is_asked = false;
+            for more in source {
+                seen.extend_from_slice(&more);
+                if !is_asked && lossy(&seen).contains(&question) {
+                    is_asked = true;
+                    master.write_all(&typed).expect("typed");
+                }
+                if send.send(more).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { shown, ..self }
+    }
+
     /// Type `typed` now.
     pub fn type_now(&self, typed: &[u8]) {
         (&self.master).write_all(typed).expect("typed");
@@ -137,13 +188,33 @@ impl Terminal {
         self
     }
 
-    /// Run `command` (apvm, its arguments set) with this terminal as stdin.
+    /// Run `command` (apvm, its arguments set) with this terminal as stdin and
+    /// its stdout read.
     ///
     /// # Arguments
     ///
     /// * `command` - What to run
     /// * `shown` - Whether stderr is this terminal too, or else a pipe (as
     ///   good as a file, or `/dev/null`)
+    ///
+    /// # Returns, Panics
+    ///
+    /// As [`Self::run_on`].
+    pub fn run(&self, command: Command, shown: bool) -> Output {
+        let streams = Streams {
+            stdout: false,
+            stderr: shown,
+            ..Streams::ALL
+        };
+        self.run_on(command, streams)
+    }
+
+    /// Run `command` (apvm, its arguments set) on this terminal.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - What to run
+    /// * `streams` - Which of its streams are this terminal
     ///
     /// # Returns
     ///
@@ -153,16 +224,14 @@ impl Terminal {
     /// # Panics
     ///
     /// When it still runs at the limit: it is killed first.
-    pub fn run(&self, mut command: Command, shown: bool) -> Output {
-        let slave = || self.slave.try_clone().expect("the terminal");
+    pub fn run_on(&self, mut command: Command, streams: Streams) -> Output {
+        let stream = |is_this: bool, other: fn() -> Stdio| {
+            if is_this { self.slave() } else { other() }
+        };
         command
-            .stdin(slave())
-            .stdout(Stdio::piped())
-            .stderr(if shown {
-                slave().into()
-            } else {
-                Stdio::piped()
-            });
+            .stdin(stream(streams.stdin, Stdio::null))
+            .stdout(stream(streams.stdout, Stdio::piped))
+            .stderr(stream(streams.stderr, Stdio::piped));
         let mut child = spawn_retrying_busy(|| command.spawn()).expect("apvm starts");
         let deadline = Instant::now() + self.limit;
         let stdout = child.stdout.take().map(read_apart);

@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::slice;
 
 use apvm_core::LicenseStore;
 use clap::CommandFactory;
@@ -230,4 +231,91 @@ fn without_the_option_neither_the_licenses_nor_the_config_are_read() {
     };
     let license = args.license(&registry, Some(&build)).expect("not read");
     assert_eq!(license, None);
+}
+
+/// What `install -s shop <args>` warns of when prepared with the licenses at
+/// `licenses`: the notes' warnings.
+fn warnings_with(scene: &Scene, licenses: PathBuf, args: &[&str]) -> Vec<RunWarning> {
+    let args = parse(&[&["-s", "shop"], args].concat()).expect("parses");
+    let unused = scene.dir.path().join("unused");
+    let context = Context {
+        inventory: &unused,
+        log_dir: &unused,
+        hints: &scene.hints,
+    };
+    let build = args.builds().then(|| BuildContext {
+        licenses,
+        ..context_recording(&Rc::new(Cell::new(false)))
+    });
+    let registry = ProjectRegistry::with_known_projects();
+    let prepared = block_on(args.prepared(&context, &registry, build));
+    let (_, notes, packager) = prepared.expect("prepared");
+    let license = packager.and_then(|it| it.request().license.clone());
+    assert_eq!(license, None, "the default is used");
+    notes.warnings
+}
+
+#[test]
+fn a_default_license_is_not_used_which_is_warned_about() {
+    let scene = Scene::new();
+    let licenses = scene.dir.path().join("licenses.json");
+    let rocket = &["wp-rocket", "develop"][..];
+    let warnings = |args: &[&str]| warnings_with(&scene, licenses.clone(), args);
+    assert_eq!(warnings(rocket), [], "none is set");
+
+    let store = LicenseStore::new(&licenses);
+    assert!(store.set_default("reseller").expect("set"));
+    let warning = RunWarning {
+        kind: "default_license_not_used",
+        file: None,
+        message: "the default license is not used for installs: pass --license <NAME> to put one \
+                  on the sites, or --no-license"
+            .into(),
+    };
+    for more in [&[][..], &["--dry-run"], &["--json"], &["--trust-fork"]] {
+        let args = [rocket, more].concat();
+        assert_eq!(warnings(&args), slice::from_ref(&warning), "{args:?}");
+    }
+    let zip = alpha(scene.dir.path());
+    let zip = zip.to_str().expect("UTF-8");
+    for args in [
+        &["wp-rocket", "develop", "--no-license"][..],
+        &["backwpup", "develop", "--variants", "free"],
+        &["--zip", zip],
+    ] {
+        assert_eq!(warnings(args), [], "{args:?}");
+    }
+    // Neither file is read: broken ones stop nothing.
+    let default = scene.dir.path().join("licenses.json.default");
+    for file in [&licenses, &default] {
+        std::fs::write(file, "broken").expect("file");
+    }
+    assert_eq!(warnings(rocket), [warning]);
+}
+
+#[test]
+fn a_license_named_leaves_nothing_to_warn_about() {
+    let scene = Scene::new();
+    let made = Rc::new(Cell::new(false));
+    let build = scene.build(&made, &scene.dir.path().join("cache"));
+    LicenseStore::new(&build.licenses)
+        .set_default("reseller")
+        .expect("set");
+    let registry = ProjectRegistry::with_known_projects();
+    let warned = |args: &[&str]| {
+        let args = parse(args).expect("parses");
+        args.leaves_default_out(&registry, Some(&build))
+    };
+    assert!(warned(&LICENSED[..4]));
+    assert!(!warned(LICENSED));
+}
+
+#[test]
+fn no_license_needs_a_build_and_excludes_a_license() {
+    let args = parse(&[&LICENSED[..4], &["--no-license"]].concat()).expect("parses");
+    assert!(args.build.is_some_and(|source| source.no_license));
+    let error = parse(&["-s", "shop", "--zip", "a.zip", "--no-license"]).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    let error = parse(&[LICENSED, &["--no-license"]].concat()).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
 }

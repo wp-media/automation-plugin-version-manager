@@ -6,6 +6,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use crate::build::{add_licensed, add_repository, script_of, told};
+use crate::common::key;
 use crate::common::terminal::Terminal;
 use crate::common::{assert_exit, stderr, stdout};
 use crate::lab::{self, Lab};
@@ -52,6 +53,13 @@ fn with_broken_build() -> Option<Scene> {
 fn with_licensed_build() -> Option<Scene> {
     let scene = site()?;
     add_licensed(&scene);
+    Some(scene)
+}
+
+/// [`with_licensed_build`], with its license the default.
+fn with_default_license() -> Option<Scene> {
+    let scene = with_licensed_build()?;
+    key::set_default(scene.sandbox());
     Some(scene)
 }
 
@@ -109,6 +117,13 @@ pub const ROWS: &[Row] = &[
             Sample {
                 case: "license",
                 ..sample(with_licensed_build, INSTALL_LICENSED)
+            },
+            Sample {
+                case: "default-license-not-used",
+                ..sample(
+                    with_default_license,
+                    &["-s", "lab", "wp-rocket", "branch:develop", "--dry-run"],
+                )
             },
             Sample {
                 case: "build-failed",
