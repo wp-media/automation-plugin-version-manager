@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1.1 and P1.2 are done, P1.3 is in audit. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Two follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1.1, P1.2 and P3.1 are done, P1.3 is in audit. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Two follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md).
 
 ## TL;DR
 
@@ -309,23 +309,17 @@ The variable `container` is no sign. So GitHub's container jobs, devcontainers a
 
 ### 3.8 Builders
 
-New methods of `Builder`, with defaults, so other implementations compile and answer E12:
+`Builder` has, with defaults, so other implementations compile and answer E12: `supports_container`, `container_commands`, `container_artifacts` (P3.1; `core/src/build/plugins/mod.rs`). P7.1 adds:
 
 ```rust
-/// Whether it can be built in a container. Default: `false`.
-fn supports_container(&self) -> bool { false }
-/// Commands for a POSIX shell in the image. Default: `setup_commands` then `build_commands`.
-fn container_commands(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<BuildStep>;
-/// Where each zip is. Default: none.
-fn container_artifacts(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<ContainerArtifact>; // {variant_id, dir, glob}
 /// Private Composer libraries it needs (P7.1). Default: none.
 fn private_libraries(&self) -> &'static [PrivateLibrary] { &[] }                                                  // {package, repo: "owner/name"}
 ```
 
-`context` then holds `/work/<repo>` and `/work`; the commands already take their paths from it.
+`context` must hold `/work/<repo>` and `/work`; the commands run in `/work/<repo>` and take their paths from it.
 
-- **WP Rocket:** `build_commands_unix` loses its `#[cfg(unix)]` and is returned on every host. Zip: `/work`, `wp-rocket-<version>.zip`.
-- **Imagify:** first `composer remove --dev --no-update roave/security-advisories` when `composer.json` names it (`grep -q … || exit 0`; label `Preparing Composer`; F4, F5), then the official script. Zip: `generatedpackages`. Imagify can thus be built from Windows too: `ensure_platform_supported` is asked only for system builds.
+- **WP Rocket:** the Unix commands on every host. Zip: `/work`, `wp-rocket-<version>.zip`.
+- **Imagify:** first a step that takes `roave/security-advisories` out of `require-dev` when `composer.json` names it (`Preparing Composer`; F4, F5), then the official script. Zip: `/work/<repo>/generatedpackages`, `imagify-<version>.zip`. A `composer.json` that Composer refuses fails in that step, with Composer's message. Imagify can thus be built from Windows too: `ensure_platform_supported` is asked only for system builds.
 - **BackWPup:** `false` until P7.2.
 - Hooks (`pre_build_hook`, `build_hook`, `post_build_hook`) are not called: they clean the host's tree or replace shell tools on Windows. CI compares container and host results (P6.1).
 
@@ -465,9 +459,8 @@ Order, at most three workers:
 - Before P5.1 nothing else makes such images: the help says `Show or remove the images apvm makes for builds in a container`, and no option of a build is named yet.
 - Tests: images of three hashes, a running container kept, an interrupted making (digest only) removed, dry run, engine down, JSON.
 
-### P3.1 — Builders · S · easy · Depends: P1.2, P1.3 · ∥ P2.1, P3.2
-- `core/src/build/plugins/{mod.rs,wpr.rs,imagify.rs}`; `core/Cargo.toml` and `core/src/lib.rs` (`pub use apvm_container as container;`). §3.8 without `private_libraries`.
-- Tests: WP Rocket's commands on a Windows path are the Unix ones with `/work` (runs in Windows CI); Imagify's order, with and without the package in `composer.json`; default of an unknown builder.
+### P3.1 — Builders · done · ∥ P2.1, P3.2
+- §3.8; `apvm_core::container` is the crate `apvm-container`. For P3.3: `ContainerArtifact { variant_id, dir, glob }`, `dir` absolute in the container; the zip keeps its name. Run with these commands in the lab (Podman, PHP 7.4): both plugins build, platform check 70400. Imagify's script is `export-ignore`: `git archive` would leave it out of the sources.
 
 ### P3.2 — Sources as a tar · S · medium · Depends: P1.3 · ∥ P2.1, P3.1
 - New `core/src/build/sources.rs`, `core/src/build/mod.rs`, root and core `Cargo.toml` (`tar`). §3.5's tar and short `.git`: `pack(checkout: &Path, extra: Option<&Path>, workspace: &Path) -> Result<File>`, where the content of the folder `extra` lands in `/work` itself (for P7.1; `None` until then); git runs as elsewhere in `core/src/git`. Until P3.3 uses it: `#[cfg_attr(not(test), expect(dead_code, reason = "used by container builds"))]`.

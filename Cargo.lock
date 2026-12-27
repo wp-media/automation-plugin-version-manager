@@ -110,6 +110,7 @@ name = "apvm-core"
 version = "3.9.0"
 dependencies = [
  "apvm-config",
+ "apvm-container",
  "apvm-process",
  "apvm-sites",
  "apvm-storage",

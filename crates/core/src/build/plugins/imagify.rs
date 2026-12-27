@@ -46,12 +46,16 @@
 //! instead of a cryptic error from inside the script.
 //!
 //! That toolchain (`bash`, `rsync`, `zip`) is not available on Windows, so
-//! **Imagify is Unix-only**. [`ensure_platform_supported`](Builder::ensure_platform_supported)
+//! **Imagify is Unix-only** on the system itself. [`ensure_platform_supported`](Builder::ensure_platform_supported)
 //! rejects a Windows build up front with an actionable
 //! [`Error::PlatformUnsupported`]
 //! rather than failing partway through the script. Build on macOS or Linux, or
 //! use WSL (Windows Subsystem for Linux). This mirrors the Rust
 //! `imagify_build_e2e` integration test, which is itself `#![cfg(unix)]`.
+//!
+//! A build in a container has that toolchain on every host. It takes one step
+//! more, before the script: without `roave/security-advisories` the plugin can be built
+//! with its own lowest PHP.
 //!
 //! (WP Rocket, by contrast, reimplements its packaging natively in Rust and so
 //! builds on Windows; Imagify deliberately reuses the upstream script to avoid
@@ -78,7 +82,7 @@ use crate::error::Error;
 use super::super::BuildContext;
 use super::super::progress::{BuildEvent, BuildStep, ProgressReporter};
 use super::{
-    BuildArtifact, Builder, ToolDependency, VersionOverride, VersionRequirement,
+    BuildArtifact, Builder, ContainerArtifact, ToolDependency, VersionOverride, VersionRequirement,
     detect_wordpress_plugin_version, rewrite_wordpress_plugin_version,
 };
 
@@ -109,6 +113,30 @@ const ARTIFACT_SUBDIR: &str = "generatedpackages";
 /// Used by `pre_build_hook` to clean up artifacts from previous builds
 /// regardless of which version produced them.
 const ARTIFACT_GLOB: &str = "imagify-*.zip";
+
+/// Development package that a build in a container leaves out: it conflicts
+/// with every PHP that is not its newest patch release, so Composer finds no
+/// solution with the plugin's lowest one, not even with `--no-dev`. It only
+/// keeps versions with known holes out, which Composer 2.11 does by itself, and
+/// `composer.json` is not in the zip.
+const BLOCKED_PACKAGE: &str = "roave/security-advisories";
+
+/// The step that takes [`BLOCKED_PACKAGE`] out of the `composer.json` in the
+/// container.
+///
+/// It does nothing when the file does not name the package, or is missing. The
+/// `/` may be written `\/`, as PHP's `json_encode` does. A file that Composer
+/// cannot read ends the build here, with Composer's own message.
+fn drop_blocked_package() -> BuildStep {
+    let name = BLOCKED_PACKAGE.replace('/', r"\\?/");
+    BuildStep::new(
+        "Preparing Composer",
+        format!(
+            "if grep -qsiE '\"{name}\"' composer.json; then \
+             composer remove --dev --no-update --no-interaction {BLOCKED_PACKAGE}; fi"
+        ),
+    )
+}
 
 /// Build the versioned artifact filename.
 ///
@@ -323,6 +351,41 @@ impl Builder for ImagifyBuilder {
             source_path: relative,
             target_name: name,
         }])
+    }
+
+    // =========================================================================
+    // Builds in a Container
+    // =========================================================================
+
+    fn supports_container(&self) -> bool {
+        true
+    }
+
+    /// The official script as on the system, after a step that makes it work
+    /// with the plugin's lowest PHP: `roave/security-advisories` prevents that.
+    fn container_commands(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        variants: &[&str],
+    ) -> Vec<BuildStep> {
+        let mut steps = vec![drop_blocked_package()];
+        steps.extend(self.build_commands(context, version, variants));
+        steps
+    }
+
+    /// The zip is where the script writes it, in the repository.
+    fn container_artifacts(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        _variants: &[&str],
+    ) -> Vec<ContainerArtifact> {
+        vec![ContainerArtifact {
+            variant_id: None,
+            dir: format!("{}/{ARTIFACT_SUBDIR}", context.repo_dir().display()),
+            glob: artifact_name(version),
+        }]
     }
 
     // =========================================================================
@@ -637,6 +700,105 @@ mod tests {
         let cmds_a = builder().build_commands(&context, "2.3.0", &[]);
         let cmds_b = builder().build_commands(&context, "2.3.0", &["nonexistent"]);
         assert_eq!(cmds_a, cmds_b);
+    }
+
+    // =========================================================================
+    // Builds in a Container
+    // =========================================================================
+
+    #[test]
+    fn a_container_gets_one_step_before_the_same_script() {
+        let context = BuildContext::new("/work/imagify".into(), "/work".into());
+        let script = BuildStep::new(
+            "Building Imagify plugin",
+            r#"bash bin/build-zip.sh "imagify-2.3.6.zip""#,
+        );
+        assert_eq!(
+            builder().container_commands(&context, "2.3.6", &["ignored"]),
+            [
+                BuildStep::new(
+                    "Preparing Composer",
+                    r#"if grep -qsiE '"roave\\?/security-advisories"' composer.json; then "#
+                        .to_string()
+                        + "composer remove --dev --no-update --no-interaction \
+                           roave/security-advisories; fi",
+                ),
+                script.clone(),
+            ]
+        );
+        // On the system there is no such step.
+        assert_eq!(builder().build_commands(&context, "2.3.6", &[]), [script]);
+        assert_eq!(
+            builder().container_artifacts(&context, "2.3.6", &["ignored"]),
+            [ContainerArtifact {
+                variant_id: None,
+                dir: "/work/imagify/generatedpackages".to_string(),
+                glob: "imagify-2.3.6.zip".to_string(),
+            }]
+        );
+    }
+
+    /// Runs the real step in a shell, with a stand-in for Composer.
+    #[test]
+    #[cfg(unix)]
+    fn composer_is_asked_only_when_composer_json_names_the_package() {
+        const NAME: &str = "composer_is_asked_only_when_composer_json_names_the_package";
+        crate::build::stand_ins::in_child(module_path!(), NAME, |tools| {
+            tools.put("composer", "exit 0");
+            let dir = TempDir::new().unwrap();
+            let run = || {
+                let mut shell = std::process::Command::new("sh");
+                let step = drop_blocked_package().command;
+                shell.arg("-c").arg(step).current_dir(dir.path());
+                shell.output().unwrap()
+            };
+            let asked = "remove --dev --no-update --no-interaction roave/security-advisories";
+            for (content, expected) in [
+                (None, None),
+                (Some(""), None),
+                (Some(r#"{"require-dev": {"phpunit/phpunit": "^9"}}"#), None),
+                (
+                    Some(r#"{"require-dev": {"roave/security-advisories-x": "1"}}"#),
+                    None,
+                ),
+                (
+                    Some(r#"{"require-dev": {"x-roave/security-advisories": "1"}}"#),
+                    None,
+                ),
+                (
+                    Some(
+                        "{\r\n\"require-dev\": {\r\n\"roave/security-advisories\": \"dev-master\"}}",
+                    ),
+                    Some(asked),
+                ),
+                (
+                    Some(r#"{"require-dev":{"roave\/security-advisories":"dev-latest"}}"#),
+                    Some(asked),
+                ),
+                (
+                    Some(r#"{"require-dev":{"Roave/Security-Advisories":"dev-latest"}}"#),
+                    Some(asked),
+                ),
+            ] {
+                if let Some(content) = content {
+                    std::fs::write(dir.path().join("composer.json"), content).unwrap();
+                }
+                let out = run();
+                assert!(out.status.success(), "{content:?}: {out:?}");
+                assert!(out.stderr.is_empty(), "{content:?}: {out:?}");
+                let runs = tools.runs("composer");
+                assert_eq!(runs.len(), usize::from(expected.is_some()), "{content:?}");
+                if let Some(expected) = expected {
+                    assert!(runs[0].ends_with(&format!(": {expected}")), "{runs:?}");
+                }
+            }
+
+            // Composer's failure is the step's, with its own message.
+            tools.put("composer", "echo 'Parse error' >&2; exit 1");
+            let out = run();
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "Parse error\n");
+        });
     }
 
     // =========================================================================

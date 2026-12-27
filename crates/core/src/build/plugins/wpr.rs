@@ -28,6 +28,9 @@
 //!    build tooling (see [`ZIP_EXCLUSIONS`])
 //! 5. Clean up the temporary directory
 //!
+//! In a container the same steps run on every host, Windows included: 2 to 4 as
+//! the shell commands of a Unix build. 1 and 5 have nothing to do there.
+//!
 //! # Variants
 //!
 //! WP Rocket is a single-variant plugin — it produces one zip file.
@@ -44,7 +47,7 @@ use super::super::fs::ExclusionPattern;
 use super::super::fs::{copy_dir_with_exclusions, create_zip_archive};
 use super::super::progress::{BuildEvent, BuildStep, ProgressReporter};
 use super::{
-    BuildArtifact, Builder, ToolDependency, VersionOverride, VersionRequirement,
+    BuildArtifact, Builder, ContainerArtifact, ToolDependency, VersionOverride, VersionRequirement,
     detect_wordpress_plugin_version, rewrite_wordpress_plugin_version,
 };
 
@@ -151,7 +154,6 @@ const ZIP_EXCLUSIONS: &[ExclusionPattern<'static>] = &[
 /// Root-anchored patterns are prefixed with [`PLUGIN_DIR_NAME`] so they match
 /// only the archive's top level; depth-independent patterns keep the leading
 /// `*/` wildcard.
-#[cfg(any(unix, test))]
 fn zip_exclude_flags() -> String {
     ZIP_EXCLUSIONS
         .iter()
@@ -414,6 +416,39 @@ impl Builder for WpRocketBuilder {
     }
 
     // =========================================================================
+    // Builds in a Container
+    // =========================================================================
+
+    fn supports_container(&self) -> bool {
+        true
+    }
+
+    /// The Unix commands on every host: the container is Linux, also when
+    /// apvm runs on Windows.
+    fn container_commands(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        _variants: &[&str],
+    ) -> Vec<BuildStep> {
+        self.build_commands_unix(context, version)
+    }
+
+    /// The zip is in the workspace, beside the repository.
+    fn container_artifacts(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        _variants: &[&str],
+    ) -> Vec<ContainerArtifact> {
+        vec![ContainerArtifact {
+            variant_id: None,
+            dir: context.workspace_dir().display().to_string(),
+            glob: artifact_name(version),
+        }]
+    }
+
+    // =========================================================================
     // WordPress Plugin Identity
     // =========================================================================
 
@@ -491,7 +526,8 @@ fn php_quoted(value: &str) -> String {
 // =============================================================================
 
 impl WpRocketBuilder {
-    /// Generate Unix build commands using shell tools (mkdir, rsync, composer, zip).
+    /// Generate Unix build commands using shell tools (mkdir, rsync, composer, zip),
+    /// for a build on a Unix system and for one in a container on any host.
     ///
     /// The original shell script runs from the **parent** of the repository
     /// directory and references the repo by name. Here we use absolute paths
@@ -506,7 +542,6 @@ impl WpRocketBuilder {
     ///     ├── .git/
     ///     └── wp-rocket.php
     /// ```
-    #[cfg(unix)]
     fn build_commands_unix(&self, context: &BuildContext, version: &str) -> Vec<BuildStep> {
         let repo_dir = context.repo_dir().display();
         let workspace_dir = context.workspace_dir().display();
@@ -989,6 +1024,59 @@ mod tests {
         assert!(
             commands[3].command.contains(&zip_exclude_flags()),
             "zip command should carry the rendered exclude flags"
+        );
+    }
+
+    /// Written out in full, for every host: the Windows CI proves that a
+    /// container gets the Unix commands there too, with the container's paths.
+    #[test]
+    fn a_container_gets_the_unix_commands_with_its_own_paths_on_every_host() {
+        let context = BuildContext::new("/work/wp-rocket".into(), "/work".into());
+        let steps = builder().container_commands(&context, "3.24.5", &["ignored"]);
+        let expected = [
+            (
+                "Creating staging directory",
+                "mkdir -p /work/wp-rocket-tmp/wp-rocket/",
+            ),
+            (
+                "Copying source files to staging",
+                "rsync -av /work/wp-rocket/ /work/wp-rocket-tmp/wp-rocket/ \
+                 --exclude node_modules --exclude vendor --exclude bin --exclude src \
+                 --exclude tests --exclude .git --exclude .github --exclude .tx",
+            ),
+            (
+                "Installing production dependencies",
+                "cd /work/wp-rocket-tmp/wp-rocket && \
+                 composer install --no-dev --no-scripts --no-interaction",
+            ),
+            (
+                "Creating plugin archive",
+                "cd /work/wp-rocket-tmp && zip -r /work/wp-rocket-3.24.5.zip wp-rocket \
+                 -x \"*/.*\" -x \"*/gulpfile.js\" -x \"wp-rocket/package*\" -x \"wp-rocket/php*\"",
+            ),
+        ];
+        assert_eq!(
+            steps,
+            expected.map(|(label, command)| BuildStep::new(label, command))
+        );
+        assert_eq!(
+            builder().container_artifacts(&context, "3.24.5", &["ignored"]),
+            [ContainerArtifact {
+                variant_id: None,
+                dir: "/work".to_string(),
+                glob: "wp-rocket-3.24.5.zip".to_string(),
+            }]
+        );
+    }
+
+    /// So the full text above holds for a build on the system too.
+    #[test]
+    #[cfg(unix)]
+    fn a_unix_system_runs_what_a_container_runs() {
+        let (_ws, context) = test_context();
+        assert_eq!(
+            builder().build_commands(&context, "3.24.5", &[]),
+            builder().container_commands(&context, "3.24.5", &[])
         );
     }
 
