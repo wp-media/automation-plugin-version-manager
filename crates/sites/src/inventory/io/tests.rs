@@ -600,60 +600,42 @@ fn an_unopenable_lock_file_is_a_located_error_and_nothing_is_written() {
 }
 
 #[test]
-fn temp_names_are_hidden_and_unique() {
-    let a = temp_name(OsStr::new("inventory.json"));
-    let b = temp_name(OsStr::new("inventory.json"));
-    assert_ne!(a, b);
-    let a = a.to_string_lossy().into_owned();
-    let prefix = format!(".inventory.json.{}.", std::process::id());
-    assert!(a.starts_with(&prefix) && a.ends_with(".tmp"), "{a}");
-}
-
-#[test]
-fn a_leftover_temp_file_is_skipped_never_overwritten() {
-    let dir = TempDir::new();
-    let path = dir.inventory();
-    let stale = dir.0.join(".stale.tmp");
-    fs::write(&stale, "stale").unwrap();
-    let mut names = [".stale.tmp", ".fresh.tmp"].into_iter().map(OsString::from);
-    let (temp, file) = TempPath::create_named(&path, || names.next().unwrap_or_default()).unwrap();
-    assert_eq!(temp.path, dir.0.join(".fresh.tmp"));
-    assert_eq!(fs::read_to_string(&stale).unwrap(), "stale");
-    drop(file);
-    drop(temp);
-    // Dropped without a rename: the temp file is gone, the leftover stays.
-    assert_eq!(dir.names(), [".stale.tmp"]);
-
-    // Every name taken: an error naming the target.
-    let err = TempPath::create_named(&path, || OsString::from(".stale.tmp")).unwrap_err();
-    assert!(
-        matches!(&err, Error::InventoryIo { context: WRITE_CONTEXT, path: at, source }
-            if at == &path && source.kind() == io::ErrorKind::AlreadyExists),
-        "{err:?}"
-    );
-}
-
-#[test]
-fn lock_and_parent_names() {
-    assert_eq!(
-        sibling(Path::new("/x/inventory.json"), LOCK_SUFFIX).unwrap(),
-        Path::new("/x/inventory.json.lock")
-    );
-    assert_eq!(
-        sibling(Path::new("inventory.json"), LOCK_SUFFIX).unwrap(),
-        Path::new("inventory.json.lock")
-    );
-    assert_eq!(parent_dir(Path::new("inventory.json")), Path::new("."));
-    assert_eq!(parent_dir(Path::new("/x/inventory.json")), Path::new("/x"));
-    assert!(sibling(Path::new("/"), LOCK_SUFFIX).is_err());
-    // A name is accepted only as the path's last text.
-    assert_eq!(
-        file_name(Path::new("a/inventory.json")).unwrap(),
-        "inventory.json"
-    );
-    for path in ["", "/", "..", "a/..", "a/b/", "a/b/.", "a/b//"] {
-        assert!(file_name(Path::new(path)).is_err(), "{path:?}");
+fn file_errors_become_the_inventorys_field_by_field_in_its_words() {
+    let path = PathBuf::from("/x/inventory.json");
+    for (context, words) in [
+        (CONTEXTS.path, "invalid inventory path"),
+        (CONTEXTS.dir, "cannot create the inventory directory"),
+        (CONTEXTS.read, "cannot read the inventory"),
+        (CONTEXTS.write, "cannot write the inventory"),
+        (CONTEXTS.open_lock, "cannot open the inventory lock file"),
+        (CONTEXTS.lock, "cannot lock the inventory with"),
+    ] {
+        let err = inventory_error(FileError::Io {
+            context,
+            path: path.clone(),
+            source: io::Error::other("boom"),
+        });
+        assert_eq!(err.code(), Code::InventoryIo);
+        assert_eq!(err.to_string(), format!("{words} /x/inventory.json: boom"));
     }
+    let err = inventory_error(FileError::NotAFile {
+        path: path.clone(),
+        found: FileKind::Special,
+    });
+    assert_eq!(err.code(), Code::InventoryIo);
+    assert_eq!(
+        err.to_string(),
+        "refusing /x/inventory.json: it is a special file, not a regular file"
+    );
+    let err = inventory_error(FileError::Busy {
+        path,
+        waited: LOCK_WAIT,
+    });
+    assert_eq!(err.code(), Code::InventoryLocked);
+    assert_eq!(
+        err.to_string(),
+        "cannot lock the inventory with /x/inventory.json: another process held it for 10 s"
+    );
 }
 
 #[test]
@@ -931,42 +913,6 @@ fn a_zero_wait_tries_once() {
     );
     drop(held);
     assert!(load(&path).unwrap().server("eu-1").is_some());
-}
-
-#[test]
-fn a_zero_wait_polls_a_busy_lock_exactly_once() {
-    // Counted, not timed: a loaded machine cannot fail it.
-    let mut attempts = 0;
-    let err = poll_lock(
-        || {
-            attempts += 1;
-            Err(TryLockError::WouldBlock)
-        },
-        Path::new("inventory.json.lock"),
-        Duration::ZERO,
-    )
-    .unwrap_err();
-    assert!(matches!(err, Error::InventoryLocked { .. }), "{err:?}");
-    assert_eq!(attempts, 1);
-}
-
-#[test]
-fn a_busy_lock_is_polled_again_until_free_within_the_wait() {
-    let mut attempts = 0;
-    poll_lock(
-        || {
-            attempts += 1;
-            if attempts < 3 {
-                Err(TryLockError::WouldBlock)
-            } else {
-                Ok(())
-            }
-        },
-        Path::new("inventory.json.lock"),
-        Duration::from_secs(600),
-    )
-    .unwrap();
-    assert_eq!(attempts, 3);
 }
 
 #[test]
@@ -2012,20 +1958,6 @@ mod symlinks {
         };
         let file = open_existing(&path, READ_CONTEXT, &mut open).unwrap();
         assert!(file.is_none());
-    }
-
-    #[test]
-    fn same_entry_tells_files_apart() {
-        let dir = TempDir::new();
-        let (a, b) = (dir.0.join("a"), dir.0.join("b"));
-        fs::write(&a, "").unwrap();
-        fs::write(&b, "").unwrap();
-        let meta = |p: &Path| fs::symlink_metadata(p).unwrap();
-        let opened = |p: &Path| File::open(p).unwrap().metadata().unwrap();
-        assert!(same_entry(&meta(&a), &opened(&a)));
-        assert!(!same_entry(&meta(&a), &opened(&b)));
-        // A directory is never "the same regular file".
-        assert!(!same_entry(&meta(&dir.0), &opened(&dir.0)));
     }
 
     #[test]
