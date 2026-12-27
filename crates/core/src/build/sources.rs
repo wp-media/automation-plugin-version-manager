@@ -60,8 +60,9 @@ const FAILED: &str = "Failed to pack";
 ///
 /// # Returns
 ///
-/// The tar, ready to be read from its start. It has no name on the disk and
-/// is gone once it is closed.
+/// The tar, ready to be read from its start. Only this process can open it, and
+/// it is gone once it is closed. On Windows its name stays in `workspace` until
+/// then, so close it before that folder is removed.
 ///
 /// # Errors
 ///
@@ -75,8 +76,10 @@ pub(crate) async fn pack(checkout: &Path, extra: Option<&Path>, workspace: &Path
         let checkout = apvm_sites::printable(&checkout.to_string_lossy());
         Error::Build(format!("cannot pack '{checkout}': it has no folder name"))
     })?);
-    let modes = CommittedModes::of(checkout).await?;
+    // First, as it refuses a folder without a `.git`: any other question git
+    // would answer about a repository around it, or with an error of its own.
     let git = short_git::create(checkout, workspace).await?;
+    let modes = CommittedModes::of(checkout).await?;
 
     let mut tar = SourceTar::create_in(workspace)?;
     let work_tree = Tree {
@@ -140,7 +143,7 @@ impl Level {
 
 /// The tar being written.
 struct SourceTar {
-    /// Writes into a file without a name.
+    /// Writes into a file that is gone once it is closed.
     tar: tar::Builder<BufWriter<File>>,
 }
 
