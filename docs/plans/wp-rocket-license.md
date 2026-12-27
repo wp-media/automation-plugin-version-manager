@@ -82,11 +82,11 @@ Status: **planned** for **3.8.0** ([issue #1](https://github.com/wp-media/automa
 - Any program running as you can read `licenses.json`, **including approved fork code and the npm/composer scripts of any build**. File modes separate users, not programs. An encrypted file would need its own secret; the system keychain would need a large dependency and does not work on servers and CI.
 - Whoever has the zip has the key. So do the administrators of the sites it is installed on, until WP Rocket deletes the file (§1).
 - **A licensed zip in a clone** is left out by its name only (D15). It is packed if you rename it, unpack it there, or commit it.
-- A key of 8 characters can be guessed from the zip's SHA-256 by someone who has the email and the same build. That hash appears in the CLI's error for an upload that arrived damaged (`upload_corrupted`), in napi's `installBuild()` report (`packages[].sha256`), and in a run log if you install the licensed zip later with `--zip`. Documented.
+- A key of 8 characters can be guessed from the zip's SHA-256 by someone who has the email and the same build. That hash appears in the CLI's error for an upload that arrived damaged (`upload_corrupted`), in napi's `installBuild()` report (`packages[].sha256`), and in a run log if you install the licensed zip later with `--zip`. Documented. `installBuild()` with `logDir` would write it into the run log too (`package_record`, `sites/src/ops/words.rs`): P6 leaves it out there.
 - Windows has no `0600`: the file is as private as your profile folder, like `config.json` with the token.
 - The key stays in memory until apvm exits; no wiping.
 
-**Leftovers after a kill or Ctrl-C** (all readable only by you): `.licenses.json.*.tmp` next to `licenses.json`, with keys, until the next `license add` or `license remove` that finds its license; `.apvm-licensed-*.tmp` in the output directory (a window of milliseconds, the key goes in last; D15 covers it); an `apvm-license-*` folder in the temporary directory, **without a key**, which no sweep removes; the private `apvm-deploy-*` folder of `wp install`, removed by a later install after 24 h; the staging folder on the site, the same. These are today's rules (`deploy/private_dir.rs`, `sites/src/remote/staging.rs`).
+**Leftovers after a kill or Ctrl-C** (all readable only by you): `.licenses.json.*.tmp` next to `licenses.json`, with keys, until the next `license add` or `license remove` that finds its license; `.apvm-licensed-*.tmp` in the output directory (a window of milliseconds, the key goes in last; D15 covers it); an `apvm-license-*` folder in the temporary directory, **without a key**, which no sweep removes; the private `apvm-deploy-*` folder of `wp install`, with the licensed zip, removed by a later install after 24 h on Unix, but on Windows only by hand; the staging folder on the site, removed by a later install after 24 h. These are today's rules (`deploy/private_dir.rs`, `sites/src/remote/staging.rs`).
 
 ## 4. Phases
 
@@ -120,7 +120,7 @@ After every phase develop is complete: P1 to P3 add nothing a user of the CLI or
 **New `core/src/license.rs`** (`pub mod license` in `lib.rs`; re-export `License`, `LicenseError`):
 
 ```rust
-/// Private fields; Clone, PartialEq, Eq. Debug is written by hand: key: "***".
+/// Private fields; Clone, PartialEq, Eq. Debug is written by hand and shows the name only: email: "***", key: "***".
 pub struct License { name: String, email: String, key: String }
 
 impl License {
@@ -176,7 +176,7 @@ fn license_file(&self, _license: &License) -> Option<LicenseFile> { None }
 
 **Errors:** `Error::License(#[from] LicenseError)`, `#[error("{0}")]`, in `core/src/error.rs`; `deploy::error_code` → `invalid_input`; `napi/src/error.rs`, `core_error_status` → `InvalidArg` (its `match` is exhaustive, so this belongs here).
 
-**Tests:** each rule at its limits (names of 0/1/64/65 characters; keys of 7/8/9 characters, with `_` and `-`, with `.` or a space inside (refused); emails of 254/255, two `@`, no dot, `a..b@x.yz` accepted, non-ASCII refused). Hostile values refused for every field: `a');system('id');//`, `\`, `'`, `"`, `$x`, `<?php`, `?>`, newline, CR, NUL, a right-to-left mark, full-width letters. `php_quoted` on its own with the same values. The generated file against a golden string. `{:?}` of `License`, `LicenseFile` and of each error holds no key. Only `wp-rocket` returns a file. `may_hold_license`: true for every `licensed_name` (longest version and name included), for `… (1).zip`, upper case, the temporary name; false for `wp-rocket-3.23.5.zip`, `licensed.zip`, `a-licensed-b.txt`, `.apvm-config-x.tmp`. **PHP** (when `php` is installed, else a message and return, as the `zip` test in `wpr.rs` does): `php -l` accepts it; included with `ABSPATH` defined, the constants have the values; an already defined constant wins; without `ABSPATH` nothing is printed; `php_quoted` of every hostile value evaluates to exactly that value.
+**Tests:** each rule at its limits (names of 0/1/64/65 characters; keys of 7/8/9 characters, with `_` and `-`, with `.` or a space inside (refused); emails of 254/255, two `@`, no dot, `a..b@x.yz` accepted, non-ASCII refused). Hostile values refused for every field: `a');system('id');//`, `\`, `'`, `"`, `$x`, `<?php`, `?>`, newline, CR, NUL, a right-to-left mark, full-width letters. `php_quoted` on its own with the same values. The generated file against a golden string. `{:?}` of `License`, `LicenseFile` and of each error holds no key, that of `License` no email either. Only `wp-rocket` returns a file. `may_hold_license`: true for every `licensed_name` (longest version and name included), for `… (1).zip`, upper case, the temporary name; false for `wp-rocket-3.23.5.zip`, `licensed.zip`, `a-licensed-b.txt`, `.apvm-config-x.tmp`. **PHP** (when `php` is installed, else a message and return, as the `zip` test in `wpr.rs` does): `php -l` accepts it; included with `ABSPATH` defined, the constants have the values; an already defined constant wins; without `ABSPATH` nothing is printed; `php_quoted` of every hostile value evaluates to exactly that value.
 
 **Docs:** `core/README.md` (Plugin Builders, Error Handling).
 
@@ -455,7 +455,7 @@ Refusal hint for `Exists`: `pass --replace to replace it`. Declined: as `group r
 
 **Goal:** an install can build its package with a license.
 
-`core/src/deploy.rs`: `BuildPackageRequest::license: Option<License>` (`#[non_exhaustive]`, so compatible), setter, passed on in `build_request`; `log_line` ends ` license 'reseller'` (through `log_quoted`), **after** the limits that L-P1 appends; `Apvm::install_build` checks `registry.license_file` before any site is contacted; `error_code` as P1.
+`core/src/deploy.rs`: `BuildPackageRequest::license: Option<License>` (`#[non_exhaustive]`, so compatible), setter, passed on in `build_request`; `log_line` ends ` license 'reseller'` (through `log_quoted`), **after** the limits that L-P1 appends; `BuildPackageRequest::check_license(&registry, cache_dir)` checks all that a licensed install needs before any site is contacted: `registry.license_file`, and that the system's temporary directory, where the package is built, is not in the cache (`Error::Config`). `Apvm::install_build` calls it, but the CLI and napi run the steps themselves and must call it too (P5B, P6); `error_code` as P1.
 
 **Tests:** as those of `from_repo` in `deploy/tests.rs`: passed on, also after an approval; log line without the key or email and unchanged without a license; an unsupported project refused before the engine is asked; the packages point at `…-licensed-reseller.zip` and the folder is gone afterwards.
 
@@ -468,12 +468,12 @@ Refusal hint for `Exists`: `pass --replace to replace it`. Declined: as `group r
 **Goal:** the same option for installs.
 
 - Move the field from `BuildArgs` to `SourceArgs`; `apvm build` does not change.
-- `wp/install.rs`: `mut_arg("license", …requires("plugin"))`, as its siblings, with its own help (built only after the confirmation; the uploaded and temporary copies are removed). `prepared` reads the license and checks the plugin **before any site is reached**, also with `--dry-run`. The licenses path comes with `BuildContext`.
+- `wp/install.rs`: `mut_arg("license", …requires("plugin"))`, as its siblings, with its own help (built only after the confirmation; the uploaded and temporary copies are removed). `prepared` reads the license and calls `BuildPackageRequest::check_license` with the configuration's cache directory **before any site is reached**, also with `--dry-run`. The licenses path comes with `BuildContext`.
 - `wp/install/build.rs`: `ApvmPackager::license(…)`; `source_text`: `(built after confirmation; cache used when possible; license reseller)`; the summary line comes from P4B. No "do not share" warning: the file is temporary.
 - `wp/install/json.rs`: `Source.license` (name or `null`); `Built.license` is there since P3.
 - Say in the docs: constants in `wp-config.php` win; on multisite the file stays; a same-version reinstall keeps it until WP Rocket's next check. **On a site that already has a license:** a new version with the same email deletes the file and keeps the old key; the same version with another email is unlicensed until WP Rocket's settings are saved. To switch, install with `--if-installed reinstall`: it deletes WP Rocket's data, the old license included (`wp_rocket_settings`, `inc/Engine/WPRocketUninstall.php`).
 
-**Tests:** as those of `--from-repo` (`install/tests/from_repo.rs`): refused with `--zip` only; source line; run log; unknown license before any site, `fakekey1` as the name in no output and no run log; JSON samples `wp-install--dry-run` and `--build` with the field, and one with a license. `cli_remote.rs` (fake server): the uploaded zip has the key, no run log and no output has it, both temporary folders are gone. **Real WordPress** (`cli_wp_install_e2e.rs`, `APVM_E2E_SITES=1`): the stand-in of P4B installed and activated; `wp eval` prints the email and the key's length; `harness.sh reset` after.
+**Tests:** as those of `--from-repo` (`install/tests/from_repo.rs`): refused with `--zip` only; source line; run log; unknown license, unsupported plugin and a temporary directory in the cache before any site, `fakekey1` as the name in no output and no run log; JSON samples `wp-install--dry-run` and `--build` with the field, and one with a license. `cli_remote.rs` (fake server): the uploaded zip has the key, no run log and no output has it, both temporary folders are gone. **Real WordPress** (`cli_wp_install_e2e.rs`, `APVM_E2E_SITES=1`): the stand-in of P4B installed and activated; `wp eval` prints the email and the key's length; `harness.sh reset` after.
 
 **Docs:** `SKILL.md`, `references/sites.md`, `json.md`, `cli/README.md`, `AGENTS.md`.
 
@@ -485,10 +485,11 @@ Refusal hint for `Exists`: `pass --replace to replace it`. Declined: as `group r
 
 - `BuildOptions.license` and `JsInstallBuildOptions.license`: `string | null`, the name of a stored license (D14). Looked up in `APVM_LICENSES` (from `process.env`, as `js_inventory_override` does), else `~/.apvm/licenses.json`.
 - One shared reader in a new `napi/src/license.rs`, used by `build()` and `installBuild()` (`BUILD_KEYS`, `OriginFields`). `WarmOptions.license`: `ts_type = "never"`, refused like `fromRepo`. The positional helpers (`buildFromPr`, …) pass `None`.
-- `JsBuildOutput.license: string | null`. Refused values reject with `InvalidArg` and never quote what was given; `installBuild()` refuses before any site is reached.
+- `JsBuildOutput.license: string | null`. Refused values reject with `InvalidArg` and never quote what was given; `installBuild()` refuses before any site is reached: `run` calls `BuildPackageRequest::check_license(&apvm.registry, apvm.cache_dir())` first.
+- `RunInputs::built`: the run log's `package …` line of a licensed build has no SHA-256 (§3). A build without a license and `install()` log as before.
 - `InstallBuildCall`'s `Debug` stays safe through P1.
 
-**Tests:** Rust: a name, `null`, wrong types (an object with a key in it: not quoted), `warmCache`. `__tests__/setup.ts`: `APVM_LICENSES` to a temp file. `__tests__/license.test.ts`: the zip's file and name; second build `fromCache: true` with another license; errors without the key (message, `stack`, properties), also for `license: 'fakekey1'`; a worker's own `process.env`; progress events without the key. `sites-install-build.test.ts`: the message that lists all keys. `contracts.test.ts` if it lists options.
+**Tests:** Rust: a name, `null`, wrong types (an object with a key in it: not quoted), `warmCache`. `__tests__/setup.ts`: `APVM_LICENSES` to a temp file. `__tests__/license.test.ts`: the zip's file and name; second build `fromCache: true` with another license; errors without the key (message, `stack`, properties), also for `license: 'fakekey1'`; with `logDir`, the run log of a licensed `installBuild()` has no hash of the zip, that of an unlicensed one still has it; a worker's own `process.env`; progress events without the key. `sites-install-build.test.ts`: the message that lists all keys. `contracts.test.ts` if it lists options.
 
 **Docs:** `napi/README.md` (options, result, how to store a license, the `sha256` note of §3, §1 on sites that already have a license), `AGENTS.md` (the napi tests' `APVM_LICENSES`). Never commit `index.js`, `index.d.ts` or `*.node`.
 
