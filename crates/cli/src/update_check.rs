@@ -33,7 +33,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
@@ -78,7 +78,7 @@ const RELEASES_URL: &str = "https://github.com/wp-media/automation-plugin-versio
 struct UpdateState {
     /// When the last check was *attempted* (RFC 3339 UTC). Drives the throttle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_check: Option<DateTime<Utc>>,
+    last_check: Option<Timestamp>,
 
     /// Latest version observed at the last successful check. Drives the notice
     /// on runs that do not perform a fresh check.
@@ -136,12 +136,12 @@ fn persist(path: &Path, state: &UpdateState) {
 /// Due when no prior check exists, when at least `interval` has elapsed, or when
 /// the stored timestamp lies in the future (clock changed / corrupt state) so
 /// the throttle self-heals instead of blocking checks forever.
-fn is_due(last_check: Option<DateTime<Utc>>, now: DateTime<Utc>, interval: TimeDelta) -> bool {
+fn is_due(last_check: Option<Timestamp>, now: Timestamp, interval: SignedDuration) -> bool {
     match last_check {
         None => true,
         Some(prev) => {
-            let elapsed = now.signed_duration_since(prev);
-            elapsed >= interval || elapsed < TimeDelta::zero()
+            let elapsed = now.duration_since(prev);
+            elapsed >= interval || elapsed.is_negative()
         }
     }
 }
@@ -323,8 +323,8 @@ pub fn maybe_start(paths: &Paths, command_eligible: bool) -> Option<Checker> {
 
     let handle = if is_due(
         state.last_check,
-        Utc::now(),
-        TimeDelta::hours(CHECK_INTERVAL_HOURS),
+        Timestamp::now(),
+        SignedDuration::from_hours(CHECK_INTERVAL_HOURS),
     ) {
         Some(tokio::spawn(async {
             match crate::commands::update::fetch_latest_version().await {
@@ -381,7 +381,7 @@ impl Checker {
             persist(
                 &self.state_path,
                 &UpdateState {
-                    last_check: Some(Utc::now()),
+                    last_check: Some(Timestamp::now()),
                     latest_version: fresh
                         .as_ref()
                         .or(self.cached_latest.as_ref())
@@ -412,7 +412,7 @@ pub fn record_check(paths: &Paths, latest: &semver::Version) {
     persist(
         paths.update_state_file(),
         &UpdateState {
-            last_check: Some(Utc::now()),
+            last_check: Some(Timestamp::now()),
             latest_version: Some(latest.to_string()),
         },
     );
@@ -434,36 +434,40 @@ mod tests {
 
     #[test]
     fn is_due_true_when_never_checked() {
-        assert!(is_due(None, Utc::now(), TimeDelta::hours(1)));
+        assert!(is_due(
+            None,
+            Timestamp::now(),
+            SignedDuration::from_hours(1)
+        ));
     }
 
     #[test]
     fn is_due_false_within_interval() {
-        let now = Utc::now();
-        let recent = now - TimeDelta::minutes(30);
-        assert!(!is_due(Some(recent), now, TimeDelta::hours(1)));
+        let now = Timestamp::now();
+        let recent = now - SignedDuration::from_mins(30);
+        assert!(!is_due(Some(recent), now, SignedDuration::from_hours(1)));
     }
 
     #[test]
     fn is_due_true_after_interval() {
-        let now = Utc::now();
-        let old = now - TimeDelta::hours(2);
-        assert!(is_due(Some(old), now, TimeDelta::hours(1)));
+        let now = Timestamp::now();
+        let old = now - SignedDuration::from_hours(2);
+        assert!(is_due(Some(old), now, SignedDuration::from_hours(1)));
     }
 
     #[test]
     fn is_due_true_exactly_at_interval() {
-        let now = Utc::now();
-        let exactly = now - TimeDelta::hours(1);
-        assert!(is_due(Some(exactly), now, TimeDelta::hours(1)));
+        let now = Timestamp::now();
+        let exactly = now - SignedDuration::from_hours(1);
+        assert!(is_due(Some(exactly), now, SignedDuration::from_hours(1)));
     }
 
     #[test]
     fn is_due_true_when_timestamp_in_future() {
         // A corrupt/skewed future timestamp must not disable checks forever.
-        let now = Utc::now();
-        let future = now + TimeDelta::hours(5);
-        assert!(is_due(Some(future), now, TimeDelta::hours(1)));
+        let now = Timestamp::now();
+        let future = now + SignedDuration::from_hours(5);
+        assert!(is_due(Some(future), now, SignedDuration::from_hours(1)));
     }
 
     // ── should_check ─────────────────────────────────────────────────────
@@ -526,7 +530,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Nested path also proves the parent directory is created.
         let path = dir.path().join("nested").join("update-check.json");
-        let now = Utc::now();
+        let now = Timestamp::now();
         let state = UpdateState {
             last_check: Some(now),
             latest_version: Some("9.9.9".to_string()),

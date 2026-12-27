@@ -1,6 +1,6 @@
 # Replace chrono
 
-Status: **in progress** for **3.9.0**; P1, P2A and P2C done.
+Status: **in progress** for **3.9.0**; P1–P2C done.
 
 ## TL;DR
 
@@ -134,7 +134,7 @@ Rust ≥ 1.97, edition 2024. **jiff 1.1.1**, **octocrab 0.55.6**. Everything els
 |---|---|---|---|---|
 | P1 golden tests: **done** | – | – | S | easy |
 | P2A octocrab: **done** | P1 | P2C | XS | easy |
-| P2B update check | P2A (`Cargo.toml`, lock) | P2C | XS | easy |
+| P2B update check: **done** | P2A (`Cargo.toml`, lock) | P2C | XS | easy |
 | P2C ages: **done** | P1 | P2A, P2B | S | medium |
 | P3 the cache | P2A–P2C | – | M | medium |
 
@@ -174,15 +174,9 @@ octocrab is 0.55.6, and with it `jiff`, `jiff-core`, `jiff-static` 1.1.1 and `po
 
 Checked against the real GitHub, without a token, next to the released 3.8.0: a public PR and a commit resolve with the same output, and a PR that does not exist gives the same text. A release, its asset list and the download of an asset were checked through `GitHubClient`: only BackWPup supports `release:`, and its repository is private.
 
-### P2B. The update check
+### P2B. The update check (done)
 
-**Goal:** `update_check.rs` uses jiff. **Files:** `Cargo.toml` (`jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }`, with a comment: docs link, UTC only so no time zone features, same version as octocrab's), `Cargo.lock`, `cli/Cargo.toml` (add jiff; chrono stays until P3), `cli/src/update_check.rs`, `cli/README.md` (row jiff "Update-notifier timestamps").
-
-- `last_check: Option<Timestamp>`; `is_due(Option<Timestamp>, Timestamp, SignedDuration)` with `now.duration_since(prev)`; `SignedDuration::from_hours(CHECK_INTERVAL_HOURS)`; `Timestamp::now()`.
-- The rule stays: due from exactly one interval on, and due when the stored time is in the future.
-- Known and accepted: a file with a time jiff cannot read (§1) counts as empty: one extra check, then it is right again.
-
-**Done:** P1 tests unchanged and green. By hand, on a terminal (`script -qec`) with a throwaway `HOME`: the released 3.8.0 runs `list` with a file written by this version (`last_check` = now, `latest_version` `99.0.0`): it shows the notice and leaves the file untouched, i.e. it could read it. The same the other way round.
+`update_check.rs` uses jiff, declared once for the workspace. Accepted: a file with a time jiff cannot read (§1) counts as empty, which costs one extra check. Checked on a terminal: 3.8.0 and this version read each other's `update-check.json`, show its notice and leave it as it is.
 
 ### P2C. Ages without a chrono type (done)
 

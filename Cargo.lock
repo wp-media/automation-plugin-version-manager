@@ -84,6 +84,7 @@ dependencies = [
  "console",
  "directories",
  "indicatif",
+ "jiff",
  "openssl",
  "rusqlite",
  "rustix",
