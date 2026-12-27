@@ -144,15 +144,56 @@ impl Fixture {
     fn embed_refused(&self, target: &Path) -> String {
         let before = names_in(&self.out());
         let error = self.embed_to(target).unwrap_err();
-        assert!(matches!(error, Error::Build(_)), "{error:?}");
         assert_eq!(names_in(&self.out()), before);
-        let text = format!("{error} {error:?}");
-        assert!(text.contains(&target.display().to_string()), "{text}");
-        for hidden in [KEY, TEMP_PREFIX, "source.zip"] {
-            assert!(!text.contains(hidden), "{hidden}: {text}");
-        }
+        assert_names_target_only(&error, target);
         error.to_string()
     }
+}
+
+/// Checks that `error` is an `Error::Build` that names `target` and neither
+/// the key, the source nor the temporary file.
+fn assert_names_target_only(error: &Error, target: &Path) {
+    assert!(matches!(error, Error::Build(_)), "{error:?}");
+    let text = format!("{error} {error:?}");
+    assert!(text.contains(&target.display().to_string()), "{text}");
+    for hidden in [KEY, TEMP_PREFIX, "source.zip"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+}
+
+/// Offsets in a central directory record (APPNOTE 4.3.12).
+const COMPRESSED_SIZE: usize = 20;
+const LOCAL_HEADER_OFFSET: usize = 42;
+
+/// Changes the 32-bit number at `field` in the directory record of the
+/// entry `name` of the zip `path`, and returns the old one.
+fn patch_record(path: &Path, name: &str, field: usize, change: impl Fn(u32) -> u32) -> u32 {
+    let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let record = zip.by_name(name).unwrap().central_header_start();
+    let at = usize::try_from(record).unwrap() + field;
+    let mut bytes = fs::read(path).unwrap();
+    let number: &mut [u8; 4] = (&mut bytes[at..at + 4]).try_into().unwrap();
+    let old = u32::from_le_bytes(*number);
+    *number = change(old).to_le_bytes();
+    fs::write(path, bytes).unwrap();
+    old
+}
+
+/// Runs the test `name` of this module again, alone, in a process that `sh`
+/// starts after `setup` (limits of the whole process), with `variable` set.
+#[cfg(unix)]
+fn run_again(name: &str, setup: &str, variable: (&str, &std::ffi::OsStr)) {
+    let child = Command::new("sh")
+        .args(["-c", &format!(r#"{setup} && exec "$0" --exact "$1""#)])
+        .arg(std::env::current_exe().unwrap())
+        .arg(format!("license::embed::tests::{name}"))
+        .env(variable.0, variable.1)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{out}\n{errors}");
+    assert!(out.contains("1 passed"), "the child ran no test: {out}");
 }
 
 /// Adds the file `name` with `content` to `zip`.
@@ -385,15 +426,137 @@ fn the_zip_is_its_owners_only_whatever_the_umask() {
         assert_eq!(mode(fixture.target()), 0o600);
         return;
     }
-    let name = "license::embed::tests::the_zip_is_its_owners_only_whatever_the_umask";
-    let child = Command::new("sh")
-        .args(["-c", r#"umask 0 && exec "$0" --exact "$1""#])
-        .arg(std::env::current_exe().unwrap())
-        .arg(name)
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let out = String::from_utf8_lossy(&child.stdout);
-    assert!(child.status.success(), "{out}");
-    assert!(out.contains("1 passed"), "the child ran no test: {out}");
+    run_again(
+        "the_zip_is_its_owners_only_whatever_the_umask",
+        "umask 0",
+        (CHILD, "1".as_ref()),
+    );
+}
+
+/// The write is stopped halfway by a file size limit of the process (one
+/// block), as by a full disk; ignoring the signal turns it into an error.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_is_an_error_that_leaves_no_temporary_file() {
+    const CHILD: &str = "APVM_TEST_EMBED_SIZE_LIMIT";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        let target = dir.join("out/licensed.zip");
+        let error = embed(&dir.join("source.zip"), ROOT, &license_file(), &target).unwrap_err();
+        assert_names_target_only(&error, &target);
+        let text = error.to_string();
+        assert!(text.contains("Failed to write the licensed zip"), "{text}");
+        return;
+    }
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let fixture = Fixture::new(|zip| add(zip, "wp-rocket/large", &[b'x'; 100_000], stored));
+    fs::write(fixture.target(), "old").unwrap();
+    run_again(
+        "a_failed_write_is_an_error_that_leaves_no_temporary_file",
+        "trap '' XFSZ && ulimit -f 1",
+        (CHILD, fixture.dir.path().as_os_str()),
+    );
+    assert_eq!(names_in(&fixture.out()), ["licensed.zip"]);
+    assert_eq!(fs::read_to_string(fixture.target()).unwrap(), "old");
+}
+
+/// Small entries that each claim the large one after them: copied as
+/// claimed, they would multiply it. Unpacked, nothing is wrong with them.
+#[test]
+fn entries_claiming_the_data_of_others_are_an_error() {
+    let options = SimpleFileOptions::default();
+    let fixture = Fixture::new(|zip| {
+        for index in 0..5 {
+            add(zip, &format!("wp-rocket/{index}"), b"small", options);
+        }
+        let stored = options.compression_method(CompressionMethod::Stored);
+        add(zip, "wp-rocket/large", &[b'x'; 100_000], stored);
+    });
+    for index in 0..5 {
+        let name = format!("wp-rocket/{index}");
+        patch_record(&fixture.source(), &name, COMPRESSED_SIZE, |_| 100_000);
+    }
+    let text = fixture.embed_refused(&fixture.target());
+    let reason = "the data of 'wp-rocket/0' in the built zip overlaps what follows it";
+    assert!(text.ends_with(reason), "{text}");
+}
+
+/// One byte too many is refused, wherever the entry is; the last would take
+/// the directory along.
+#[test]
+fn an_entry_claiming_more_data_than_there_is_is_an_error() {
+    for name in [MAIN, "wp-rocket/z.txt"] {
+        for excess in [1, 16 * 1024 * 1024, u32::MAX / 2] {
+            let fixture = Fixture::plain();
+            patch_record(&fixture.source(), name, COMPRESSED_SIZE, |size| {
+                size + excess
+            });
+            let text = fixture.embed_refused(&fixture.target());
+            assert!(text.contains(name), "{text}");
+        }
+    }
+}
+
+/// Two entries on one local header would copy its data twice.
+#[test]
+fn entries_sharing_their_data_are_an_error() {
+    let fixture = Fixture::plain();
+    patch_record(
+        &fixture.source(),
+        "wp-rocket/z.txt",
+        LOCAL_HEADER_OFFSET,
+        |_| 0,
+    );
+    let text = fixture.embed_refused(&fixture.target());
+    assert!(text.contains("overlaps what follows it"), "{text}");
+}
+
+/// A streamed zip has a data descriptor after each entry's data.
+#[test]
+fn a_streamed_zip_is_copied() {
+    let fixture = Fixture::plain();
+    let mut zip = ZipWriter::new_stream(File::create(fixture.source()).unwrap());
+    let options = SimpleFileOptions::default();
+    for (name, content) in [(MAIN, HEADER), (ENTRY, b"<?php\n"), ("wp-rocket/0", b"")] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(content).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let size = fixture.embed_to(&fixture.target()).unwrap();
+
+    assert_eq!(size, fs::metadata(fixture.target()).unwrap().len());
+    let copied = entries(&fixture.target());
+    let contents: Vec<&[u8]> = copied.iter().map(|entry| &*entry.content).collect();
+    let license = license_file().content;
+    assert_eq!(contents, [HEADER, b"", license.as_bytes()]);
+}
+
+/// The directory may list the entries in another order than their data has.
+#[test]
+fn a_directory_in_another_order_is_copied() {
+    // Names of one length, so their two records can be swapped in place.
+    let (a, b) = ("wp-rocket/a.txt", "wp-rocket/b.txt");
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let fixture = Fixture::new(|zip| {
+        add(zip, a, &[b'a'; 40], options);
+        add(zip, b, &[b'b'; 40], options);
+    });
+    let mut bytes = fs::read(fixture.source()).unwrap();
+    let start = |name| {
+        let mut zip = ZipArchive::new(File::open(fixture.source()).unwrap()).unwrap();
+        usize::try_from(zip.by_name(name).unwrap().central_header_start()).unwrap()
+    };
+    let (first, second) = (start(a), start(b));
+    let length = second - first;
+    let (head, tail) = bytes.split_at_mut(second);
+    head[first..].swap_with_slice(&mut tail[..length]);
+    fs::write(fixture.source(), bytes).unwrap();
+    let names: Vec<Vec<u8>> = entries(&fixture.source())
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, [MAIN.as_bytes(), b.as_bytes(), a.as_bytes()]);
+
+    fixture.embed_and_compare();
 }

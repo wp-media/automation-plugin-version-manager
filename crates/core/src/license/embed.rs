@@ -11,6 +11,8 @@ use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::Path;
 
+use apvm_sites::printable_clipped;
+use zip::read::ZipFile;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, System, ZipArchive, ZipWriter};
 
@@ -64,8 +66,9 @@ pub(crate) fn embed(source: &Path, root: &str, file: &LicenseFile, target: &Path
 /// entry. The same input always gives the same bytes.
 ///
 /// In memory, because a [`ZipWriter`] dropped after an error still finishes
-/// its zip, and prints to stderr when it cannot (a full disk). The caller's
-/// inspection has already held the whole zip in memory and bounds its size.
+/// its zip, and prints to stderr when it cannot (a full disk). Each byte of
+/// entry data is copied at most once ([`data_limits`]), so the result is
+/// about as large as `source`, whose size the caller's inspection bounds.
 ///
 /// # Arguments
 ///
@@ -76,14 +79,16 @@ pub(crate) fn embed(source: &Path, root: &str, file: &LicenseFile, target: &Path
 ///
 /// # Errors
 ///
-/// The zip crate's error, or `InvalidData` when `name` is a folder with
-/// entries in the zip: unpacked, the file would not fit beside it.
+/// The zip crate's error, or `InvalidData` when an entry claims more data
+/// than there is before the next one, or when `name` is a folder in the zip:
+/// unpacked, the file would not fit beside it.
 fn with_entry(source: impl Read + Seek, name: &str, content: &[u8]) -> io::Result<Vec<u8>> {
     let mut source = ZipArchive::new(source)?;
+    let limits = data_limits(&source)?;
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.set_raw_comment(source.comment().into())?;
     let mut time = None;
-    for index in 0..source.len() {
+    for (index, limit) in limits.into_iter().enumerate() {
         let entry = source.by_index_raw(index)?;
         match entry.name_raw().strip_prefix(name.as_bytes()) {
             Some([]) => time = entry.last_modified(),
@@ -91,12 +96,63 @@ fn with_entry(source: impl Read + Seek, name: &str, content: &[u8]) -> io::Resul
                 let taken = format!("'{name}' is a folder in the built zip");
                 return Err(io::Error::new(io::ErrorKind::InvalidData, taken));
             }
-            _ => zip.raw_copy_file(entry)?,
+            _ => {
+                check_data(&entry, limit)?;
+                zip.raw_copy_file(entry)?;
+            }
         }
     }
     zip.start_file(name, entry_options(time))?;
     zip.write_all(content)?;
     Ok(zip.finish()?.into_inner())
+}
+
+/// Where the data of each entry of `source` must have ended, by index: at the
+/// next local header in the file, whatever the order of the directory, or at
+/// the directory. Entries that share a header get it as the limit of all but
+/// one, so no byte can belong to two entries.
+///
+/// # Errors
+///
+/// The zip crate's error for an entry it does not find.
+fn data_limits<R: Read + Seek>(source: &ZipArchive<R>) -> io::Result<Vec<u64>> {
+    let mut starts = (0..source.len())
+        .map(|index| Ok((source.by_index_data(index)?.header_start(), index)))
+        .collect::<io::Result<Vec<_>>>()?;
+    starts.sort_unstable();
+    let ends = starts.iter().skip(1).map(|&(start, _)| start);
+    let ends = ends.chain([source.central_directory_start()]);
+    let mut limits = vec![0; starts.len()];
+    for (&(_, index), end) in starts.iter().zip(ends) {
+        limits[index] = end;
+    }
+    Ok(limits)
+}
+
+/// Check that the data of `entry` ends at `limit` or before. A raw copy takes
+/// as many bytes as the directory claims, and an inspection that unpacks the
+/// entry does not notice a claim that is too high: the unpacking just ends
+/// earlier. Without this check a small zip could become a huge one, or take
+/// what follows the entry along.
+///
+/// # Arguments
+///
+/// * `entry` - An entry read with [`ZipArchive::by_index_raw`]
+/// * `limit` - Its limit ([`data_limits`])
+///
+/// # Errors
+///
+/// `InvalidData`, naming the entry.
+fn check_data<R: Read>(entry: &ZipFile<'_, R>, limit: u64) -> io::Result<()> {
+    let end = entry
+        .data_start()
+        .and_then(|start| start.checked_add(entry.compressed_size()));
+    if end.is_some_and(|end| end <= limit) {
+        return Ok(());
+    }
+    let name = printable_clipped(&String::from_utf8_lossy(entry.name_raw()));
+    let reason = format!("the data of '{name}' in the built zip overlaps what follows it");
+    Err(io::Error::new(io::ErrorKind::InvalidData, reason))
 }
 
 /// How the license's file is stored: deflated, with [`ENTRY_MODE`].
