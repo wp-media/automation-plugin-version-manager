@@ -484,6 +484,7 @@ Tracing is only enabled when `RUST_LOG` is set. See the [`tracing-subscriber` En
 crates/
 ├── cli/        CLI binary (clap-based), owns defaults and user interaction
 ├── config/     Pure configuration types (no I/O, no defaults)
+├── container/  PHP versions and container detection for container builds (not used yet)
 ├── core/       Core library: building, git, GitHub API, version detection
 ├── napi/       Node.js N-API bindings (napi-rs cdylib)
 ├── process/    Child processes that never outlive their work (shared)
@@ -513,6 +514,7 @@ cargo test -p apvm-storage
 cargo test -p apvm-process
 cargo test -p apvm-sites
 cargo test -p apvm-config
+cargo test -p apvm-container
 cargo test -p apvm
 
 # Node.js tests (Vitest)
