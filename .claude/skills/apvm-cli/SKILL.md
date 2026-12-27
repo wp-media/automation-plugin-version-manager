@@ -325,7 +325,7 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
 - **To install it:** `apvm wp install … wp-rocket <GIT_REF> --license <NAME>`, not `--zip`
   with the built zip: that run log records the zip's SHA-256, from which someone with the
   same build and the email could guess the key.
-- The Node.js bindings cannot add a license yet.
+- **From Node.js:** `license: '<NAME>'` in `build()` and `installBuild()`.
 
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 `License: <name>` with `--license`, a per-artifact provenance line (`built` /

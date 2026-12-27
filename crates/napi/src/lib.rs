@@ -80,6 +80,7 @@ mod cache_types;
 mod config;
 mod error;
 mod intrinsics;
+mod license;
 mod progress;
 mod single_copy;
 mod sites;

@@ -11,7 +11,9 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
+use common::shell::{PROMPT, Shell, become_shell};
 use common::{Sandbox, assert_exit, git_in, spawn_retrying_busy, stderr, stdout};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -745,6 +747,39 @@ fn build_repo_flag_rules_are_usage_errors() {
         let out = Sandbox::new().run(args);
         assert_exit(&out, 2);
         assert!(stdout(&out).is_empty(), "{args:?}: {}", stdout(&out));
+    }
+}
+
+/// Not a test of its own: what [`Shell::start`] runs.
+#[test]
+fn becomes_a_shell() {
+    become_shell();
+}
+
+#[test]
+fn what_is_typed_before_the_trust_question_of_a_resumed_job_does_not_answer_it() {
+    for name in ["bash", "sh"] {
+        let sandbox = Sandbox::new();
+        let repo = sandbox.scratch().join("repo");
+        scratch_repo(&repo, Some("https://github.com/someone/wp-rocket.git"));
+        let Some(mut shell) = Shell::start(&sandbox, name, "becomes_a_shell") else {
+            continue;
+        };
+        let build = format!(
+            "$APVM build wp-rocket HEAD out --repo {} &\r",
+            repo.display()
+        );
+        shell.types(&build, PROMPT);
+        // Time to stop at the question. On a slow machine it may come to it
+        // after `fg`: that passes too, but proves less.
+        std::thread::sleep(Duration::from_millis(1500));
+        // The `y` waits in the terminal when the job is resumed.
+        shell.types("fg\ry\n", "Build it? [y/N] ");
+        let told = shell.types("n\r", PROMPT);
+        assert!(
+            told.contains("was not approved; nothing was built"),
+            "{name}: {told}"
+        );
     }
 }
 

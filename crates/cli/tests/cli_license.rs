@@ -271,6 +271,23 @@ fn the_hidden_question_works_in_a_job_brought_to_the_foreground() {
 }
 
 #[test]
+fn a_job_that_nobody_can_resume_is_told_that_the_terminal_fails() {
+    in_each_shell(|sandbox, shell| {
+        // Its parent ends at once, so the job belongs to no shell any more.
+        // The terminal must be named: a shell gives such a job no input.
+        shell.types(&format!("((sleep 0.3; exec {TYPED}) <&2 &)\r"), PROMPT);
+        // With its line end: nobody waits for the job, so the rest of the line
+        // could come in the middle of what is typed next.
+        let told = shell.shows("Input/output error (os error 5)\r\n");
+        assert!(
+            told.contains("Error: IO error: Failed to read user input: "),
+            "{told}"
+        );
+        assert!(!sandbox.licenses_file().exists());
+    });
+}
+
+#[test]
 fn a_terminal_without_a_visible_stderr_is_not_asked_for_the_key() {
     let sandbox = Sandbox::new();
     // Typed ahead; with stderr elsewhere it would be read and shown.

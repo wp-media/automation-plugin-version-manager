@@ -38,6 +38,12 @@ fn assert_no_secret(text: &str) {
     assert!(!text.contains(KEY) && !text.contains(EMAIL), "{text}");
 }
 
+/// Whether `text` has 64 hex digits in a row, as a SHA-256.
+fn has_hash(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .any(|digits| digits.len() >= 64)
+}
+
 /// Check that no file in this process's temp directory has the key, and that
 /// no private folder of apvm is left there.
 fn assert_nothing_left(when: &str) {
@@ -115,7 +121,10 @@ impl Shop {
             }
         });
         let sites = apvm_sites::ClosureReporter::new(|event: &SiteEvent| {
-            assert_no_secret(&format!("{event:?}"));
+            let told = format!("{event:?}");
+            assert_no_secret(&told);
+            // The key could be guessed from the zip's hash.
+            assert!(!has_hash(&told), "{told}");
         });
         let result = self
             .apvm
@@ -198,6 +207,12 @@ fn a_package_is_the_licensed_zip_until_it_is_dropped() {
         // nothing to its slug, variant or version.
         assert_eq!(package.slug(), "wp-rocket");
         assert_eq!(package.variant(), &VariantDetection::NotApplicable);
+        // Its hash could give the key away; that of a plain one is no secret.
+        assert!(package.holds_secret());
+        let plain = Shop::licensed("branch:main").license(None);
+        let plain = shop.apvm.build_package(plain, &NullReporter).await.unwrap();
+        assert!(!plain.packages()[0].holds_secret());
+        drop(plain);
         assert_eq!(package.headers().version.as_deref(), Some("1.0.0"));
         assert_eq!(package.path(), built.dir().join(LICENSED));
         let mut names = names_in(built.dir());

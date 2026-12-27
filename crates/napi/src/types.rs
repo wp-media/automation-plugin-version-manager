@@ -538,6 +538,9 @@ pub struct JsBuildOutput {
     /// canonical `owner/repo` as GitHub names it (its case, after a rename
     /// or transfer), not as typed. `null` for every other build.
     pub from_repo: Either<String, Null>,
+    /// The name of the license in the delivered zip (`license`). The zip
+    /// then holds that license's key: do not share it. `null` without one.
+    pub license: Either<String, Null>,
 }
 
 impl From<apvm_core::BuildOutput> for JsBuildOutput {
@@ -558,6 +561,7 @@ impl From<apvm_core::BuildOutput> for JsBuildOutput {
                 .map(JsVersionOverride::from),
             local: output.local.as_ref().map(JsLocalOrigin::from),
             from_repo: output.from_repo.map_or(Either::B(Null), Either::A),
+            license: output.license.map_or(Either::B(Null), Either::A),
         }
     }
 }
@@ -927,6 +931,19 @@ pub struct BuildOptions<'a> {
     /// token can't see) rejects with `InvalidArg`. `null` is absent.
     pub from_repo: Option<Either<String, Null>>,
 
+    /// Put a stored license into the delivered zip: the license's name, such
+    /// as `'reseller'`, never its key. Only for `wp-rocket`. Store one with
+    /// the CLI, `apvm license add reseller`; it is read from the file in
+    /// `APVM_LICENSES`, else `~/.apvm/licenses.json`.
+    ///
+    /// The zip is named `wp-rocket-<version>-licensed-<name>.zip` and holds
+    /// the license's key: do not share it. The build is cached without the
+    /// license. An unknown name, a stored key in another option, another
+    /// project or an unusable license file rejects with `InvalidArg` before
+    /// anything is built; the message never repeats an unknown name or that
+    /// option's value. `null` is absent.
+    pub license: Option<Either<String, Null>>,
+
     /// The longest time for the whole build, in **milliseconds**: a whole
     /// number from 1 to 86400000 (24 h); anything else rejects with
     /// `InvalidArg`. Defaults to 3600000 (1 h). It ends when the zips are
@@ -1072,6 +1089,12 @@ pub struct WarmOptions<'a> {
     /// accepted at runtime only (as absent).
     #[napi(ts_type = "never")]
     pub from_repo: Option<Either<String, Null>>,
+
+    /// Not a warm option: a license goes only into a delivered zip, never
+    /// into the cache. Any value but `null` rejects with `InvalidArg`.
+    /// Typed `never`, as `fromRepo`.
+    #[napi(ts_type = "never")]
+    pub license: Option<Either<String, Null>>,
 
     /// The longest time for the whole warm, in **milliseconds**, as
     /// `BuildOptions`' (default 3600000, 1 h; waiting for another build
@@ -1380,6 +1403,10 @@ const FROM_REPO_RELEASE: &str = "`fromRepo` can't build a `release:` `gitRef`: r
 /// Why `warmCache()` refuses `fromRepo`.
 pub(crate) const FROM_REPO_WARM: &str = "`fromRepo` is not a `warmCache()` option: builds \
      from another GitHub repository are never cached, so there is nothing to warm";
+
+/// Why `warmCache()` refuses `license`.
+pub(crate) const LICENSE_WARM: &str = "`license` is not a `warmCache()` option: a license goes \
+     only into a delivered zip, and warming the cache delivers none";
 
 /// Why a relative (or empty) `repoPath` is refused.
 const RELATIVE_REPO_PATH: &str = "`repoPath` must be an absolute path to a directory inside a \

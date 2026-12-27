@@ -1347,6 +1347,13 @@ async fn package_build(
         hints,
     )
     .await?;
+    let packages = if output.license.is_some() {
+        // The key could be guessed from the hash: no event or log has it.
+        let secret = packages.into_iter().map(PluginPackage::holding_secret);
+        secret.collect()
+    } else {
+        packages
+    };
     Ok(BuiltPackages {
         packages,
         output,

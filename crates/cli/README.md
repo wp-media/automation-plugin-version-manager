@@ -548,7 +548,7 @@ APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 
 ## License Command
 
-Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). `apvm build wp-rocket … --license <NAME>` [puts one into the zip](#license-in-the-zip), `apvm wp install … --license <NAME>` into the plugin it installs; the Node.js bindings cannot yet.
+Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). `apvm build wp-rocket … --license <NAME>` [puts one into the zip](#license-in-the-zip), `apvm wp install … --license <NAME>` into the plugin it installs; Node.js takes [`license`](../napi/README.md#licenses).
 
 ```sh
 # Asks for the key without showing it (and for the email without --email)

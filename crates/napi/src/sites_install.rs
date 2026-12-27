@@ -391,7 +391,10 @@ pub struct JsPackage {
     pub file: String,
     /// Its size in bytes.
     pub size: f64,
-    /// Its SHA-256, lowercase hex.
+    /// Its SHA-256, lowercase hex. For a package with a license
+    /// (`installBuild()`'s `license`, or a licensed zip given to
+    /// `install()`), keep it to yourself: whoever has the license's email
+    /// and the same build can guess the key from it.
     pub sha256: String,
 }
 
@@ -428,7 +431,8 @@ pub struct RunInputs {
     /// `package_ambiguous_variant`), each with its `file`.
     pub warnings: Vec<JsNote>,
     /// One run log line per package (`package <n>: zips[<i>] <record>`,
-    /// [`words::package_record`]; the CLI's label is `--zip`).
+    /// [`words::package_record`], which leaves out a licensed one's hash;
+    /// the CLI's label is `--zip`).
     pub log: Vec<String>,
 }
 

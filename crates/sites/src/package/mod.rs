@@ -97,6 +97,8 @@ pub struct PluginPackage {
     variant: VariantDetection,
     /// What is worth telling the user, in a stable order.
     warnings: Vec<PackageWarning>,
+    /// Whether the zip holds a secret its hash could give away.
+    holds_secret: bool,
 }
 
 /// Which variant of its slug a package is (plan §6.9).
@@ -367,7 +369,23 @@ impl PluginPackage {
             headers,
             variant,
             warnings,
+            holds_secret: false,
         })
+    }
+
+    /// This package, marked as holding a secret so short that its hash could
+    /// give it away, such as a license key: whoever has the same zip without
+    /// the secret can try every one. Events and run logs then leave the hash
+    /// out; [`sha256`](Self::sha256) still returns it.
+    #[must_use]
+    pub fn holding_secret(mut self) -> Self {
+        self.holds_secret = true;
+        self
+    }
+
+    /// Whether the package is marked by [`holding_secret`](Self::holding_secret).
+    pub fn holds_secret(&self) -> bool {
+        self.holds_secret
     }
 
     /// The zip file, as given to [`PluginPackage::inspect`].

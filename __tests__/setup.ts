@@ -22,6 +22,12 @@ process.env.APVM_CACHE_DIR = cacheDir;
 const inventoryDir = mkdtempSync(join(tmpdir(), 'apvm-test-inventory-'));
 process.env.APVM_INVENTORY = join(inventoryDir, 'inventory.json');
 
+// And for the stored licenses: a call with `license` reads APVM_LICENSES
+// (from `process.env`, at each call) before falling back to the developer's
+// real ~/.apvm/licenses.json, which holds real keys.
+const licensesDir = mkdtempSync(join(tmpdir(), 'apvm-test-licenses-'));
+process.env.APVM_LICENSES = join(licensesDir, 'licenses.json');
+
 // Keep the git of the tests out of the caller's repository.
 //
 // Git exports GIT_DIR, GIT_INDEX_FILE, … to what it starts: under a hook of a
@@ -46,4 +52,5 @@ afterAll(async () => {
   // off Windows.)
   await removeBestEffort(cacheDir, 'apvm test setup');
   await removeBestEffort(inventoryDir, 'apvm test setup');
+  await removeBestEffort(licensesDir, 'apvm test setup');
 });

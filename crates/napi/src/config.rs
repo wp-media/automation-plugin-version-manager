@@ -145,23 +145,50 @@ pub fn check_token_option(config: &apvm_config::Config) -> apvm_core::Result<()>
 /// sees it: a worker thread's `process.env` is its own copy, which the
 /// process environment never sees.
 pub fn resolve_config(env: &Env, config: Option<ApvmConfig>) -> apvm_config::Config {
-    resolve_config_with(config, js_cache_dir_override(env))
+    let env_cache_dir = path_override(
+        env,
+        apvm_core::config_io::CACHE_DIR_ENV,
+        apvm_core::config_io::cache_dir_env_override,
+    );
+    resolve_config_with(config, env_cache_dir)
 }
 
-/// `APVM_CACHE_DIR` from the calling thread's `process.env` (`None` when
-/// unset or empty, as in the core); the process environment where there is
-/// no readable `process.env`.
-fn js_cache_dir_override(env: &Env) -> Option<PathBuf> {
-    match read_process_env(env, apvm_core::config_io::CACHE_DIR_ENV) {
-        Ok(value) => value.filter(|dir| !dir.is_empty()).map(PathBuf::from),
+/// The path in the variable `name` of the calling thread's `process.env`
+/// (`None` when unset or empty, as in the library); the process environment
+/// where there is no readable `process.env`. A worker thread's `process.env`
+/// is its own copy, which the process environment never sees.
+///
+/// # Arguments
+///
+/// * `env` - The calling env
+/// * `name` - The variable
+/// * `native` - The library's reader of the same variable
+pub(crate) fn path_override(
+    env: &Env,
+    name: &str,
+    native: fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match read_process_env(env, name) {
+        Ok(value) => non_empty(value).map(PathBuf::from),
         Err(_) => {
             // A throwing `process.env` (e.g. a getter) leaves its exception
             // pending; the fallback is the answer, so it must not surface
             // from a call that goes on. (A call starts with none pending.)
             clear_pending_exception(env);
-            apvm_core::config_io::cache_dir_env_override()
+            native()
         }
     }
+}
+
+/// `value` unless it is empty: an accidental `APVM_INVENTORY=` must not
+/// move the file to the current directory.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// The user's home directory, when known.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// `process.env[name]` as a string, `None` when it is not set.
@@ -169,7 +196,7 @@ fn js_cache_dir_override(env: &Env) -> Option<PathBuf> {
 /// # Errors
 ///
 /// When `process` or `process.env` is not an object.
-pub(crate) fn read_process_env(env: &Env, name: &str) -> napi::Result<Option<String>> {
+fn read_process_env(env: &Env, name: &str) -> napi::Result<Option<String>> {
     let process: Unknown<'_> = env.get_global()?.get_named_property("process")?;
     let process = object(process, "process")?;
     let variables = object(process.get_named_property("env")?, "process.env")?;
@@ -292,6 +319,14 @@ mod tests {
         assert_eq!(config.cache_dir, default_cache_dir());
         assert!(config.cache_enabled);
         assert!(config.github_token.is_none());
+    }
+
+    #[test]
+    fn an_empty_override_is_ignored() {
+        assert_eq!(non_empty(None), None);
+        assert_eq!(non_empty(Some(String::new())), None);
+        assert_eq!(non_empty(Some("/x.json".into())), Some("/x.json".into()));
+        assert_eq!(non_empty(Some(" ".into())), Some(" ".into()));
     }
 
     #[test]
