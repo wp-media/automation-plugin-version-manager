@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "operation": "build",
+  "plugin": "imagify",
+  "reference": {
+    "input": "HEAD",
+    "kind": "commit",
+    "value": "4cb2e9d8cf6d54b806a0e6688679cebae826b265",
+    "description": "commit 4cb2e9d",
+    "fork": null
+  },
+  "commit": "4cb2e9d8cf6d54b806a0e6688679cebae826b265",
+  "commit_short": "4cb2e9d",
+  "branch": "commit/4cb2e9d",
+  "version": "1.2.3",
+  "version_override": null,
+  "variants": [],
+  "artifacts": [
+    {
+      "variant": null,
+      "filename": "imagify-1.2.3.zip",
+      "path": "<SCRATCH>/out/imagify-1.2.3.zip",
+      "size": 9,
+      "origin": "built"
+    }
+  ],
+  "local": {
+    "repo_dir": "<SCRATCH>/repo",
+    "uncommitted": true
+  },
+  "from_repo": null,
+  "output_dir": "<SCRATCH>/out",
+  "notices": [
+    {
+      "kind": "build",
+      "message": "Skipped 'wp-rocket-3.23.5-licensed-reseller.zip' (its name says that it holds a license key, which must not end up in a build)"
+    },
+    {
+      "kind": "build",
+      "message": "Building with uncommitted changes: 0 modified (0.0 MB patch), 1 untracked file (0.0 MB); this build is not reproducible and is not cached"
+    }
+  ]
+}

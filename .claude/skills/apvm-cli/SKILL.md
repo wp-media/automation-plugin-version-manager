@@ -230,7 +230,10 @@ must hold the plugin. Output: `Reference: branch 'feature-x' @ abc1234 (local:
 `Source: not cached (local build)`: local builds are never cached.
 `--uncommitted` warns `⚠ Building with uncommitted changes: N modified (P MB
 patch), M untracked files (U MB); …`; untracked symlinks, nested repos and
-changed submodules are skipped (warning); symlinks resolving outside the
+changed submodules are skipped (warning), and so are files named
+`*-licensed-*.zip` (any case, any folder, staged too): they hold a license key
+(a committed one is built as committed; renamed, unpacked or committed ones are
+packed); symlinks resolving outside the
 repository refuse the build, **committed ones included**; assume-unchanged /
 skip-worktree files are built as committed (warning); only committed
 `.gitattributes` rules apply to line endings.
