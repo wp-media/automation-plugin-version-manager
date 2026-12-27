@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2.1-P2.3, P3.1 and P3.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2.1-P2.3 and P3 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -21,7 +21,7 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1, P
 | # | Fact | How checked |
 |---|---|---|
 | F1 | **The PHP version changes the zip.** WP Rocket has no `composer.lock`. Built with 8.4 it ships `symfony/css-selector` 7.4 and refuses to run below PHP 8.2 (`platform_check.php`); with 7.4 it ships 5.4 and runs from 7.4 on. The plugin's header says 7.4 in both | lab, develop `540f247` |
-| F2 | **Same PHP version, same result as on the host.** WP Rocket, 8.3.38 on both sides: every file identical. Imagify: identical but for the autoloader's class name (F4 edits `composer.json`) | `diff -r` of the unpacked zips, first version's image |
+| F2 | **Same PHP version, same result as on the host.** WP Rocket, 8.3.38 on both sides: every file identical. Imagify: identical but for the autoloader's class name (F4 edits `composer.json`) | `diff -r` of the unpacked zips, first version's image; again in P3.3 with today's, PHP 8.4 |
 | F3 | Today all three plugins happen to declare the same lowest PHP: `Requires PHP: 7.4`. Each header may change on its own | their repositories; BackWPup: the published plugin |
 | F4 | **Imagify cannot be built with its own lowest PHP as it is:** `require-dev` has `roave/security-advisories: dev-master`, which conflicts with every PHP that is not the newest patch; `--no-dev` does not help. After `composer remove --dev --no-update roave/security-advisories` it builds with 7.4, 8.0, 8.3, 8.5. `composer.json` is not in the zip | lab |
 | F5 | That package only blocks versions with known holes. Composer 2.11 does so itself (`policy.advisories.block`, default `true`) | getcomposer.org/doc/06-config.md |
@@ -289,7 +289,7 @@ Process 1 is `container/src/keeper.sh`, a part of apvm (changing it needs no new
 - **`.git` is a new one with the built commit only:** its objects (`pack-objects --revs`, cut off as for `--depth=1`), `HEAD` on the same branch or detached, `shallow`, `read-tree`, and the name of the one tag that `git describe --tags --exact-match` gives (an annotated one without its text). Put together, not fetched: a fetch writes this machine's path into `FETCH_HEAD`, and `git init` copies the user's template with its hooks. The scripts have internet access, and a `--repo` clone holds every local branch. Composer writes the branch into the zip and BackWPup needs the commit hash, so there must be one. No remote, no reflog.
 - **One difference to a system build:** Composer writes the root package's version into `vendor/composer/installed.php`, which Imagify's zip keeps. With a tag at the commit it is the same (`v2.3.5`). Without one, for a detached commit or a feature branch, Composer names the nearest main branch it finds (`dev-develop`) on the system; in the container it finds none and writes `dev-<sha>` or `dev-<branch>`. Accepted: the same text would need the name of another branch, which may be private in a `--repo` clone.
 - **Out:** `find` asks `find <dir> -maxdepth 1 -type f -name <glob> -print0` and takes exactly one name, checked again on the host: 1–200 characters of `A-Za-z0-9._+-`, not starting with `.` or `-`, matching the pattern (only `*` has a meaning). `get` = `cat <path>` into a new file on the host, stopped at 256 MiB, the zip check's own limit, and after 10 minutes (a pipe in the zip's place). All are arguments, none is part of a shell's text. No archive of the container's making is unpacked.
-- **Check of the zip** before it is cached or delivered: `staging::inspect`, as `commands/licensed.rs` uses it, which refuses links, `..` and a wrong root folder.
+- **Check of the zip** before it is cached or delivered: `staging::inspect`, as `commands/licensed.rs` uses it, which refuses `..`, several root folders and whatever is no plugin. For a container build also refused: links (there only a warning) and another root folder than the builder's `plugin_slug`.
 - What a step prints is kept to its last 4 MiB per stream (F24), and shown only on failure: credentials removed as today, then escaped (§2.4).
 
 ### 3.6 Inside a container?
@@ -441,11 +441,10 @@ Order, at most three workers:
 
 ### P2.1 — Finding an engine, holding a container · done · ∥ P3.1, P3.2
 §3.2 has what it offers, the code's documentation the rest. For later phases:
-- **Every text of §2.4 is in `container/src/error.rs`** (E5's line for a full disk: `Free some space (<engine> system df shows what uses it)`), with `reason()`, `code()` and `engine()`. What others say goes in as `Shown`, which escapes it: `<step>`, `<plugin>`, `<path>`, `<why>` too. P2.2 chooses the `ImageCause`. P3.3 can use `escaped()` for a step's output.
+- **Every text of §2.4 is in `container/src/error.rs`** (E5's line for a full disk: `Free some space (<engine> system df shows what uses it)`), with `reason()`, `code()` and `engine()`. What others say goes in as `Shown`, which escapes it: `<step>`, `<plugin>`, `<path>`, `<why>` too. `escaped()` is the same for a step's output.
 - `image.rs` and `run.rs` are declared and empty.
 - **Fake engine:** `tests/support/fake-engine` tells how it works; in Rust `apvm_container::test_support::FakeEngine` (feature `test-support`).
 - **Real engine:** `container/tests/engine_e2e.rs`, for P6.1 too.
-- A remote engine set with `DOCKER_HOST` has no context name (F47): P3.3's phase text should tell `address()`, which has no user in it, or the sources go there unsaid.
 - **Every command given to `Held::start` ends by itself after some time** (F48), as the keeper does at its deadline.
 
 ### P2.2 — The image · done · ∥ P2.3
@@ -472,15 +471,17 @@ Order, at most three workers:
 - §3.8; `apvm_core::container` is the crate `apvm-container`. For P3.3: `ContainerArtifact { variant_id, dir, glob }`, `dir` absolute in the container; the zip keeps its name. Run with these commands in the lab (Podman, PHP 7.4): both plugins build, platform check 70400. Imagify's script is `export-ignore`: `git archive` would leave it out of the sources.
 
 ### P3.2 — Sources as a tar · done
-- `pack(checkout, extra: Option<&Path>, workspace) -> Result<File>` (§3.5), the file at its start; the tar's top folder has the checkout's folder name. Call it after the `--ver` rewrite. P3.3 removes the `expect(dead_code)` above `mod sources` in `core/src/build/mod.rs`.
+- `pack(checkout, extra: Option<&Path>, workspace) -> Result<File>` (§3.5), the file at its start; the tar's top folder has the checkout's folder name.
 - `extra` is packed whole, `.git` included; its files get 0755 or 0644 too, its links stay links (P7.1).
 - A submodule's folder arrives without its `.git`. What is neither file, folder nor link, or changes size while it is read, is an error that names it. The workspace must be on the clone's file system, as it is; folders nested deeper than `ulimit -n` (often 1024) are an error.
 
-### P3.3 — Running a build in it · M · hard · Depends: P1.3, P2.2, P2.3, P3.1, P3.2 · ∥ P2.4
-- New `core/src/build/container.rs` (§3.1's line, §3.7's choice with `PHP_IF_UNKNOWN` and T11, §2.4's escapes); `core/src/build/{runner.rs,mod.rs,progress.rs}`, `core/src/commands/checked_out.rs`, `core/src/{error.rs,deploy.rs}` (`Error::Container { error: Box<apvm_container::Error>, untrusted: bool }`, the two codes in `error_code`), `napi/src/{types.rs,error.rs}` (the new phase and a `Status` only, so that it compiles). `CheckedOut` gets `place: Place<'_>` (`System` | `Container { wanted: Option<Kind> }`), `System` everywhere for now. `execute_build` splits into shared parts; the container's way skips the tool check, the hooks, and wants `build_subdirectory` `None`. `BuildRunner::run` gets its command from one place. New `BuildPhase::PrepareContainer` (also in `ALL`), `BuildEvent::ContainerImage(Cost)`.
-- Zips land in a fresh folder of the workspace, so `deliver` and the cache write work unchanged.
-- Tests, with the fake engine executing in a local folder (`exec` → `sh -c` there): a whole build, step order, failing step's text, redaction and escapes (OSC 52, `\r`, tab), step limit; cost event before the first `pull`, none when the image is there; PHP from the header for three plugins with three different headers (7.4, 8.1, 8.6: the last E10), no header (7.4 and T11), 5.6 (7.4 without T11); no environment variable of the host in any argument.
-- Done: `runner.rs`'s and `checked_out.rs`'s existing tests unedited but for the new field.
+### P3.3 — Running a build in it · done · ∥ P2.4
+- `core/src/build/container.rs` (`InContainer::run`). Order: PHP → sources packed → engine → cost, image → container → sources in → steps → zips out → container ends → old images removed → zips checked. What fails before the engine asks none.
+- For P4.1: `CheckedOut.place` is `Place::System` everywhere; `Place::Container { plugin, wanted, limit }` takes the project's name, the chosen engine and `limits.build` (drop its `expect(dead_code)`). A builder without a container build is E12 here too; E1 is not asked here. For `BuildOutput.container`, `run` has to hand on its `php` and `engine.kind()`.
+- For P5.1: `BuildEvent::ContainerImage(Cost)` comes before the first download, then a step `Making the container image`. napi drops the event until P5.4.
+- **Time limits:** packing, making the image, copying in, copying out and checking are steps of their own for the step limit; everything counts for the build limit, also the container's end (10 s at most) and the removal of old images, before the build is told as done.
+- A machine known only by its address is named: `(docker at tcp://…, PHP 7.4)`. Not for `unix:`, `npipe:`, `fd:`.
+- Real engine: `core/src/build/container/real_tests.rs` builds both plugins, with `APVM_E2E_SYSTEM=1` also on the system, and prints what differs; for P6.1 too. In the lab with PHP 8.4 on both sides (Docker rootless, Podman): all 1 983 files of WP Rocket equal; Imagify's 887 equal but for the autoloader's class name in three of them (F2, F4). Times with the image there / on the system: Imagify 40 to 86 s / 38 to 44 s; WP Rocket with the image made first 30 to 35 s / 5 to 15 s. With PHP 7.4 both ask for 7.4 (`platform_check.php`).
 
 ### P4.1 — Requests, with the cache mark · M · hard · Depends: P3.3 · ∥ P2.4
 - `core/src/commands/{build.rs,local_build.rs}`, new `core/src/commands/container.rs`, `core/src/lib.rs`: `BuildRequest`, `WarmRequest`, `BuildPackageRequest` get `container: Option<ContainerRequest>` (`#[non_exhaustive]`, `engine: Option<Kind>`; default `None`) with setters; `BuildOutput.container: Option<ContainerOrigin { php: Option<Php>, engine: Option<String> }>`. §3.9's change, no more. `ensure_platform_supported` only for system builds.
@@ -549,7 +550,6 @@ OrbStack machine `apvm-docker-lab` (Debian 13, arm64, isolated, limited to 15 GB
 - BackWPup itself: `backwpup-pro` and its libraries are private. F6 comes from the published plugin, F7 and F39 from stand-ins; that it has a local `gulp` follows from how `gulp-cli` works; that `master` is the default branch of `backwpup-shared` is a guess (P7.2 checks).
 - Docker Desktop, Colima, Podman machine, macOS and Windows hosts, WSL2, a remote engine, SELinux, rootful Podman (failed to start in the lab for a reason of that machine), a cloud server's metadata service.
 - amd64: images made, measured and started by emulation; no plugin built.
-- F2 was compared with the first version's image, which had `gulp-cli` more. CI compares again.
 - Whether `docker ps` for the advice wakes a sleeping OrbStack or Desktop; the 1 s limit holds either way.
 - The told cost with engines other than Docker 29 (both stores) and Podman 5.4.
 - E3's text for a stopped Podman machine; engines older than those two; Podman's words for a download limit.

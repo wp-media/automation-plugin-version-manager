@@ -153,6 +153,7 @@ pub(super) fn in_words(event: &BuildEvent) -> Option<String> {
         BuildEvent::CommandOutput { .. } => return None,
         BuildEvent::Warning(text) => format!("warning: {text}"),
         BuildEvent::SystemBuild(system) => format!("system: {system:?}"),
+        BuildEvent::ContainerImage(cost) => format!("image: {cost}"),
         BuildEvent::BuildSucceeded { artifacts } => format!("{} delivered", artifacts.len()),
         BuildEvent::BuildFailed { reason } => format!("failed: {reason}"),
     })

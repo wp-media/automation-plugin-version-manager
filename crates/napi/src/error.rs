@@ -359,6 +359,7 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         | apvm_core::Error::RefNotFound(_)
         | apvm_core::Error::Build(_)
         | apvm_core::Error::BuildTimedOut { .. }
+        | apvm_core::Error::Container { .. }
         | apvm_core::Error::Project(_)
         // Not an argument the caller can fix — it's a host-environment limit —
         // so a generic failure, not InvalidArg.
@@ -1215,6 +1216,10 @@ mod tests {
             apvm_core::Error::Git("clone failed".to_string()),
             apvm_core::Error::RefNotFound("Branch 'x' not found".to_string()),
             apvm_core::Error::Build("step failed".to_string()),
+            apvm_core::Error::Container {
+                error: Box::new(apvm_core::container::Error::InsideContainer),
+                untrusted: false,
+            },
             apvm_core::Error::Project("x".to_string()),
             apvm_core::Error::PlatformUnsupported {
                 project: "imagify".to_string(),

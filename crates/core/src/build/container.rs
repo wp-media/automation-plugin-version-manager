@@ -1,0 +1,486 @@
+//! A build whose commands run in a container ([`InContainer`]).
+//!
+//! ```text
+//! here          PHP ─▶ sources ─┐                                ┌─▶ zips checked
+//! the engine                    └▶ image ─▶ container ─▶ steps ──┘
+//! ```
+//!
+//! The checkout, the token, licenses, the cache and the delivery stay on this
+//! machine. Into the container go the packed sources and the builder's commands,
+//! out of it come the zips. What runs there may be hostile, so all that comes
+//! back is a claim: messages are escaped, zips are checked before anybody uses
+//! them.
+//!
+//! What can fail without an engine comes first, and so do the sources: the
+//! container ends when they do not come within 10 minutes, and making an image
+//! can take longer.
+//!
+//! Dropped at any moment, it leaves nothing: the container ends with its
+//! [`Container`], everything else is in the build's workspace.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use apvm_container::image::Image;
+use apvm_container::run::{Container, Limits};
+use apvm_container::shown::{Shown, escaped};
+use apvm_container::{Engine, Error as Failure, Kind, Php};
+use apvm_sites::ops::staging;
+use apvm_sites::package::{MAX_PACKAGE_BYTES, PackageWarning};
+use apvm_sites::{PluginHints, PluginPackage};
+
+use super::context::BuildContext;
+use super::fs::naming;
+use super::php::{PhpVersion, lowest_php};
+use super::plugins::{Builder, ContainerArtifact};
+use super::progress::{BuildEvent, BuildPhase, BuildStep};
+use super::result::ProducedArtifact;
+use super::runner::{BuildRunner, capture, command_failed};
+use super::sources::pack;
+use crate::commands::deadline::{step, within};
+use crate::commands::trust::CREDENTIAL_ENV_VARS;
+use crate::error::{Error, Result};
+
+/// The PHP for a plugin that does not say which one it needs: the oldest, so
+/// that the zip works on the most sites.
+const PHP_IF_UNKNOWN: Php = Php::V7_4;
+
+/// The folder in the container that the sources are unpacked in
+/// ([`Container::put`]).
+const WORK: &str = "/work";
+
+/// A build in a container: what is built, and how.
+pub(crate) struct InContainer<'a> {
+    /// The checkout, the reporter, the step limit and what no error may show.
+    pub(crate) runner: &'a BuildRunner<'a>,
+    /// The plugin's builder.
+    pub(crate) builder: &'a dyn Builder,
+    /// The plugin's name, for messages.
+    pub(crate) plugin: &'a str,
+    /// The version to build.
+    pub(crate) version: &'a str,
+    /// The variants to build (empty: a single-output builder's one output).
+    pub(crate) variants: &'a [&'a str],
+    /// The engine the user chose; `None`: the first that can be used.
+    pub(crate) wanted: Option<Kind>,
+    /// The time limit of the whole build, which the container outlives by a
+    /// minute at most, whatever happens to apvm.
+    pub(crate) limit: Option<Duration>,
+    /// Whether the code is not trusted, for [`Error::Container`].
+    pub(crate) untrusted: bool,
+}
+
+impl InContainer<'_> {
+    /// Build.
+    ///
+    /// # Returns
+    ///
+    /// The zips, checked, in a folder of their own in the build's workspace.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Container`] when there is no container build of the plugin or
+    ///   for its PHP, no usable engine, or it ends without usable zips
+    /// - [`Error::Build`] when a command fails, with its messages
+    /// - [`Error::BuildTimedOut`] when a step reaches its limit
+    /// - what packing the sources can end with ([`pack`])
+    pub(crate) async fn run(&self) -> Result<Vec<ProducedArtifact>> {
+        self.builder.validate_variants(self.variants)?;
+        let context = context_in_container(self.runner.context.repo_dir());
+        let expected = self.expected(&context)?;
+        let php = self.php()?;
+        let sources = self.sources().await?;
+
+        let engine = Engine::find(self.wanted, &CREDENTIAL_ENV_VARS).await;
+        let engine = engine.map_err(|e| self.refused(e))?;
+        self.start_phase(BuildPhase::PrepareContainer, preparing(&engine, php));
+        let image = self.image(&engine, php).await?;
+        let started = engine.start(image.name(), Limits::of(self.limit)).await;
+        let mut container = started.map_err(|e| self.refused(e))?;
+        let built = self
+            .build_in(&mut container, sources, &context, &expected)
+            .await;
+        // Also after a failure, so that it is gone when that is told
+        container.finish().await;
+        let zips = built?;
+
+        engine.remove_old_images().await;
+        let check = self.check(engine.kind(), &zips);
+        self.limited(step::CHECK_ZIPS, check).await?;
+        self.end_phase(BuildPhase::CollectArtifacts);
+        self.runner.succeeded(&zips);
+        Ok(zips)
+    }
+
+    /// The zips the plugin's container build is to leave.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The paths in the container
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::NotSupported`] when the plugin has no such build, or one that
+    /// cannot work here: it names no zip, or wants a subdirectory.
+    fn expected(&self, context: &BuildContext) -> Result<Vec<ContainerArtifact>> {
+        let builder = self.builder;
+        let zips = builder.container_artifacts(context, self.version, self.variants);
+        let is_possible = builder.supports_container() && builder.build_subdirectory().is_none();
+        if is_possible && !zips.is_empty() {
+            return Ok(zips);
+        }
+        Err(self.refused(Failure::NotSupported {
+            plugin: Shown::line(self.plugin),
+        }))
+    }
+
+    /// The lowest PHP the checked-out plugin supports, among those there are
+    /// images for. Warns when the plugin does not tell.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::PhpUnknown`] when it needs a newer one than all of them.
+    fn php(&self) -> Result<Php> {
+        let lowest = lowest_php(self.builder, self.runner.context.repo_dir());
+        if lowest.is_none() {
+            let text = unknown_php_text(self.plugin, self.builder.main_file());
+            self.runner.reporter.report(&BuildEvent::Warning(text));
+        }
+        php_for(self.plugin, lowest).map_err(|e| self.refused(e))
+    }
+
+    /// The checkout as a tar ([`pack`]).
+    async fn sources(&self) -> Result<File> {
+        let context = &self.runner.context;
+        let packed = pack(context.repo_dir(), None, context.workspace_dir());
+        within(self.runner.step_limit, Some(step::PACK), packed).await
+    }
+
+    /// The image to build in. One that is missing is made, after its cost was
+    /// reported.
+    ///
+    /// # Arguments
+    ///
+    /// * `engine` - The engine
+    /// * `php` - The PHP of the image
+    async fn image(&self, engine: &Engine, php: Php) -> Result<Image> {
+        let missing = engine.missing(php).await.map_err(|e| self.refused(e))?;
+        let making = self.limited(step::MAKE_IMAGE, engine.image(php));
+        let Some(cost) = missing else {
+            // Only gives its name
+            return making.await;
+        };
+        let reporter = self.runner.reporter;
+        reporter.report(&BuildEvent::ContainerImage(cost));
+        let step = BuildStep::new(step::MAKE_IMAGE, format!("{}, PHP {php}", engine.kind()));
+        reporter.report(&BuildEvent::StepStarted { step: step.clone() });
+        let image = making.await?;
+        reporter.report(&BuildEvent::StepCompleted { step });
+        Ok(image)
+    }
+
+    /// Everything that happens while the container runs.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container
+    /// * `sources` - The tar of the checkout
+    /// * `context` - The paths in the container
+    /// * `expected` - The zips the commands leave
+    ///
+    /// # Returns
+    ///
+    /// The zips on this machine, not checked yet.
+    async fn build_in(
+        &self,
+        container: &mut Container,
+        sources: File,
+        context: &BuildContext,
+        expected: &[ContainerArtifact],
+    ) -> Result<Vec<ProducedArtifact>> {
+        self.limited(step::COPY_IN, container.put(sources)).await?;
+        self.end_phase(BuildPhase::PrepareContainer);
+
+        self.start_phase(BuildPhase::Build, "Running build commands".into());
+        let dir = context.repo_dir().display().to_string();
+        let commands = self
+            .builder
+            .container_commands(context, self.version, self.variants);
+        for step in commands {
+            let reporter = self.runner.reporter;
+            reporter.report(&BuildEvent::StepStarted { step: step.clone() });
+            self.run_step(container, &dir, &step).await?;
+            reporter.report(&BuildEvent::StepCompleted { step });
+        }
+        self.end_phase(BuildPhase::Build);
+
+        self.start_phase(
+            BuildPhase::CollectArtifacts,
+            "Collecting build artifacts".into(),
+        );
+        let fetched = self.fetch(container, expected);
+        within(self.runner.step_limit, Some(step::COPY_OUT), fetched).await
+    }
+
+    /// Run a command of the builder in the container, within the step limit.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container; after [`Error::BuildTimedOut`] the
+    ///   command still runs in it, so it must not be used any more
+    /// * `dir` - The folder in the container it runs in
+    /// * `step` - The command and its name
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Container`] when the container's end or its memory limit is to
+    /// blame, else [`Error::Build`] with the command's messages, escaped.
+    async fn run_step(&self, container: &mut Container, dir: &str, step: &BuildStep) -> Result<()> {
+        tracing::debug!("Running in the container: {}", step.command);
+        let mut exec = container.exec(dir, &step.command);
+        let ran = within(
+            self.runner.step_limit,
+            Some(&step.label),
+            capture(&mut exec),
+        );
+        let ran = ran.await?;
+        if ran.output.success {
+            return Ok(());
+        }
+        if let Some(error) = container.failure(&step.label, ran.output.exit_code).await {
+            return Err(self.refused(error));
+        }
+        // First the credentials: escaped, they would not be found
+        let said = escaped(&self.runner.stderr_of(&ran));
+        Err(command_failed(&step.command, &ran.output, &said))
+    }
+
+    /// Copy the zips out of the container, into a new folder of the workspace.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container
+    /// * `expected` - Where they are
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Container`] when one is not there or too large; [`Error::Io`]
+    /// when it cannot be written.
+    async fn fetch(
+        &self,
+        container: &mut Container,
+        expected: &[ContainerArtifact],
+    ) -> Result<Vec<ProducedArtifact>> {
+        let folder = new_folder(self.runner.context.workspace_dir())?;
+        let mut zips = Vec::with_capacity(expected.len());
+        for ContainerArtifact {
+            variant_id,
+            dir,
+            glob,
+        } in expected
+        {
+            let name = container.find(dir, glob).await;
+            let name = name.map_err(|e| self.refused(e))?;
+            let path = folder.join(&name);
+            let file = File::create_new(&path)
+                .map_err(|error| naming("Failed to create", &path, &error))?;
+            let from = format!("{dir}/{name}");
+            let size = container.get(&from, file, MAX_PACKAGE_BYTES).await;
+            let size = size.map_err(|e| self.refused(e))?;
+            zips.push(ProducedArtifact::new(variant_id.clone(), path, name, size));
+        }
+        Ok(zips)
+    }
+
+    /// Check the zips as the inspection before an install does: the scripts
+    /// may have put anything into them.
+    ///
+    /// # Arguments
+    ///
+    /// * `engine` - The engine, for the error
+    /// * `zips` - The zips on this machine
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::BadResult`], naming the first bad one and what is wrong.
+    async fn check(&self, engine: Kind, zips: &[ProducedArtifact]) -> apvm_container::Result<()> {
+        for zip in zips {
+            let slug = self.builder.plugin_slug(zip.variant_id.as_deref());
+            let inspected = staging::inspect(zip.path.clone(), PluginHints::default()).await;
+            let wrong = match inspected {
+                Ok(package) => defect(&package, slug),
+                Err(apvm_sites::Error::PackageInvalid { defect, .. }) => Some(defect.to_string()),
+                Err(other) => Some(format!("cannot be checked: {other}")),
+            };
+            if let Some(wrong) = wrong {
+                return Err(Failure::BadResult {
+                    engine,
+                    why: Shown::line(&format!("{} {wrong}", zip.filename)),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a step of apvm's own within the step limit.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - Its name, for the error
+    /// * `work` - The step
+    async fn limited<T>(
+        &self,
+        step: &str,
+        work: impl Future<Output = apvm_container::Result<T>>,
+    ) -> Result<T> {
+        let work = async { work.await.map_err(|e| self.refused(e)) };
+        within(self.runner.step_limit, Some(step), work).await
+    }
+
+    /// `error` as one of this build.
+    fn refused(&self, error: Failure) -> Error {
+        Error::Container {
+            error: Box::new(error),
+            untrusted: self.untrusted,
+        }
+    }
+
+    /// Report that a phase starts.
+    fn start_phase(&self, phase: BuildPhase, message: String) {
+        let event = BuildEvent::PhaseStarted { phase, message };
+        self.runner.reporter.report(&event);
+    }
+
+    /// Report that a phase is complete.
+    fn end_phase(&self, phase: BuildPhase) {
+        let event = BuildEvent::PhaseCompleted { phase };
+        self.runner.reporter.report(&event);
+    }
+}
+
+/// The paths of a checkout in the container: `/work/<its name>`, and `/work`
+/// around it. Never a path of this machine.
+///
+/// # Arguments
+///
+/// * `checkout` - The checkout on this machine
+fn context_in_container(checkout: &Path) -> BuildContext {
+    let name = checkout.file_name().unwrap_or_default().to_string_lossy();
+    BuildContext::new(format!("{WORK}/{name}").into(), WORK.into())
+}
+
+/// The PHP to build with.
+///
+/// # Arguments
+///
+/// * `plugin` - The plugin's name, for the error
+/// * `lowest` - The lowest one it supports; `None` if it does not tell
+///
+/// # Errors
+///
+/// [`Failure::PhpUnknown`].
+fn php_for(plugin: &str, lowest: Option<PhpVersion>) -> apvm_container::Result<Php> {
+    let Some(PhpVersion { major, minor }) = lowest else {
+        return Ok(PHP_IF_UNKNOWN);
+    };
+    Php::at_least(major, minor).ok_or_else(|| Failure::PhpUnknown {
+        plugin: Shown::line(plugin),
+        needs: (major, minor),
+    })
+}
+
+/// The warning for a plugin that does not say which PHP it needs.
+///
+/// # Arguments
+///
+/// * `plugin` - The plugin's name
+/// * `main_file` - Its main file, if its builder names one
+fn unknown_php_text(plugin: &str, main_file: Option<&str>) -> String {
+    let file = main_file.unwrap_or("its main file");
+    format!(
+        "{plugin} does not say which PHP it needs (no 'Requires PHP' in {file}): building with \
+         PHP {PHP_IF_UNKNOWN}, the oldest a container can have"
+    )
+}
+
+/// The message of the phase that prepares the container.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `php` - The PHP
+fn preparing(engine: &Engine, php: Php) -> String {
+    let context = engine.context().map(Shown::as_str);
+    let address = engine.address().map(Shown::as_str);
+    let place = place(engine.kind(), context, address);
+    format!("Preparing the container ({place}, PHP {php})")
+}
+
+/// Where the container runs, as far as it is known. The sources go there, so
+/// another machine must not go unsaid.
+///
+/// # Arguments
+///
+/// * `kind` - The engine
+/// * `context` - Its context, unless that is the default one
+/// * `address` - Where it listens, without a user
+fn place(kind: Kind, context: Option<&str>, address: Option<&str>) -> String {
+    /// A socket, a pipe or a descriptor of this machine.
+    const LOCAL: [&str; 3] = ["unix:", "npipe:", "fd:"];
+    let is_local = |address: &str| LOCAL.iter().any(|scheme| address.starts_with(scheme));
+    match (context, address) {
+        (Some(context), _) => format!("{kind}, context {context}"),
+        (None, Some(address)) if !is_local(address) => format!("{kind} at {address}"),
+        _ => kind.to_string(),
+    }
+}
+
+/// A new folder in the workspace, which goes with it. A builder's zips keep
+/// their names, so they need one where nothing else is.
+///
+/// # Arguments
+///
+/// * `workspace` - The build's workspace
+///
+/// # Errors
+///
+/// [`Error::Io`], naming the workspace.
+fn new_folder(workspace: &Path) -> Result<PathBuf> {
+    let folder = tempfile::Builder::new()
+        .prefix("zips-")
+        .tempdir_in(workspace)
+        .map_err(|error| naming("Failed to create a folder in", workspace, &error))?;
+    Ok(folder.keep())
+}
+
+/// What is wrong with a zip that a site would take. No build of a plugin makes
+/// such a one, but a script can.
+///
+/// # Arguments
+///
+/// * `package` - The inspected zip
+/// * `slug` - The folder it is to unpack to, if its builder tells
+///
+/// # Returns
+///
+/// The end of a sentence that starts with its name; `None` if nothing is.
+fn defect(package: &PluginPackage, slug: Option<&str>) -> Option<String> {
+    let links = package.warnings().iter().find_map(|warning| match warning {
+        PackageWarning::Symlinks { entries } => entries.first(),
+        _ => None,
+    });
+    if let Some(link) = links {
+        return Some(format!("holds a symbolic link: {link}"));
+    }
+    let wanted = slug.filter(|slug| *slug != package.slug())?;
+    Some(format!(
+        "unpacks to '{}', not to '{wanted}'",
+        package.slug()
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod real_tests;
+#[cfg(all(test, unix))]
+mod tests;

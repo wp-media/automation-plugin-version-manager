@@ -18,6 +18,7 @@ const ENUMS: Array<[name: string, runtime: object, expected: Record<string, stri
       ReleaseDownload: 'ReleaseDownload',
       Clone: 'Clone',
       Checkout: 'Checkout',
+      PrepareContainer: 'PrepareContainer',
       DependencyCheck: 'DependencyCheck',
       PreBuild: 'PreBuild',
       Setup: 'Setup',

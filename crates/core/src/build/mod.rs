@@ -4,6 +4,7 @@
 //!
 //! - [`plugins`] - Project-specific builders (BackWPup, WP Rocket, Imagify, etc.)
 //! - [`BuildRunner`] - Executes build commands and collects artifacts
+//! - `container` - The same with the commands in a container
 //! - [`BuildResult`] - Output from a build operation
 //!
 //! # Version Handling
@@ -21,6 +22,7 @@
 //! - [`plugins::detect_wordpress_plugin_version`] - Parse PHP plugin headers
 //! - [`plugins::detect_wordpress_readme_version`] - Parse readme.txt stable tag
 
+pub(crate) mod container;
 mod context;
 pub mod fs;
 mod php;
@@ -28,7 +30,6 @@ pub mod plugins;
 pub mod progress;
 mod result;
 mod runner;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by container builds"))]
 mod sources;
 #[cfg(all(test, unix))]
 pub(crate) mod stand_ins;

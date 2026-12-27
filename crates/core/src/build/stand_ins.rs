@@ -2,7 +2,7 @@
 //! no test depends on the tools of the machine it runs on.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -15,6 +15,11 @@ const DIR: &str = "APVM_TEST_STAND_INS";
 pub(crate) struct StandIns(PathBuf);
 
 impl StandIns {
+    /// That directory.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.0
+    }
+
     /// Make `tool` run `script` from now on. Its first line is written to a
     /// record of the runs ([`Self::runs`]).
     pub(crate) fn put(&self, tool: &str, script: &str) {

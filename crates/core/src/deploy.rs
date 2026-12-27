@@ -188,6 +188,9 @@ pub const NOT_APPROVED: &str = "not_approved";
 /// other GitHub repository, an unusable license); [`NOT_APPROVED`] for
 /// code the caller did not approve ([`BuildPackageRequest::fork_approval`]
 /// approves it); [`BUILD_TIMED_OUT`] for a build stopped at a time limit;
+/// `container_unavailable` when there is no engine to build in a container
+/// with, `container_failed` when that went wrong
+/// ([`apvm_container::Error::code`]);
 /// [`BUILD_FAILED`] for every other failure of the build
 /// (git, GitHub, the build's own commands, the cache, I/O, a locked license
 /// file).
@@ -219,6 +222,7 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::SourceRepoNotTrusted { .. }
         | Error::SourceRepoApprovalStale { .. } => NOT_APPROVED,
         Error::BuildTimedOut { .. } => BUILD_TIMED_OUT,
+        Error::Container { error, .. } => error.code(),
         _ => BUILD_FAILED,
     }
 }

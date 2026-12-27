@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::process::Output;
 use std::time::Duration;
 
+use tokio::process::Command;
 use which::which;
 
 use crate::commands::deadline::within;
@@ -59,14 +60,14 @@ impl From<Output> for BuildOutput {
 
 /// Runs build scripts.
 pub struct BuildRunner<'r> {
-    context: BuildContext,
-    reporter: &'r dyn ProgressReporter,
+    pub(super) context: BuildContext,
+    pub(super) reporter: &'r dyn ProgressReporter,
     /// Environment variables removed from every command it runs
     /// ([`without_env`](Self::without_env)); empty by default.
     removed_env: Vec<OsString>,
     /// The longest time for each command of a build
     /// ([`step_limit`](Self::step_limit)); no limit by default.
-    step_limit: Option<Duration>,
+    pub(super) step_limit: Option<Duration>,
     /// apvm's GitHub token, which no error shows
     /// ([`hide_token`](Self::hide_token)); `None` by default.
     token: Option<String>,
@@ -273,6 +274,19 @@ impl<'r> BuildRunner<'r> {
     /// is returned as it is. Of a stream over 4 MiB only the last 4 MiB are
     /// kept, in both cases.
     pub async fn run(&self, command: &str) -> Result<BuildOutput> {
+        let ran = capture(&mut self.shell(command)).await?;
+        if !ran.output.success {
+            return Err(command_failed(command, &ran.output, &self.stderr_of(&ran)));
+        }
+        Ok(ran.output)
+    }
+
+    /// The shell that runs `command` on this system, see [`run`](Self::run).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The shell command
+    fn shell(&self, command: &str) -> Command {
         #[cfg(unix)]
         let mut shell = {
             let mut shell = crate::process::command("sh");
@@ -292,20 +306,7 @@ impl<'r> BuildRunner<'r> {
         for name in &self.removed_env {
             shell.env_remove(name);
         }
-        let tail = crate::process::output_tail(&mut shell, OUTPUT_LIMIT).await?;
-
-        let build_output = BuildOutput::from(tail.output);
-
-        if !build_output.success {
-            return Err(Error::Build(format!(
-                "Command '{}' failed with exit code {:?}: {}",
-                command,
-                build_output.exit_code,
-                self.redact(&build_output.stderr, tail.stderr_cut)
-            )));
-        }
-
-        Ok(build_output)
+        shell
     }
 
     /// The PHP the build commands run with: Composer's own, else (Composer
@@ -351,22 +352,22 @@ impl<'r> BuildRunner<'r> {
         printed_php(&above.run(PHP_VERSION).await.ok()?)
     }
 
-    /// `text`, printed by a command, without the credentials of apvm's
+    /// The messages of a command, without the credentials of apvm's
     /// environment and without its token. Those kept from the command
     /// ([`without_env`](Self::without_env)) count too: it runs as the same
     /// user, who can read them elsewhere.
     ///
     /// # Arguments
     ///
-    /// * `text` - What it printed
-    /// * `cut` - Whether the start is missing, maybe with half a credential
-    fn redact(&self, text: &str, cut: bool) -> String {
+    /// * `ran` - The command. When the start of its messages is missing, half
+    ///   a credential may be left there, which goes too
+    pub(super) fn stderr_of(&self, ran: &Captured) -> String {
         let mut credentials = credential_env_values();
         credentials.extend(self.token.clone());
-        if cut {
-            redact_credentials_in_tail(text, &credentials)
+        if ran.stderr_cut {
+            redact_credentials_in_tail(&ran.output.stderr, &credentials)
         } else {
-            redact_credentials(text, &credentials)
+            redact_credentials(&ran.output.stderr, &credentials)
         }
     }
 
@@ -599,13 +600,7 @@ impl<'r> BuildRunner<'r> {
             vec![]
         };
 
-        tracing::info!(
-            "Build completed successfully. {} artifacts produced.",
-            artifacts.len()
-        );
-        self.reporter.report(&BuildEvent::BuildSucceeded {
-            artifacts: artifacts.iter().map(|a| a.path.clone()).collect(),
-        });
+        self.succeeded(&artifacts);
 
         Ok(BuildResult::new(
             artifacts,
@@ -613,6 +608,21 @@ impl<'r> BuildRunner<'r> {
             version.to_string(),
             variants_built,
         ))
+    }
+
+    /// Log and report that the build succeeded.
+    ///
+    /// # Arguments
+    ///
+    /// * `artifacts` - What it made
+    pub(super) fn succeeded(&self, artifacts: &[ProducedArtifact]) {
+        tracing::info!(
+            "Build completed successfully. {} artifacts produced.",
+            artifacts.len()
+        );
+        self.reporter.report(&BuildEvent::BuildSucceeded {
+            artifacts: artifacts.iter().map(|a| a.path.clone()).collect(),
+        });
     }
 
     /// Collect and verify artifacts after build completes.
@@ -686,6 +696,46 @@ impl<'r> BuildRunner<'r> {
     pub fn context(&self) -> &BuildContext {
         &self.context
     }
+}
+
+/// How a command of a build ended ([`capture`]).
+pub(super) struct Captured {
+    /// Its exit status, and the last 4 MiB of each stream.
+    pub(super) output: BuildOutput,
+    /// Whether the start of its stderr is missing.
+    stderr_cut: bool,
+}
+
+/// Run a command of a build to its end, wherever it runs.
+///
+/// # Arguments
+///
+/// * `command` - The program that runs it
+///
+/// # Errors
+///
+/// [`Error::Io`] when that cannot be run. How the command ended is no error
+/// here.
+pub(super) async fn capture(command: &mut Command) -> Result<Captured> {
+    let tail = crate::process::output_tail(command, OUTPUT_LIMIT).await?;
+    Ok(Captured {
+        output: tail.output.into(),
+        stderr_cut: tail.stderr_cut,
+    })
+}
+
+/// The error of a command of a build that failed.
+///
+/// # Arguments
+///
+/// * `command` - The shell command
+/// * `output` - How it ended
+/// * `stderr` - Its messages, safe to show ([`BuildRunner::stderr_of`])
+pub(super) fn command_failed(command: &str, output: &BuildOutput, stderr: &str) -> Error {
+    Error::Build(format!(
+        "Command '{command}' failed with exit code {:?}: {stderr}",
+        output.exit_code
+    ))
 }
 
 /// The PHP version `output` names, on stdout or, where Composer prints it, on

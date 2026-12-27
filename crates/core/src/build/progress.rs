@@ -47,6 +47,8 @@
 
 use std::path::PathBuf;
 
+use apvm_container::image::Cost;
+
 use crate::git::ResolvedRef;
 
 use super::php::PhpDiffers;
@@ -154,6 +156,15 @@ where
 /// PhaseStarted(CollectArtifacts) → PhaseCompleted(CollectArtifacts)
 /// BuildSucceeded { artifacts }
 /// ```
+///
+/// A build in a container has these after the checkout instead:
+///
+/// ```text
+/// PhaseStarted(PrepareContainer) → [ContainerImage → its step] → PhaseCompleted(PrepareContainer)
+/// PhaseStarted(Build) → the steps, as above → PhaseCompleted(Build)
+/// PhaseStarted(CollectArtifacts) → PhaseCompleted(CollectArtifacts)
+/// BuildSucceeded { artifacts }
+/// ```
 #[derive(Debug, Clone)]
 pub enum BuildEvent {
     /// A high-level build phase has started.
@@ -220,6 +231,10 @@ pub enum BuildEvent {
     /// asks for it ([`BuildRequest::check_php`](crate::BuildRequest::check_php)).
     SystemBuild(SystemBuild),
 
+    /// The image a container build runs in is missing and is about to be made:
+    /// what that costs. Before the first byte is downloaded, and only then.
+    ContainerImage(Cost),
+
     /// The build completed successfully.
     BuildSucceeded {
         /// Paths to the produced artifacts.
@@ -284,6 +299,10 @@ pub enum BuildPhase {
     Clone,
     /// Checking out the target ref (branch, tag, PR, commit).
     Checkout,
+    /// Preparing the container of a build in one: its image is made if it is
+    /// missing, it starts, and the sources go in. Its message names the engine,
+    /// and the machine if that is not this one.
+    PrepareContainer,
     /// Verifying tool dependencies (npm, composer, etc.).
     DependencyCheck,
     /// Running builder's pre-build hook.
@@ -313,6 +332,7 @@ impl BuildPhase {
         Self::ReleaseDownload,
         Self::Clone,
         Self::Checkout,
+        Self::PrepareContainer,
         Self::DependencyCheck,
         Self::PreBuild,
         Self::Setup,
@@ -332,6 +352,7 @@ impl std::fmt::Display for BuildPhase {
             Self::ReleaseDownload => write!(f, "Downloading release assets"),
             Self::Clone => write!(f, "Cloning repository"),
             Self::Checkout => write!(f, "Checking out ref"),
+            Self::PrepareContainer => write!(f, "Preparing the container"),
             Self::DependencyCheck => write!(f, "Checking dependencies"),
             Self::PreBuild => write!(f, "Pre-build"),
             Self::Setup => write!(f, "Setup"),
@@ -509,6 +530,7 @@ mod tests {
             ReleaseDownload,
             Clone,
             Checkout,
+            PrepareContainer,
             DependencyCheck,
             PreBuild,
             Setup,

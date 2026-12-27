@@ -8,6 +8,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use apvm_container::Kind;
+
+use crate::build::container::InContainer;
 use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
 use crate::build::progress::{BuildEvent, ProgressReporter, SystemBuild};
 use crate::build::{BuildRunner, PhpDiffers, ProducedArtifact, lowest_php, pinned_php};
@@ -36,8 +39,32 @@ pub(crate) struct CheckedOut<'a> {
     /// ([`BuildRunner::hide_token`]).
     pub(crate) token: Option<&'a str>,
     /// Tell when the system's PHP is not the plugin's lowest one
-    /// ([`BuildRequest::check_php`](crate::BuildRequest::check_php)).
+    /// ([`BuildRequest::check_php`](crate::BuildRequest::check_php)). Nothing
+    /// is told of a build in a container.
     pub(crate) check_php: bool,
+    /// Where the build commands run.
+    pub(crate) place: Place<'a>,
+}
+
+/// Where the build commands run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Place<'a> {
+    /// On this system, with the user's rights and tools.
+    System,
+    /// In a container that lives as long as the build ([`InContainer`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no request can ask for it yet (P4.1)")
+    )]
+    Container {
+        /// The project's name, for messages.
+        plugin: &'a str,
+        /// The engine the user chose; `None`: the first that can be used.
+        wanted: Option<Kind>,
+        /// The time limit of the whole build
+        /// ([`BuildLimits::build`](crate::BuildLimits::build)).
+        limit: Option<Duration>,
+    },
 }
 
 /// Where freshly built artifacts go.
@@ -64,7 +91,9 @@ pub(crate) struct Built {
 /// reported as a [`BuildEvent::Warning`]). The runner then builds (without
 /// the credential variables for untrusted code), and the artifacts are
 /// delivered per `delivery`. With `spec.check_php`, what is to know about this
-/// system is told right before the runner ([`tell_system`]).
+/// system is told right before the runner ([`tell_system`]). In a container
+/// ([`Place::Container`]) all of that but the rewrite and the delivery is
+/// [`InContainer::run`]'s.
 ///
 /// # Arguments
 ///
@@ -79,7 +108,8 @@ pub(crate) struct Built {
 ///
 /// A failed version override (never ship a mislabeled artifact), build or
 /// artifact collection; [`Error::BuildTimedOut`] when a build command
-/// reached `spec.step_limit`.
+/// reached `spec.step_limit`; [`Error::Container`] for a build in a container
+/// that could not start or gave no usable zip.
 pub(crate) async fn build_checked_out(
     spec: &CheckedOut<'_>,
     variants: &[&str],
@@ -94,13 +124,34 @@ pub(crate) async fn build_checked_out(
         // Untrusted code: keep well-known credentials out of its scripts.
         runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
     }
-    if spec.check_php {
-        tell_system(spec, &runner, reporter).await;
-    }
-    let built = runner
-        .execute_build(spec.builder, spec.version, variants)
-        .await?;
-    let artifacts = deliver(spec.workspace, built.artifacts, delivery)?;
+    let built = match spec.place {
+        Place::System => {
+            if spec.check_php {
+                tell_system(spec, &runner, reporter).await;
+            }
+            let built = runner.execute_build(spec.builder, spec.version, variants);
+            built.await?.artifacts
+        }
+        Place::Container {
+            plugin,
+            wanted,
+            limit,
+        } => {
+            let build = InContainer {
+                runner: &runner,
+                builder: spec.builder,
+                plugin,
+                version: spec.version,
+                variants,
+                wanted,
+                limit,
+                untrusted: spec.strip_credentials,
+            };
+            // Boxed, so that builds on the system do not carry its size
+            Box::pin(build.run()).await?
+        }
+    };
+    let artifacts = deliver(spec.workspace, built, delivery)?;
     Ok(Built {
         artifacts,
         version_override,
@@ -517,6 +568,7 @@ mod tests {
             step_limit: None,
             token: None,
             check_php: false,
+            place: Place::System,
         }
     }
 

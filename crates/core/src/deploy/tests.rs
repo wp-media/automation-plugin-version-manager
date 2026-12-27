@@ -1054,6 +1054,30 @@ fn source_repo_refusals_are_not_approved_and_bad_repos_invalid_input() {
     }
 }
 
+#[test]
+fn a_container_build_that_fails_has_the_code_of_its_reason() {
+    use apvm_container::{Error as Failure, Kind};
+    let killed = Failure::Died {
+        engine: Kind::Podman,
+        step: apvm_container::shown::Shown::line("npm ci"),
+        killed: true,
+    };
+    let absent = Failure::NoEngine { wanted: None };
+    for (error, code) in [
+        (Failure::InsideContainer, "container_unavailable"),
+        (absent, "container_unavailable"),
+        (killed, "container_failed"),
+    ] {
+        let text = error.to_string();
+        let error = Error::Container {
+            error: Box::new(error),
+            untrusted: true,
+        };
+        assert_eq!(error_code(&error), code);
+        assert_eq!(error.to_string(), text, "nothing is added");
+    }
+}
+
 // ── re-confirm after bind (P8.3/P8.6) ───────────────────────────────────
 
 /// A network restore of `slug` on `site`.
