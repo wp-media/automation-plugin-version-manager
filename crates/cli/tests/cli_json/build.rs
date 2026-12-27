@@ -82,6 +82,10 @@ pub const ROWS: &[Row] = &[runs(
             ..sample(warmed, FROM_CACHE)
         },
         Sample {
+            case: "php-differs",
+            ..sample(for_older_php, FROM_CACHE)
+        },
+        Sample {
             case: "failed",
             exit: 1,
             ..sample(
@@ -247,6 +251,39 @@ fn broken() -> Option<Scene> {
     packaged_by("echo 'cannot pack:\n  no space' >&2\nexit 3\n")
 }
 
+/// [`repository`] of a plugin that supports PHP 7.4 or later, on a system
+/// that builds with PHP 8.3 ([`use_other_php`]).
+fn for_older_php() -> Option<Scene> {
+    let scene = repository()?;
+    use_other_php(&scene);
+    Some(scene)
+}
+
+/// Make the plugin of `scene`'s repository support PHP 7.4 or later, and its
+/// `composer` run with PHP 8.3. It says so in `<SCRATCH>/asked` too.
+pub fn use_other_php(scene: &Scene) {
+    let scratch = scene.sandbox().scratch();
+    let plugin = scratch.join("repo/imagify.php");
+    let source = fs::read_to_string(&plugin).expect("plugin");
+    let source = source.replacen(" */\n", " * Requires PHP: 7.4\n */\n", 1);
+    fs::write(plugin, source).expect("plugin");
+    git(
+        &scratch.join("repo"),
+        &["commit", "-q", "-a", "-m", "PHP 7.4"],
+    );
+    let composer = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\n\
+         echo 'PHP version 8.3.38 (/usr/bin/php8.3)' >&2\n",
+        scratch.join("asked").display()
+    );
+    fs::write(scratch.join("bin/composer"), composer).expect("composer");
+}
+
+/// The warning of a build in [`for_older_php`].
+pub const OTHER_PHP: &str = "This system builds with PHP 8.3, and imagify supports PHP 7.4 or \
+    later: Composer may pick libraries that need the newer PHP, and then the plugin fails on \
+    sites with an older one.";
+
 /// [`repository`], once the cache has a build of it.
 fn warmed() -> Option<Scene> {
     let scene = repository()?;
@@ -353,6 +390,40 @@ fn stderr_has_what_the_text_output_prints_before_its_summary() {
             assert!(errors.lines().any(|it| it == line), "{line:?}:\n{errors}");
         }
         assert!(!errors.contains("Build complete"), "{errors}");
+    }
+}
+
+#[test]
+fn another_php_is_told_once_per_build_and_never_when_nothing_is_built() {
+    let (cached, warm) = ([&["build"], FROM_CACHE].concat(), warm(&[]));
+    let clone = trusted(&["--ver", "1.2.3"]);
+    for (args, mark) in [
+        (&cached, "⚠ "),
+        (&warm, "⚠ "),
+        (&clone, "⚠ "),
+        (&[&clone[..], &["--verbose"]].concat(), "  ⚠ "),
+    ] {
+        let scene = for_older_php().expect("scene");
+        let told = |more: &[&str]| {
+            let out = scene.run("build", &[&args[..], more].concat(), Stderr::Open);
+            assert_exit(&out, 0);
+            let errors = stderr(&out);
+            let warned = format!("{mark}{OTHER_PHP}");
+            assert!(!stdout(&out).contains(OTHER_PHP), "{}", stdout(&out));
+            assert_eq!(
+                errors.matches(OTHER_PHP).count(),
+                errors.lines().filter(|line| *line == warned).count(),
+                "{errors}"
+            );
+            errors.matches(OTHER_PHP).count()
+        };
+        assert_eq!(told(&[]), 1, "{args:?}");
+        // Now cached, but for a local repository.
+        let again = usize::from(args.contains(&"--repo"));
+        assert_eq!(told(&[]), again, "{args:?}");
+        let asked = scene.sandbox().scratch().join("asked");
+        let asked = fs::read_to_string(asked).expect("composer was asked");
+        assert_eq!(asked.lines().count(), 1 + again, "{asked}");
     }
 }
 

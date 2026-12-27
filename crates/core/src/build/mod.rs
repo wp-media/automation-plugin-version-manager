@@ -23,14 +23,21 @@
 
 mod context;
 pub mod fs;
+mod php;
 pub mod plugins;
 pub mod progress;
 mod result;
 mod runner;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by container builds"))]
+mod sources;
+#[cfg(all(test, unix))]
+pub(crate) mod stand_ins;
 
 pub use context::BuildContext;
+pub use php::{PhpDiffers, PhpVersion};
+pub(crate) use php::{lowest_php, pinned_php};
 pub use progress::{
-    BuildEvent, BuildPhase, BuildStep, ClosureReporter, NullReporter, ProgressReporter,
+    BuildEvent, BuildPhase, BuildStep, ClosureReporter, NullReporter, ProgressReporter, SystemBuild,
 };
 pub use result::{ArtifactOrigin, BuildResult, ProducedArtifact};
 pub use runner::{BuildOutput, BuildRunner};

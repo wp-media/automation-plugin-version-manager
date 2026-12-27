@@ -77,9 +77,9 @@ pub use error::{Error, Result};
 pub use apvm_process::ProcessScope;
 pub use build::BuildContext;
 pub use build::progress::{
-    BuildEvent, BuildPhase, BuildStep, ClosureReporter, NullReporter, ProgressReporter,
+    BuildEvent, BuildPhase, BuildStep, ClosureReporter, NullReporter, ProgressReporter, SystemBuild,
 };
-pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
+pub use build::{ArtifactOrigin, PhpDiffers, PhpVersion, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
 pub use commands::{
     BuildLimits, BuildOutput, BuildRequest, DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin,

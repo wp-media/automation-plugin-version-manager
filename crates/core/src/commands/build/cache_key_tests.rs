@@ -152,6 +152,7 @@ pub(super) fn in_words(event: &BuildEvent) -> Option<String> {
         BuildEvent::StepCompleted { step } => format!("end step {}", step.label),
         BuildEvent::CommandOutput { .. } => return None,
         BuildEvent::Warning(text) => format!("warning: {text}"),
+        BuildEvent::SystemBuild(system) => format!("system: {system:?}"),
         BuildEvent::BuildSucceeded { artifacts } => format!("{} delivered", artifacts.len()),
         BuildEvent::BuildFailed { reason } => format!("failed: {reason}"),
     })

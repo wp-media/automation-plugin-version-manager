@@ -77,7 +77,8 @@ impl PluginHeaders {
     ///
     /// The headers, or `None` when the file has no usable `Plugin Name`
     /// (WordPress does not treat it as a plugin).
-    pub(crate) fn parse(head: &[u8]) -> Option<Self> {
+    #[must_use]
+    pub fn parse(head: &[u8]) -> Option<Self> {
         let text = normalize(head);
         let [
             name,

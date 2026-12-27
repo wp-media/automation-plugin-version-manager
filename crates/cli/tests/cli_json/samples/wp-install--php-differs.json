@@ -1,0 +1,254 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": true,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": true,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "alpha",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 0,
+              "action": "install",
+              "plugin": "alpha",
+              "command": "wp plugin install <LAB>/tmp/apvm.<RANDOM>/package-1.zip"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/alpha",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "files": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "open": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              }
+            },
+            "repairs": [],
+            "repair_allowed": true,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        },
+        {
+          "plugin": "imagify",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 2,
+              "action": "install",
+              "plugin": "imagify",
+              "command": "wp plugin install <LAB>/tmp/apvm.<RANDOM>/package-2.zip"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/imagify",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "files": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "open": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              }
+            },
+            "repairs": [],
+            "repair_allowed": true,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        }
+      ],
+      "warnings": [
+        {
+          "kind": "no_checksum_tool",
+          "message": "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
+        }
+      ]
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log",
+  "packages": [
+    {
+      "plugin": "alpha",
+      "variant": null,
+      "variant_known": null,
+      "version": "1.0",
+      "file": "<LAB>/zips/alpha.zip",
+      "source": "zip"
+    },
+    {
+      "plugin": "imagify",
+      "variant": null,
+      "variant_known": null,
+      "version": "1.0",
+      "file": "imagify-1.0.zip",
+      "source": "build"
+    }
+  ],
+  "source": {
+    "plugin": "imagify",
+    "variants": [],
+    "input": "develop",
+    "version": "1.0",
+    "cache": "never",
+    "local": {
+      "repo_dir": "<SCRATCH>/repo",
+      "uncommitted": false
+    },
+    "from_repo": null,
+    "license": null
+  },
+  "build": {
+    "plugin": "imagify",
+    "reference": {
+      "input": "develop",
+      "kind": "branch",
+      "value": "develop",
+      "description": "branch 'develop'",
+      "fork": null
+    },
+    "commit": "0db4e3471e4ff33ae7aeae9588f0487ebcaef7d6",
+    "commit_short": "0db4e34",
+    "branch": "develop",
+    "version": "1.0",
+    "version_override": {
+      "file": "imagify.php",
+      "from": "1.2.3",
+      "to": "1.0",
+      "sites": [
+        "Version: header",
+        "IMAGIFY_VERSION"
+      ]
+    },
+    "variants": [],
+    "artifacts": [
+      {
+        "variant": null,
+        "filename": "imagify-1.0.zip",
+        "path": null,
+        "size": 190,
+        "origin": "built"
+      }
+    ],
+    "local": {
+      "repo_dir": "<SCRATCH>/repo",
+      "uncommitted": false
+    },
+    "from_repo": null,
+    "license": null
+  },
+  "notices": [
+    {
+      "kind": "build",
+      "message": "Overrode imagify.php version 1.2.3 → 1.0 (Version: header, IMAGIFY_VERSION) to match the requested --ver"
+    },
+    {
+      "kind": "php_differs",
+      "message": "This system builds with PHP 8.3, and imagify supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one."
+    },
+    {
+      "kind": "hint",
+      "message": "Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code."
+    }
+  ]
+}

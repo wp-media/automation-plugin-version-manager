@@ -475,6 +475,7 @@ async fn build_variants(
         strip_credentials: ctx.untrusted,
         step_limit: ctx.request.limits.step,
         token: ctx.token,
+        check_php: ctx.request.check_php,
     };
     let delivery = Delivery::Output(ctx.request.output_dir.as_path());
     build_checked_out(&spec, &variants, delivery, reporter).await

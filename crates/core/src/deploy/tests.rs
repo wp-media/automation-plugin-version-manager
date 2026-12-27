@@ -635,6 +635,19 @@ fn the_build_carries_the_request_approval() {
 }
 
 #[test]
+fn the_build_carries_the_question_for_the_php_which_is_not_logged() {
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    for asked in [false, true] {
+        let request = plain.clone().check_php(asked);
+        let build = build_request(&request, &selection, Path::new("/private/out"));
+        assert_eq!(build.check_php, asked);
+        assert_eq!(request.log_line(), plain.log_line());
+    }
+    assert!(!plain.check_php);
+}
+
+#[test]
 fn the_build_carries_the_request_local_source() {
     let dir = Path::new("/private/out");
     let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");

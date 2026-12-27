@@ -65,7 +65,9 @@ impl ProgressReporter for JsProgressReporter {
     /// This is intentional — build progress is informational, and a
     /// failing callback should never abort the build itself.
     fn report(&self, event: &BuildEvent) {
-        let js_event = JsBuildEvent::from(event);
+        let Some(js_event) = JsBuildEvent::of(event) else {
+            return;
+        };
         // `call_with_return_value`, not `call`: with plain `call`, napi-rs
         // re-raises a throwing callback through `napi_fatal_exception` — an
         // uncaught exception, fatal unless the app installed an

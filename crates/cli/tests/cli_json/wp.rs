@@ -5,10 +5,10 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use crate::build::{add_licensed, add_repository, script_of, told};
+use crate::build::{OTHER_PHP, add_licensed, add_repository, script_of, told, use_other_php};
 use crate::common::key;
 use crate::common::terminal::Terminal;
-use crate::common::{assert_exit, stderr, stdout};
+use crate::common::{assert_exit, git, stderr, stdout};
 use crate::lab::{self, Lab};
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::{Scene, Stderr};
@@ -39,6 +39,13 @@ fn with_build() -> Option<Scene> {
     let scene = with_zip()?;
     let zip = server(&scene).zip_of("built.zip", "imagify", "1.0", "", &[]);
     add_repository(&scene, &script_of(&fs::read(zip).expect("the zip")));
+    Some(scene)
+}
+
+/// [`with_build`], of a plugin for an older PHP than this system builds with.
+fn for_older_php() -> Option<Scene> {
+    let scene = with_build()?;
+    use_other_php(&scene);
     Some(scene)
 }
 
@@ -124,6 +131,10 @@ pub const ROWS: &[Row] = &[
                     with_default_license,
                     &["-s", "lab", "wp-rocket", "branch:develop", "--dry-run"],
                 )
+            },
+            Sample {
+                case: "php-differs",
+                ..sample(for_older_php, INSTALL_BOTH)
             },
             Sample {
                 case: "build-failed",
@@ -265,6 +276,35 @@ fn an_install_whose_build_is_stopped_names_the_option_and_changes_nothing() {
     assert!(build.ends_with(" build-step-timeout 3 s"), "{log}");
     let last = log.lines().last().expect("a line");
     assert!(last.contains("failed: build_timed_out: "), "{log}");
+}
+
+#[test]
+fn an_install_tells_and_logs_another_php_whether_it_builds_or_not() {
+    let Some(scene) = for_older_php() else { return };
+    let logged = |args: &[&str], exit: i32, count: usize| {
+        let lab = server(&scene);
+        let before = lab.run_logs();
+        let args = [&["wp", "install", "-s", "lab", "-y"], FROM_GITHUB, args].concat();
+        let out = scene.run("wp install", &args, Stderr::Open);
+        assert_exit(&out, exit);
+        let errors = stderr(&out);
+        let warned = format!("⚠ {OTHER_PHP}");
+        let shown = errors.lines().filter(|line| *line == warned).count();
+        assert_eq!(shown, count, "{errors}");
+        let log = fs::read_to_string(lab.new_log(&before)).expect("the run log");
+        let advice = format!(" advice: {OTHER_PHP}");
+        let lines = log.lines().filter(|line| line.ends_with(&advice));
+        assert_eq!(lines.count(), count, "{log}");
+        assert_eq!(log.matches("advice: ").count(), count, "{log}");
+    };
+    logged(&[], 0, 1);
+    logged(&["--force"], 0, 0); // From the cache.
+
+    let repo = scene.sandbox().scratch().join("repo");
+    let script = "echo 'cannot pack' >&2\nexit 3\n";
+    fs::write(repo.join("bin/build-zip.sh"), script).expect("script");
+    git(&repo, &["commit", "-q", "-a", "-m", "Broken"]);
+    logged(&["--force"], 1, 1);
 }
 
 /// A network whose main site has Imagify active on its own, and a build of

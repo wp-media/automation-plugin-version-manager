@@ -661,9 +661,18 @@ pub struct JsBuildEvent {
     pub resolved_ref: Option<JsResolvedRef>,
 }
 
-impl From<&apvm_core::BuildEvent> for JsBuildEvent {
-    fn from(event: &apvm_core::BuildEvent) -> Self {
-        match event {
+impl JsBuildEvent {
+    /// `event` as a callback gets it.
+    ///
+    /// # Arguments
+    ///
+    /// * `event` - The build's event
+    ///
+    /// # Returns
+    ///
+    /// `None` for one that JavaScript does not get.
+    pub(crate) fn of(event: &apvm_core::BuildEvent) -> Option<Self> {
+        Some(match event {
             apvm_core::BuildEvent::ReferenceResolved { resolved } => Self {
                 kind: "reference_resolved".to_string(),
                 phase: None,
@@ -768,7 +777,9 @@ impl From<&apvm_core::BuildEvent> for JsBuildEvent {
                 reason: Some(reason.clone()),
                 resolved_ref: None,
             },
-        }
+            // Advice for a person at a terminal. The addon never asks for it.
+            apvm_core::BuildEvent::SystemBuild(_) => return None,
+        })
     }
 }
 
@@ -784,6 +795,13 @@ impl From<&apvm_core::BuildEvent> for JsBuildEvent {
 ///
 /// - `project` — Project name (`"backwpup"` or `"wp-rocket"`)
 /// - `outputDir` — Directory where artifacts will be placed
+///
+/// # PHP
+///
+/// The build commands run with the PHP of this system. Built with a newer one
+/// than the lowest the plugin supports, the zip may fail on sites with an older
+/// PHP, unless the plugin's `composer.json` pins that lowest one
+/// (`config.platform.php`). Nothing here tells so (the CLI does).
 ///
 /// # TypeScript
 ///
@@ -2067,7 +2085,7 @@ mod tests {
             ),
         ];
         for (event, kind) in cases {
-            let js = JsBuildEvent::from(&event);
+            let js = JsBuildEvent::of(&event).expect(kind);
             assert_eq!(js.kind, kind);
             // Clear the fields this kind owns; anything left set leaked in.
             let rest = match kind {
@@ -2139,5 +2157,11 @@ mod tests {
                 "{kind} set a field it does not own"
             );
         }
+    }
+
+    #[test]
+    fn what_is_to_know_about_the_system_is_no_event_for_javascript() {
+        let event = BuildEvent::SystemBuild(apvm_core::SystemBuild::default());
+        assert!(JsBuildEvent::of(&event).is_none());
     }
 }
