@@ -65,9 +65,13 @@ tempfile = { workspace = true }
 openssl = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# Discarding typed-ahead terminal input (`tcflush`) before a code-trust
-# question, so a line typed earlier can't answer it
+# The terminal: discarding typed-ahead input (`tcflush`) before a code-trust
+# question, so a line typed earlier can't answer it, and hiding a license key
 rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# Hiding a license key while it is typed
+console = { workspace = true }
 
 [dev-dependencies]
 # `test-util` enables tokio's virtual clock (`start_paused`), used to test the
@@ -77,6 +81,8 @@ rustix = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # Lets cache tests write rows the store cannot read back (tampered metadata).
 rusqlite = { workspace = true }
+# The keys of the Windows prompt, whose line editing is tested everywhere.
+console = { workspace = true }
 # Builds the plugin zips `wp install --zip` tests install.
 zip = { workspace = true }
 

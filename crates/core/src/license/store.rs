@@ -16,14 +16,14 @@ mod access;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use apvm_sites::private_file::{self, Contexts, FileError, FileKind, FileLock};
 use serde::{Deserialize, Serialize};
 
-use super::{License, LicenseError};
+use super::{License, LicenseError, refuse_typed_keys};
 use access::{Access, Purpose, SystemAccess};
 
 /// The environment variable that points front ends at another license file.
@@ -136,6 +136,33 @@ impl LicenseStore {
         Ok(licenses.swap_remove(index))
     }
 
+    /// The license called `name`, for a front end that was given `typed`
+    /// beside it: refused when one of these values holds the key of any stored
+    /// license, typed in the wrong place. Call it before anything is done with
+    /// them or shown.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The license's name (white space around it is ignored)
+    /// * `typed` - Each value as typed, after the name of its argument
+    ///   (`--ver`). A path not made absolute: the working directory may hold a
+    ///   key in its name
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get`](Self::get), then [`LicenseError::KeyTyped`]: a key
+    /// counts wherever it is in a value, ASCII case ignored.
+    pub fn get_unless_typed(
+        &self,
+        name: &str,
+        typed: &[(&str, impl AsRef<OsStr>)],
+    ) -> Result<License, LicenseError> {
+        let mut licenses = self.list()?;
+        let index = position(&licenses, name)?;
+        refuse_typed_keys(&licenses, typed)?;
+        Ok(licenses.swap_remove(index))
+    }
+
     /// Whether a change is possible as far as can be told without making
     /// one, for a front end that asks the user for a license first. Creates
     /// nothing and takes no lock.
@@ -191,10 +218,42 @@ impl LicenseStore {
     /// [`LicenseError::NotFound`] as [`get`](Self::get); otherwise as
     /// [`add`](Self::add).
     pub fn remove(&self, name: &str) -> Result<License, LicenseError> {
+        self.remove_at(|licenses| position(licenses, name))
+    }
+
+    /// Removes `license` as [`remove`](Self::remove) does, but only while it
+    /// is stored exactly so, email and key included: for a front end that
+    /// asked the user about it first. Compared under the lock.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was removed. If not, it is gone or was replaced, and
+    /// nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`remove`](Self::remove), but for `NotFound`.
+    pub fn remove_unchanged(&self, license: &License) -> Result<bool, LicenseError> {
+        match self.remove_at(|licenses| index_of(licenses, |stored| stored == license)) {
+            Ok(_) => Ok(true),
+            Err(LicenseError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes the license whose index `find` returns.
+    ///
+    /// # Errors
+    ///
+    /// `find`'s, or those of [`add`](Self::add).
+    fn remove_at(
+        &self,
+        find: impl Fn(&[License]) -> Result<usize, LicenseError>,
+    ) -> Result<License, LicenseError> {
         // Without the lock first: with no such license, nothing is created.
-        self.get(name)?;
+        find(&self.list()?)?;
         self.edit(&SystemAccess, |licenses| {
-            let index = position(licenses, name)?;
+            let index = find(licenses)?;
             Ok(licenses.remove(index))
         })
     }
@@ -431,9 +490,18 @@ impl LicenseStore {
 /// [`LicenseError::NotFound`], with the names there are.
 fn position(licenses: &[License], name: &str) -> Result<usize, LicenseError> {
     let name = name.trim();
+    index_of(licenses, |license| license.name() == name)
+}
+
+/// Where the license that `is_it` accepts is in `licenses`.
+///
+/// # Errors
+///
+/// [`LicenseError::NotFound`], with the names there are.
+fn index_of(licenses: &[License], is_it: impl Fn(&License) -> bool) -> Result<usize, LicenseError> {
     licenses
         .iter()
-        .position(|license| license.name() == name)
+        .position(is_it)
         .ok_or_else(|| LicenseError::NotFound {
             known: licenses.iter().map(|l| l.name().to_string()).collect(),
         })

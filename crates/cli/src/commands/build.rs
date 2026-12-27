@@ -8,6 +8,9 @@
 //! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]),
 //! `--from-repo` from another GitHub repository ([`from_repo`]). `--timeout`
 //! and `--step-timeout` limit how long it may take ([`BuildArgs::limits`]).
+//! `--license` puts a stored license into the delivered zip; its name is
+//! shown only once it is found, as an unknown one may be the key. It is looked
+//! up before anything typed is used or shown, as that may be the key too.
 //! Text and `--json` ([`json`]) share the whole run ([`BuildArgs::run`]);
 //! only where it is shown ([`View`]) and what follows it differ.
 
@@ -25,14 +28,16 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::git::GitHubRepo;
+use apvm_core::projects::ProjectRegistry;
 use apvm_core::{
-    Apvm, ArtifactOrigin, BuildLimits, ForkApproval, LocalOrigin, ProducedArtifact, RefSource,
-    ResolvedRef, Result,
+    Apvm, ArtifactOrigin, BuildLimits, ForkApproval, License, LocalOrigin, ProducedArtifact,
+    RefSource, ResolvedRef, Result,
 };
 use apvm_sites::printable;
 
 use super::inventory::{Console, Failure};
 use super::json::Reply;
+use super::license::{self, Typed};
 use crate::color::{self, Color};
 use crate::status;
 
@@ -43,6 +48,9 @@ use json::BuildNotes;
 /// `--build-timeout` and `--build-step-timeout` of `apvm wp install`, in
 /// seconds: 24 h, as good as none.
 const MAX_LIMIT_SECS: u64 = 24 * 60 * 60;
+
+/// Kind of the warning that the delivered zip holds a license key.
+const LICENSE_IN_ZIP: &str = "license_in_zip";
 
 /// Arguments for the build command.
 #[derive(Args, Debug)]
@@ -164,8 +172,22 @@ pub struct BuildArgs {
     /// output directory is accepted but ignored (with a warning).
     // The conflicts live here, not on the shared `--repo`: `apvm wp install`
     // flattens the same arguments and has no `warm_cache` to name.
-    #[arg(long = "warm-cache", conflicts_with_all = ["no_cache", "repo", "from_repo"])]
+    #[arg(
+        long = "warm-cache",
+        conflicts_with_all = ["no_cache", "repo", "from_repo", "license"]
+    )]
     pub warm_cache: bool,
+
+    /// Put this stored WP Rocket license into the delivered zip (see `apvm
+    /// license`)
+    ///
+    /// Only for wp-rocket. The zip is named `…-licensed-<NAME>.zip` and holds
+    /// your key: do not share it. The build is cached without the license.
+    // On `BuildArgs`, not on the arguments `apvm wp install` shares: it would
+    // accept the option and ignore it. No value parser: clap would quote a
+    // refused value, which may be the key.
+    #[arg(long, value_name = "NAME")]
+    pub license: Option<String>,
 
     /// Stop the build when it takes longer than this in all, in seconds (at
     /// most 86400: 24 h)
@@ -306,6 +328,24 @@ pub struct OriginArgs {
     pub from_repo: Option<GitHubRepo>,
 }
 
+impl OriginArgs {
+    /// What was typed here, for [`license::stored`], which refuses a key among
+    /// it.
+    pub(crate) fn typed(&self) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            trust_fork: _,
+            repo,
+            uncommitted: _,
+            from_repo,
+        } = self;
+        let repo = repo.iter().map(|it| ("--repo", it.into()));
+        let from_repo = from_repo.iter().map(|it| it.full_name().into());
+        repo.chain(from_repo.map(|it| ("--from-repo", it)))
+            .collect()
+    }
+}
+
 /// What one run of `apvm build` builds, fixed before the first attempt and
 /// shared by its retry ([`BuildArgs::attempt`]).
 struct Job {
@@ -323,6 +363,9 @@ struct Job {
     from_repo: Option<GitHubRepo>,
     /// How long each attempt may take.
     limits: BuildLimits,
+    /// `--license`: the stored license, else `None`. Looked up once, so an
+    /// approved retry uses the same one.
+    license: Option<License>,
 }
 
 /// How a run of `apvm build` is shown.
@@ -355,18 +398,29 @@ impl View {
         }
     }
 
-    /// Tell on stderr that an argument has no effect, and keep it for the
-    /// document.
+    /// Tell something on stderr, and keep it for the document.
     ///
     /// # Arguments
     ///
     /// * `label` - What the line starts with (`Warning`)
     /// * `kind` - The notice's stable kind (`variants_ignored`)
-    /// * `message` - What is ignored and why
-    fn ignored(&self, label: &str, kind: &'static str, message: &str) {
+    /// * `message` - What to tell
+    fn tell(&self, label: &str, kind: &'static str, message: &str) {
         status::print_line(&format!("{label}: {message}"));
         if let Some(notes) = &self.notes {
             notes.add(kind, message);
+        }
+    }
+
+    /// Warn that the delivered zip holds a license key, if it does.
+    ///
+    /// # Arguments
+    ///
+    /// * `output` - What the build delivered
+    fn warn_of_key(&self, output: &apvm_core::BuildOutput) {
+        if let Some(name) = &output.license {
+            let message = format!("The zip holds the key of license '{name}': do not share it.");
+            self.tell("Warning", LICENSE_IN_ZIP, &message);
         }
     }
 
@@ -461,6 +515,34 @@ impl SourceArgs {
         trimmed.to_string()
     }
 
+    /// What was typed here, for [`license::stored`], which refuses a key among
+    /// it. A plugin that apvm knows is left out: it is no key, and is shown in
+    /// any case.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    pub(crate) fn typed(&self, registry: &ProjectRegistry) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            plugin,
+            git_ref,
+            version,
+            variants,
+            no_cache: _,
+        } = self;
+        let unknown_plugin = Some(plugin).filter(|plugin| registry.get(plugin).is_err());
+        let plugin = unknown_plugin.map(|it| ("<PLUGIN>", it.into()));
+        let version = version.iter().map(|it| ("--ver", it.into()));
+        let variants = variants.iter().flatten();
+        plugin
+            .into_iter()
+            .chain([("<GIT_REF>", git_ref.into())])
+            .chain(version)
+            .chain(variants.map(|it| ("--variants", it.into())))
+            .collect()
+    }
+
     /// Whether `--ver` is structurally ignored by `builder` — its version
     /// comes only from source, never from a build parameter. Known before any
     /// network or build work, unlike a release/cache version mismatch (which
@@ -493,6 +575,7 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
+    /// * `licenses` - The license file, read only for `--license`
     /// * `verbose` - `--verbose`: the build's commands and output on stderr
     /// * `console` - The run's console (`main`'s): notices for the document
     ///
@@ -502,14 +585,23 @@ impl BuildArgs {
     pub async fn reply(
         &self,
         apvm: &Apvm,
+        licenses: &Path,
         verbose: bool,
         console: &mut Console<'_>,
     ) -> std::result::Result<Reply, Failure> {
-        json::reply(self, apvm, verbose, &mut approval::ask_on_terminal, console).await
+        let ask = &mut approval::ask_on_terminal;
+        json::reply(self, apvm, licenses, verbose, ask, console).await
     }
 
     /// Execute the build command, for text output: [`run`](Self::run), then
-    /// the results summary, which differs for a build and a cache warm.
+    /// the results summary, which differs for a build and a cache warm, and
+    /// the warning about a zip with a license.
+    ///
+    /// # Arguments
+    ///
+    /// * `apvm` - The apvm instance
+    /// * `licenses` - The license file, read only for `--license`
+    /// * `verbose` - `--verbose`: the build's commands and output on stderr
     ///
     /// # Errors
     ///
@@ -517,6 +609,7 @@ impl BuildArgs {
     pub async fn execute(
         &self,
         apvm: &Apvm,
+        licenses: &Path,
         verbose: bool,
     ) -> std::result::Result<(), BuildFailure> {
         let view = View {
@@ -524,13 +617,14 @@ impl BuildArgs {
             notes: None,
         };
         let (_, result) = self
-            .run(apvm, &view, &mut approval::ask_on_terminal)
+            .run(apvm, licenses, &view, &mut approval::ask_on_terminal)
             .await?;
         if self.warm_cache {
             print!("{}", warm_report(&result, &apvm.config.cache_dir));
         } else {
             Self::print_build_summary(&result);
         }
+        view.warn_of_key(&result);
         Ok(())
     }
 
@@ -544,6 +638,7 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
+    /// * `licenses` - The license file, read only for `--license`
     /// * `view` - How it is shown
     /// * `ask` - Asks whether untrusted code may be built
     ///
@@ -554,21 +649,28 @@ impl BuildArgs {
     /// # Errors
     ///
     /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
-    /// [`BuildFailure::Core`] for any core error (an unknown plugin and an
+    /// [`BuildFailure::Core`] for any core error (an unusable `--license`, a
+    /// value that holds a stored key beside it, an unknown plugin and an
     /// unusable `--repo` before anything is printed).
     async fn run(
         &self,
         apvm: &Apvm,
+        licenses: &Path,
         view: &View,
         ask: approval::Ask<'_>,
     ) -> std::result::Result<(Job, apvm_core::BuildOutput), BuildFailure> {
+        // First: the errors of all that follows may repeat what was typed.
+        let license = self.stored_license(&apvm.registry, licenses)?;
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).
         let local = local::open_origin(&self.origin, self.limits()).await?;
-        let job = self.job(builder, local);
+        let job = Job {
+            license,
+            ..self.job(builder, local)
+        };
         self.announce(builder, &job, view);
 
         let registry = approval::registry_name(project);
@@ -582,6 +684,42 @@ impl BuildArgs {
         // Separates the live/header area from what follows.
         view.say("");
         Ok((job, result))
+    }
+
+    /// The license `--license` names, once it is known that nothing else typed
+    /// holds a stored key and that the plugin takes a license.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    /// * `licenses` - The license file
+    ///
+    /// # Returns
+    ///
+    /// `None` without `--license`: the file is not read then.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`license::stored`], which repeat nothing typed, then those of
+    /// [`ProjectRegistry::license_file`]: an unknown plugin, or one that takes
+    /// no license.
+    fn stored_license(
+        &self,
+        registry: &ProjectRegistry,
+        licenses: &Path,
+    ) -> Result<Option<License>> {
+        let Some(name) = &self.license else {
+            return Ok(None);
+        };
+        let typed = [
+            self.source.typed(registry),
+            self.origin.typed(),
+            vec![("[OUTPUT]", self.output.clone().into())],
+        ]
+        .concat();
+        let license = license::stored(name, &typed, licenses)?;
+        registry.license_file(&self.plugin, &license)?;
+        Ok(Some(license))
     }
 
     /// Show what is about to be done: first the arguments the plugin or
@@ -601,7 +739,7 @@ impl BuildArgs {
         // echoing a value that will not be honored.
         let version_ignored = self.version_ignored(builder);
         if version_ignored {
-            view.ignored(
+            view.tell(
                 "Warning",
                 "version_ignored",
                 &format!(
@@ -612,7 +750,7 @@ impl BuildArgs {
         }
         let variants_ignored = self.variants_ignored(builder);
         if variants_ignored {
-            view.ignored(
+            view.tell(
                 "Warning",
                 "variants_ignored",
                 &format!(
@@ -625,7 +763,7 @@ impl BuildArgs {
         // is accepted but ignored — flagged with a warning rather than
         // rejected outright.
         if self.warm_cache && self.output_was_explicit() {
-            view.ignored(
+            view.tell(
                 "Note",
                 "output_ignored",
                 &format!(
@@ -663,6 +801,9 @@ impl BuildArgs {
                 .collect();
             view.say(&format!("  Variants: {}", shown.join(", ")));
         }
+        if let Some(license) = &job.license {
+            view.say(&format!("  License: {}", license.name()));
+        }
         // Warming has no output directory to report.
         if !self.warm_cache {
             view.say(&format!(
@@ -678,7 +819,8 @@ impl BuildArgs {
     /// from "none"), the variants
     /// ([`resolve_variants`](Self::resolve_variants)), the normalized ref,
     /// the absolute output directory (empty when warming), where the code
-    /// comes from and the time limits.
+    /// comes from and the time limits. No license: [`run`](Self::run) adds
+    /// it.
     ///
     /// # Arguments
     ///
@@ -697,6 +839,7 @@ impl BuildArgs {
             local,
             from_repo: self.origin.from_repo.clone(),
             limits: self.limits(),
+            license: None,
         }
     }
 
@@ -820,7 +963,7 @@ impl BuildArgs {
     /// The core request of a build: the job's version, variants (the same
     /// resolved set for registry and `--repo` builds), output and time limits, the
     /// per-invocation cache override, `approval`, the local repository for
-    /// `--repo` and the other repository for `--from-repo`.
+    /// `--repo`, the other repository for `--from-repo` and the license.
     ///
     /// # Arguments
     ///
@@ -839,6 +982,7 @@ impl BuildArgs {
         .local(job.local.as_ref().map(local::source))
         .from_repo(job.from_repo.clone())
         .limits(job.limits)
+        .license(job.license.clone())
     }
 
     /// Print the results summary for a normal build ([`build_summary`]).
@@ -1002,7 +1146,7 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
 /// The results summary of a normal build: `Build complete: <reference>`
 /// (with ` (local: …)` for a `--repo` build, ` (repo: <owner/repo>)`,
 /// GitHub's canonical name, for `--from-repo`), commit, version, a version
-/// override, each artifact with its origin, then `Source: <provenance>`
+/// override, the license if there is one, each artifact with its origin, then `Source: <provenance>`
 /// ([`source_summary`]; `not cached (local build)` for `--repo`, `not
 /// cached (other repository)` for `--from-repo`); one line each.
 ///
@@ -1016,6 +1160,9 @@ pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
     text.push_str(&format!("  Version: {}\n", result.result.version));
     if let Some(line) = version_override_line(result) {
         text.push_str(&format!("{line}\n"));
+    }
+    if let Some(name) = &result.license {
+        text.push_str(&format!("  License: {name}\n"));
     }
     text.push_str("  Artifacts:\n");
     for artifact in &result.result.artifacts {
@@ -1316,6 +1463,7 @@ mod tests {
             },
             output: PathBuf::from("."),
             warm_cache: false,
+            license: None,
             timeout: 3600,
             step_timeout: 1800,
             origin: OriginArgs {
@@ -1829,6 +1977,153 @@ mod tests {
             });
         result.await.expect("built once approved");
         assert_eq!(seen.into_inner(), [[limits(120, 60); 2]; 2]);
+    }
+
+    /// The license `reseller`, with a key that is none.
+    fn reseller() -> License {
+        License::new("reseller", "qa@example.test", "fakekey1").expect("valid")
+    }
+
+    #[test]
+    fn a_license_combines_with_every_source_but_not_with_warm_cache() {
+        for options in [
+            &["--license", "reseller"][..],
+            &["--license", "reseller", "--no-cache", "--trust-fork"],
+            &["--license", "reseller", "--repo", ".", "--uncommitted"],
+            &["--license", "reseller", "--from-repo", "o/r"],
+        ] {
+            let args = parse_build(options).expect("valid");
+            assert_eq!(args.license.as_deref(), Some("reseller"), "{options:?}");
+        }
+        assert_eq!(parse_build(&[]).expect("valid").license, None);
+        let error = parse_build(&["--license", "x", "--warm-cache"]).expect_err("refused");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn every_attempt_of_a_build_requests_the_same_license() {
+        let args = build_args("pr:1");
+        let builder = &apvm_core::build::plugins::WpRocketBuilder;
+        assert_eq!(args.job(builder, None).license, None);
+        let job = Job {
+            license: Some(reseller()),
+            ..args.job(builder, None)
+        };
+        for approval in [ForkApproval::Deny, ForkApproval::Commit("abc".into())] {
+            let request = args.build_request(&job, approval);
+            assert_eq!(request.license, Some(reseller()));
+        }
+    }
+
+    #[test]
+    fn the_license_file_is_read_only_for_a_license() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("licenses.json");
+        let registry = ProjectRegistry::with_known_projects();
+        let looked_up = |plugin: &str, name: Option<&str>| {
+            let mut args = build_args("develop");
+            args.source.plugin = plugin.into();
+            args.license = name.map(Into::into);
+            let found = args.stored_license(&registry, &file);
+            found.map_err(|error| error.to_string())
+        };
+        std::fs::write(&file, "broken").expect("file");
+        assert_eq!(looked_up("wp-rocket", None), Ok(None));
+        let error = looked_up("wp-rocket", Some("reseller")).expect_err("broken");
+        assert!(error.contains("license file"), "{error}");
+
+        std::fs::remove_file(&file).expect("removed");
+        let store = apvm_core::LicenseStore::new(&file);
+        store.add(reseller(), false).expect("stored");
+        let found = looked_up("wp-rocket", Some(" reseller "));
+        assert_eq!(found, Ok(Some(reseller())));
+        for unknown in ["fakekey1", ""] {
+            let error = looked_up("wp-rocket", Some(unknown)).expect_err("unknown");
+            assert_eq!(error, "no license has that name (stored: reseller)");
+        }
+        for plugin in ["imagify", "backwpup"] {
+            let error = looked_up(plugin, Some("reseller")).expect_err("not supported");
+            let expected = format!("'{plugin}' takes no license: only wp-rocket does");
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[test]
+    fn everything_typed_is_searched_for_a_key() {
+        let registry = ProjectRegistry::with_known_projects();
+        let typed = |line: &[&str]| -> Vec<(&'static str, String)> {
+            let args = parse_build(line).expect("valid");
+            let typed = [args.source.typed(&registry), args.origin.typed()].concat();
+            let text = |(name, value): Typed| (name, value.into_string().expect("UTF-8"));
+            typed.into_iter().map(text).collect()
+        };
+        // `parse_build` starts with a plugin and a reference.
+        let first = typed(&[]);
+        assert_eq!(first.last().expect("a reference").0, "<GIT_REF>");
+        let more = |line: &[&str]| typed(line).split_off(first.len());
+        let as_typed = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            pairs
+                .iter()
+                .map(|(name, it)| (*name, it.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            more(&[
+                "--ver",
+                "v",
+                "--variants",
+                "a,b",
+                "--repo",
+                "dir/x",
+                "--uncommitted"
+            ]),
+            as_typed(&[
+                ("--ver", "v"),
+                ("--variants", "a"),
+                ("--variants", "b"),
+                ("--repo", "dir/x"),
+            ])
+        );
+        assert_eq!(
+            more(&["--from-repo", "o/r", "--no-cache", "--trust-fork"]),
+            as_typed(&[("--from-repo", "o/r")])
+        );
+        // Only a plugin nobody knows can be a key.
+        let mut args = build_args("develop").source;
+        args.plugin = "wp-rocket".into();
+        assert_eq!(args.typed(&registry), [("<GIT_REF>", "develop".into())]);
+        args.plugin = "x".into();
+        assert_eq!(args.typed(&registry)[0], ("<PLUGIN>", "x".into()));
+    }
+
+    #[test]
+    fn build_summary_names_the_license_after_the_version() {
+        let mut built = output(None);
+        let plain = build_summary(&built);
+        assert!(!plain.contains("License"), "{plain}");
+        built.license = Some("reseller".into());
+        let version = "  Version: 3.20.0\n";
+        let expected = plain.replace(version, &format!("{version}  License: reseller\n"));
+        assert_eq!(build_summary(&built), expected);
+    }
+
+    #[test]
+    fn a_zip_with_a_license_is_warned_of_once() {
+        let notes = BuildNotes::default();
+        let view = View {
+            verbose: false,
+            notes: Some(notes.clone()),
+        };
+        let mut built = output(None);
+        view.warn_of_key(&built);
+        assert_eq!(notes.take(true), []);
+        built.license = Some("reseller".into());
+        view.warn_of_key(&built);
+        let kept = notes.take(true);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].kind, "license_in_zip");
+        let told = "The zip holds the key of license 'reseller': do not share it.";
+        assert_eq!(kept[0].message, told);
     }
 
     #[test]

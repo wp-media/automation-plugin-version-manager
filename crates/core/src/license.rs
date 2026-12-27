@@ -18,6 +18,7 @@ mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -203,6 +204,18 @@ pub enum LicenseError {
         known: Vec<String>,
     },
 
+    /// A value typed beside a license's name holds a stored key
+    /// ([`LicenseStore::get_unless_typed`]). The value is not repeated.
+    #[error(
+        "{argument} contains a stored license key, which is not repeated here: a license is \
+         given by its name, and its key only to 'apvm license add'. If the value is meant as it \
+         is, pass it another way: a commit or pull request instead of a branch, another directory"
+    )]
+    KeyTyped {
+        /// The argument, by the front end's name for it (`--ver`).
+        argument: String,
+    },
+
     /// A license of this name is stored already.
     #[error("a license named '{name}' exists already")]
     Exists {
@@ -257,6 +270,48 @@ impl LicenseError {
             _ => Some(apvm_sites::Code::InvalidInput.as_str()),
         }
     }
+}
+
+/// Refuses values that would show or store the key of one of `licenses`:
+/// versions, references and paths are printed, logged and become file names.
+///
+/// A key counts wherever it is in a value, ASCII case ignored, also when it is
+/// a word (`features`) in a value that means just that. Real keys look random,
+/// so this is rare, and the error says how to go on; guessing which it is
+/// could show a key.
+///
+/// # Arguments
+///
+/// * `licenses` - The licenses whose keys must not show
+/// * `typed` - Each value as typed, after the name of its argument. Not a path
+///   made absolute: a key in the name of the working directory is not typed,
+///   and would refuse everything there
+///
+/// # Errors
+///
+/// [`LicenseError::KeyTyped`] for the first such value.
+fn refuse_typed_keys(
+    licenses: &[License],
+    typed: &[(&str, impl AsRef<OsStr>)],
+) -> Result<(), LicenseError> {
+    let holds_key = |value: &OsStr| {
+        let value = value.as_encoded_bytes();
+        licenses
+            .iter()
+            .any(|license| contains_ignoring_case(value, license.key.as_bytes()))
+    };
+    match typed.iter().find(|(_, value)| holds_key(value.as_ref())) {
+        Some((argument, _)) => Err(LicenseError::KeyTyped {
+            argument: (*argument).to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether `text` contains `part`, which is not empty, ASCII case ignored.
+fn contains_ignoring_case(text: &[u8], part: &[u8]) -> bool {
+    text.windows(part.len())
+        .any(|window| window.eq_ignore_ascii_case(part))
 }
 
 /// What [`LicenseError::NotFound`] says about the `known` names.

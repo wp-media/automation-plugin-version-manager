@@ -13,6 +13,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `info`      | Show details about a plugin (repo, slugs, variants, version, tools)         |
 | `cache`     | Inspect and maintain the artifact cache                                     |
 | `config`    | View or change configuration settings                                       |
+| `license`   | Store WP Rocket licenses in a private file on this machine                  |
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
@@ -43,7 +44,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 `<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`,
 `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default). `--timeout` and `--step-timeout` are
-`--build-timeout` and `--build-step-timeout` there.
+`--build-timeout` and `--build-step-timeout` there; `--license` is only of `build`.
 
 ### Arguments
 
@@ -65,6 +66,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
 | `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
 | `--from-repo <OWNER/REPO>` | | Build `<GIT_REF>` from another github.com repository (never cached; not `release:`; conflicts with `--repo` and `--warm-cache`). See [Other GitHub repositories](#other-github-repositories) |
+| `--license <NAME>`  |       | Put a stored WP Rocket license into the delivered zip (only `wp-rocket`; conflicts with `--warm-cache`). See [License in the zip](#license-in-the-zip) |
 | `--timeout <SECS>`  |       | Stop the build when it takes longer in all (default 3600; 1 to 86400). See [Time limits](#time-limits) |
 | `--step-timeout <SECS>` |   | Stop the build when one step takes longer (default 1800; 1 to 86400)       |
 | `--verbose`         |       | Show full command output instead of spinner                                |
@@ -296,6 +298,44 @@ publishing the advisory deletes its fork. Details:
 apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
 ```
 
+### License in the zip
+
+```sh
+apvm license add reseller --email qa@example.test    # once; asks for the key
+apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>-licensed-reseller.zip
+```
+
+`--license <NAME>` puts a [stored license](#license-command) into WP Rocket's
+`licence-data.php` in the delivered zip, from any source (`--repo`, `--from-repo`,
+a fork, `--no-cache` too). The header and the summary say `License: reseller`,
+and a warning follows on stderr: `Warning: The zip holds the key of license
+'reseller': do not share it.` An unknown name, another plugin or an unusable
+license file is refused before anything is built. The name is then not repeated,
+nor are refused arguments next to `--license`: they may be the key. Any other value
+that contains the key of a stored license (plugin, reference, output, `--ver`,
+`--variants`, `--repo`, `--from-repo`; any case) is refused too, unrepeated: it would
+show in the output, file names and the cache. If a branch or a folder contains it by
+chance, use the commit or pull request, or another folder.
+
+- **The zip holds the key**, so whoever has it has the license. It is `0600` on
+  Linux and macOS.
+- **The cache never holds it:** the plugin is built and cached without a license, and
+  only the delivered copy gets it. So any license, or none, reuses the same build.
+  An output directory inside the cache directory is refused.
+- **In a clone** (`.` is the default output), the zip is left out of later
+  `--repo … --uncommitted` builds, with a warning, by its name only: renamed,
+  unpacked or committed, it is packed, key included. Better deliver elsewhere.
+- **On a site**, `WP_ROCKET_KEY` and `WP_ROCKET_EMAIL` in `wp-config.php` win over the
+  file. On the first admin page after an install or a version change, WP Rocket checks
+  the key and deletes the file (not on multisite; reinstalling the same version does
+  not trigger it).
+- **A site that already has a license** may not take over the new one. A new version
+  with the same email: the old key stays. The same version with another email:
+  unlicensed until WP Rocket's settings are saved.
+- **To install it:** `apvm wp install` cannot add a license yet; pass the built zip with
+  `--zip`. The run log then has the zip's SHA-256: with the email and the same
+  build, someone could guess the key from it.
+
 ### Special Keyword Refs
 
 Instead of specifying an exact tag or release version, you can use keyword shortcuts that dynamically resolve to the latest or previous reference.
@@ -497,12 +537,37 @@ Input values are sanitized before storage:
 - **`GITHUB_TOKEN`** / **`GH_TOKEN`** — Fallback GitHub token when none is in config.
 - **`RUST_LOG`** — Enables logging (`debug`, `trace`, …) on stderr. Independent of `--verbose`, which shows the build commands' own output; while logging, the build spinner is hidden.
 - **`APVM_INVENTORY`** — Uses another site inventory file instead of `~/.apvm/inventory.json` for the current invocation (see [Server Command](#server-command), [Site Command](#site-command), [Group Command](#group-command) and [Wp Command](#wp-command)). An empty value means the default.
+- **`APVM_LICENSES`** — Uses another license file instead of `~/.apvm/licenses.json` for the current invocation (see [License Command](#license-command)). An empty value means the default.
 - **`APVM_NO_UPDATE_CHECK`** — Set to any non-empty value to disable the automatic background update check and its notice (see [Update Command](#update-command)).
 
 ```sh
 # Build against an ephemeral cache; your real cache is left untouched
 APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 ```
+
+## License Command
+
+Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). `apvm build wp-rocket … --license <NAME>` [puts one into the zip](#license-in-the-zip); `apvm wp install` and the Node.js bindings cannot yet.
+
+```sh
+# Asks for the key without showing it (and for the email without --email)
+apvm license add reseller --email qa@example.test
+
+# Scripts: the key from a pipe, as one line
+apvm license add reseller --email qa@example.test --key-stdin < key.txt
+
+# Names and emails; then change one, remove one (asks unless -y)
+apvm license list
+apvm license add reseller --email new@example.test --replace
+apvm license remove reseller
+```
+
+- **Name** (`reseller`): your own label, to tell your licenses apart; not a type of license. 1 to 64 lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit.
+- **Key:** exactly 8 letters, digits, `_` or `-`. It is never printed, not even masked, and no option takes it: arguments end up in the shell history and in `ps`. For the same reason a refused argument, or an unknown name, is not repeated in the error: it may be the key.
+- **Removing** is refused (`inventory_changed`) when the license changed while you answered.
+- **File:** `0600` on Linux and macOS (on Windows as private as your profile folder). A symbolic link, a file others can read, another user's (root may read it), or a broken one is refused, never repaired. Any program that runs as you can read it.
+- **Containers and WSL:** on a mounted folder without file modes (WSL's `/mnt/c`), or one of another user, the file is refused. Point `APVM_LICENSES` at a file elsewhere, e.g. `APVM_LICENSES=/home/app/licenses.json` in a container that runs as `app`.
+- **At the key's prompt** Ctrl-C ends apvm as usual; Ctrl-Z does not suspend it, but makes the key an invalid one. Should another process kill apvm there (SIGTERM, a closed session), the terminal may not show what you type: `stty sane` repairs it.
 
 ## Server Command
 
@@ -1058,7 +1123,8 @@ second `same directory as above` and it is removed once. Uses
 - **Unix**: `unlink(2)` — the kernel keeps the inode alive until the process exits.
 - **Windows**: Renames the `.exe` aside, spawns a helper process with `FILE_FLAG_DELETE_ON_CLOSE`.
 
-Does **not** remove configuration files (`~/.apvm/config.json`), the artifact
+Does **not** remove configuration files (`~/.apvm/config.json`), stored
+licenses (`~/.apvm/licenses.json`), the artifact
 cache (`~/.apvm/cache/`), or **project-local** skills
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repositories) — remove those per
 project with `apvm skill uninstall` (both targets by default) before
@@ -1085,6 +1151,7 @@ A token is **required** for private repositories (not for `--repo` builds; for `
 | `~/.apvm/update-check.json` | Background update-notifier state (throttle)   |
 | `~/.apvm/cache/`            | Default artifact cache store                  |
 | `~/.apvm/inventory.json`    | Site inventory (`0600`; `APVM_INVENTORY` overrides) |
+| `~/.apvm/licenses.json`     | WP Rocket licenses (`0600`; `APVM_LICENSES` overrides) |
 | `~/.apvm/ssh-mux/`          | Shared SSH connections' sockets (`0700`)      |
 | `~/.apvm/logs/sites/`       | Run logs of `apvm wp` commands (`0600`, newest 50 kept) |
 
@@ -1135,6 +1202,7 @@ cargo build
 | [clap](https://docs.rs/clap/4)                    | 4       | CLI argument parsing (derive API) |
 | [tokio](https://docs.rs/tokio/1)                  | 1       | Async runtime (`current_thread`)  |
 | [indicatif](https://docs.rs/indicatif/0.18)       | 0.18    | Progress bars and spinners        |
+| [console](https://docs.rs/console/0.16)           | 0.16    | Hidden input on Windows (license key) |
 | [tracing](https://docs.rs/tracing/0.1)            | 0.1     | Structured logging                |
 | [tracing-subscriber](https://docs.rs/tracing-subscriber/0.3) | 0.3 | Log formatting and filtering |
 | [chrono](https://docs.rs/chrono/0.4)              | 0.4     | Update-notifier timestamps        |

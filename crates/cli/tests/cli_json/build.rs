@@ -10,8 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 use apvm_process::test_support::stops_soon;
 use serde_json::Value;
 
-use crate::common::{assert_exit, git_in, stderr, stdout};
-use crate::lab::json;
+use crate::common::rocket;
+use crate::common::{APVM, assert_exit, git, stderr, stdout};
+use crate::lab::{json, zip_of};
+use crate::private::LICENSE_KEY;
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::{Scene, Stderr};
 
@@ -123,6 +125,46 @@ pub const ROWS: &[Row] = &[runs(
             exit: 1,
             ..sample(repository, &["imagify", "develop", "--ver", "2 0"])
         },
+        Sample {
+            case: "license",
+            ..sample(
+                licensed,
+                &[
+                    "wp-rocket",
+                    "branch:develop",
+                    "<SCRATCH>/out",
+                    "--ver",
+                    "3.23.5",
+                    "--license",
+                    "reseller",
+                ],
+            )
+        },
+        Sample {
+            // The key typed as the name: it is not repeated.
+            case: "license-unknown",
+            exit: 1,
+            ..sample(
+                licensed,
+                &["wp-rocket", "branch:develop", "--license", LICENSE_KEY],
+            )
+        },
+        Sample {
+            // The key typed for the version: it is not repeated.
+            case: "license-key-typed",
+            exit: 1,
+            ..sample(
+                licensed,
+                &[
+                    "wp-rocket",
+                    "branch:develop",
+                    "--ver",
+                    LICENSE_KEY,
+                    "--license",
+                    "reseller",
+                ],
+            )
+        },
     ],
 )];
 
@@ -154,6 +196,26 @@ fn with_licensed_zip() -> Option<Scene> {
     fs::write(repo.join("new.php"), "<?php\n").expect("file");
     let zip = "wp-rocket-3.23.5-licensed-reseller.zip";
     fs::write(repo.join(zip), "not a zip").expect("zip");
+    Some(scene)
+}
+
+/// The stand-in for WP Rocket ([`rocket`]) with the license `reseller`
+/// stored. Its zip is always the same, whatever `zip` this machine has.
+fn licensed() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    let sandbox = scene.sandbox();
+    rocket::add_repository(sandbox);
+    rocket::add_tool(sandbox, "rsync", "exit 0");
+    let files = [
+        ("wp-rocket.php", "<?php\n/* Plugin Name: WP Rocket */\n"),
+        ("licence-data.php", rocket::EMPTY_LICENSE),
+    ];
+    // Called as `zip -r <file> …`.
+    let script = format!("printf '{}' > \"$2\"", octal(&zip_of("wp-rocket", &files)));
+    rocket::add_tool(sandbox, "zip", &script);
+    let args = ["license", "add", "reseller", "--key-stdin"];
+    let args = [&args[..], &["--email", "qa@example.test"]].concat();
+    assert_exit(&sandbox.run_binary(Path::new(APVM), &args, LICENSE_KEY), 0);
     Some(scene)
 }
 
@@ -189,8 +251,13 @@ fn packaged_by(script: &str) -> Option<Scene> {
 /// A packaging script that writes the file `zip`. The bytes are in the
 /// script, as a test machine may have no tool to make a zip.
 pub fn script_of(zip: &[u8]) -> String {
-    let bytes: String = zip.iter().map(|byte| format!("\\{byte:03o}")).collect();
+    let bytes = octal(zip);
     format!("mkdir -p generatedpackages && printf '{bytes}' > \"generatedpackages/$1\"\n")
+}
+
+/// `bytes` as `printf` of a shell takes them.
+fn octal(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("\\{byte:03o}")).collect()
 }
 
 /// Make [`repository`] and the tools of its build in `scene`, with `script`
@@ -220,24 +287,6 @@ pub fn add_repository(scene: &Scene, script: &str) {
         repo.display()
     );
     fs::write(scene.sandbox().home().join(".gitconfig"), config).expect("git's config");
-}
-
-/// Run `git <args>` in `repo`, at a fixed time and without this machine's
-/// settings, so that a commit is always the same.
-fn git(repo: &Path, args: &[&str]) {
-    let time = "2026-01-02T03:04:05Z";
-    let out = git_in(repo)
-        .args(args)
-        .env("GIT_DEFAULT_HASH", "sha1")
-        .env("GIT_AUTHOR_NAME", "T")
-        .env("GIT_AUTHOR_EMAIL", "t@example.test")
-        .env("GIT_AUTHOR_DATE", time)
-        .env("GIT_COMMITTER_NAME", "T")
-        .env("GIT_COMMITTER_EMAIL", "t@example.test")
-        .env("GIT_COMMITTER_DATE", time)
-        .output()
-        .expect("git runs");
-    assert_exit(&out, 0);
 }
 
 /// The arguments of a trusted build of [`repository`], then `more`.

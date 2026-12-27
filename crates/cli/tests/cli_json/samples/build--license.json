@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "operation": "build",
+  "plugin": "wp-rocket",
+  "reference": {
+    "input": "branch:develop",
+    "kind": "branch",
+    "value": "develop",
+    "description": "branch 'develop'",
+    "fork": null
+  },
+  "commit": "7875fd5a4a31838b40cf72cc92b4f586ce5986eb",
+  "commit_short": "7875fd5",
+  "branch": "develop",
+  "version": "3.23.5",
+  "version_override": null,
+  "variants": [],
+  "artifacts": [
+    {
+      "variant": null,
+      "filename": "wp-rocket-3.23.5-licensed-reseller.zip",
+      "path": "<SCRATCH>/out/wp-rocket-3.23.5-licensed-reseller.zip",
+      "size": "<BYTES>",
+      "origin": "built"
+    }
+  ],
+  "local": null,
+  "from_repo": null,
+  "license": "reseller",
+  "output_dir": "<SCRATCH>/out",
+  "notices": [
+    {
+      "kind": "license_in_zip",
+      "message": "The zip holds the key of license 'reseller': do not share it."
+    }
+  ]
+}

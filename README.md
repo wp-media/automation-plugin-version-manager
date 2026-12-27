@@ -15,6 +15,7 @@ Built for developers and QA engineers who need to quickly build plugins from spe
 | `info`      | Show detailed information about a plugin             |
 | `cache`     | Inspect and maintain the artifact cache              |
 | `config`    | View or change configuration settings                |
+| `license`   | Store WP Rocket licenses in a private file on this machine |
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them |
 | `site`      | Manage the WordPress sites on those servers, and probe them (read-only) |
 | `group`     | Manage named groups of sites                         |
@@ -38,6 +39,7 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 - **Persistent artifact cache** — builds and release downloads are cached (SQLite-indexed, on by default): rebuilding the same commit **at the same version** is served from the cache, and a partial request reuses cached variants and builds only the rest. Per-artifact provenance (`built`/`cache`/`downloaded`), a `--no-cache` override, a `--warm-cache` mode that primes the cache without producing output, and an `apvm cache` maintenance command
 - **Version handling** — required or optional per plugin (BackWPup passes a version to its build and defaults to `9.99.99` when `--ver` is omitted; WP Rocket and Imagify auto-detect it from source, and when you pass `--ver` the requested version is rewritten into the plugin's source so the built artifact actually carries it)
 - **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Plugin changes are planned (`--dry-run` shows the plan), verified by re-reading WordPress, and logged. Removing or replacing plugin files or data, or switching a sibling variant off, asks first (`-y` skips), as does a `wp run` that may write; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
+- **WP Rocket with its license** — `apvm license add reseller` keeps a license (email and key, under a name you choose) in a private file, `~/.apvm/licenses.json`; `apvm build wp-rocket pr:12 ./out --license reseller` puts it into the delivered zip, `wp-rocket-<version>-licensed-reseller.zip`. The key is asked for without showing it, never printed and never cached, but it is in that zip: do not share it. `apvm wp install` and Node.js cannot add one yet ([details](crates/cli/README.md#license-in-the-zip))
 - **Agent skill** — `apvm skill install` installs the bundled [agent skill](https://agentskills.io/specification) (`apvm-cli`) for Claude Code (`.claude/skills/`) and for Codex, OpenCode, Gemini CLI and GitHub Copilot (`.agents/skills/`), into the current project (`./`) or globally with `-g` (`~/`), so the agent knows the full CLI surface; `--target claude|agents` picks one. The skill is embedded in the binary — no network needed, always version-matched
 - **Self-update** — `apvm update` downloads and replaces the binary with the latest release, verifying SHA-256 checksums (and refreshes exactly the installed global skill targets, never creating a missing one)
 - **JSON output** — every command takes `--json`: one document on stdout, on success and on failure, with stable codes ([documents](.claude/skills/apvm-cli/references/json.md))
@@ -206,6 +208,10 @@ apvm build imagify pr:123 --trust-fork
 
 # Build from another GitHub repository (e.g. an advisory's private fork; never cached)
 apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
+
+# WP Rocket with a stored license in the zip (the zip then holds the key: do not share it)
+apvm license add reseller --email qa@example.test
+apvm build wp-rocket pr:12 ./out --license reseller
 ```
 
 `--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Builds of other owners' forks are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds). `--from-repo` resolves `<GIT_REF>` in that repository (not `release:`); one of the registry owner (`wp-media`, e.g. an advisory fork) is trusted, another owner's asks first; a private one needs a token that can read it. Details: [Other GitHub repositories](crates/cli/README.md#other-github-repositories). Other remotes and fork PRs for `apvm wp install`: [Building from other sources](.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources).
@@ -326,6 +332,8 @@ apvm config path
   config (part of token auto-resolution).
 - **`APVM_INVENTORY`** — Uses another site inventory file instead of
   `~/.apvm/inventory.json` for this run (an empty value means the default).
+- **`APVM_LICENSES`** — Uses another license file instead of
+  `~/.apvm/licenses.json` for this run (an empty value means the default).
 - **`NO_COLOR`** — Set to any non-empty value to disable colored output.
 - **`RUST_LOG`** — Enables logging output (`debug`, `trace`, …), written to stderr.
 - **`APVM_NO_UPDATE_CHECK`** — Set to any non-empty value to disable the
@@ -444,7 +452,7 @@ apvm uninstall
 apvm uninstall -y
 ```
 
-Removes the `apvm` binary and its `bin/` directory, plus the global skill copies (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) if installed; the plan lists each one found. A skill copy it refuses to delete (e.g. a symlink) only warns: the rest is still removed. Does not remove configuration, build artifacts, or project-local skills (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli`; run `apvm skill uninstall` inside each project first, which removes both).
+Removes the `apvm` binary and its `bin/` directory, plus the global skill copies (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) if installed; the plan lists each one found. A skill copy it refuses to delete (e.g. a symlink) only warns: the rest is still removed. Does not remove configuration, stored licenses, build artifacts, or project-local skills (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli`; run `apvm skill uninstall` inside each project first, which removes both).
 
 ### GitHub Token Resolution
 
@@ -532,6 +540,7 @@ Tests that build live from GitHub (napi [`__tests__/apvm.test.ts`](__tests__/apv
 | [serde](https://docs.rs/serde/1)           | 1       | Serialization/deserialization  |
 | [napi](https://docs.rs/napi/3)             | 3       | Node.js N-API bindings         |
 | [indicatif](https://docs.rs/indicatif/0.18)| 0.18    | Progress bars and spinners     |
+| [console](https://docs.rs/console/0.16)    | 0.16    | Hidden input (license key)     |
 | [thiserror](https://docs.rs/thiserror/2)   | 2       | Error type derivation          |
 | [tracing](https://docs.rs/tracing/0.1)     | 0.1     | Structured logging             |
 | [chrono](https://docs.rs/chrono/0.4)       | 0.4     | Date/time for manifests        |

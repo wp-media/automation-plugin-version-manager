@@ -1,5 +1,7 @@
 //! Yes/no confirmation prompts, shared by every command that asks before it
-//! changes something (`uninstall`, `cache clear`, `server remove`, …).
+//! changes something (`uninstall`, `cache clear`, `server remove`, …), and
+//! the questions for a value of `license add` ([`shown_line`],
+//! [`hidden_line`]).
 //!
 //! The prompt goes to stderr, so stdout keeps only the command's output.
 //! Only `y` or `yes` (any case, surrounding whitespace ignored) confirms:
@@ -12,6 +14,16 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(any(windows, test))]
+use console::Key;
+#[cfg(windows)]
+use console::Term;
+
+#[cfg(unix)]
+mod hidden;
+#[cfg(unix)]
+use hidden::read_hidden;
 
 /// Whether stderr must be a terminal to ask ([`require_visible`]).
 static MUST_BE_SEEN: AtomicBool = AtomicBool::new(false);
@@ -134,6 +146,97 @@ pub fn confirm_on_terminal(prompt: &str) -> io::Result<Option<bool>> {
     Ok(Some(answer))
 }
 
+/// Ask for a value that may be seen while it is typed.
+///
+/// # Arguments
+///
+/// * `prompt` - The question, with the space after it
+///
+/// # Returns
+///
+/// The line typed, with its line end if it has one; `None` when stdin and
+/// stderr are not both terminals (nothing was asked).
+///
+/// # Errors
+///
+/// Those of [`confirm`]; `InvalidData` for an answer that is not UTF-8.
+pub fn shown_line(prompt: &str) -> io::Result<Option<String>> {
+    if !on_terminal() {
+        return Ok(None);
+    }
+    line_ending_it(prompt, &mut io::stdin().lock(), &mut io::stderr()).map(Some)
+}
+
+/// Ask for a secret: nothing of what is typed is shown, nor how long it is.
+/// What was typed before the question is dropped (Unix). Ctrl-C ends apvm as
+/// anywhere else.
+///
+/// # Arguments
+///
+/// * `prompt` - The question, with the space after it
+///
+/// # Returns
+///
+/// The line typed, without its line end; `None` when stdin and stderr are
+/// not both terminals (nothing was asked).
+///
+/// # Errors
+///
+/// The prompt cannot be written or the answer read; `InvalidData` for an
+/// answer that is not UTF-8. Never quotes the answer.
+pub fn hidden_line(prompt: &str) -> io::Result<Option<String>> {
+    if !on_terminal() {
+        return Ok(None);
+    }
+    read_hidden(prompt).map(Some)
+}
+
+/// Whether stdin and stderr are both terminals. Checked before anything is
+/// read: without a terminal, `console` answers with nothing, at once.
+fn on_terminal() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+/// Write `prompt` to stderr and read a line without showing it, then end the
+/// line.
+///
+/// Not `console`'s `read_secure_line`: on Windows that of 0.16.8 ignores
+/// Backspace. `read_key` shows nothing there.
+#[cfg(windows)]
+fn read_hidden(prompt: &str) -> io::Result<String> {
+    let term = Term::stderr();
+    term.write_str(prompt)
+        .map_err(|e| with_context(WORDING.write, e))?;
+    let line = edit_hidden(|| term.read_key());
+    let _ = term.write_line("");
+    line.map_err(|e| with_context(WORDING.read, e))
+}
+
+/// The line that `next`'s keys type: Enter ends it, Backspace takes back the
+/// last character, and keys that type nothing are ignored.
+///
+/// # Arguments
+///
+/// * `next` - Waits for the next key
+///
+/// # Errors
+///
+/// `next`'s.
+#[cfg(any(windows, test))]
+fn edit_hidden(mut next: impl FnMut() -> io::Result<Key>) -> io::Result<String> {
+    let mut line = String::new();
+    loop {
+        match next()? {
+            Key::Enter => return Ok(line),
+            Key::Backspace => {
+                line.pop();
+            }
+            Key::Char(typed) => line.push(typed),
+            _ => {}
+        }
+    }
+}
+
 /// Whether a question can be asked and answered.
 ///
 /// # Arguments
@@ -179,11 +282,35 @@ pub(crate) fn ask_ending_line(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> io::Result<bool> {
+    line_ending_it(prompt, input, output).map(|line| is_affirmative(&line))
+}
+
+/// [`ask`] with [`WORDING`], then end the line when the answer did not (end
+/// of input), best effort: what follows starts on a line of its own.
+///
+/// # Arguments
+///
+/// * `prompt` - The question
+/// * `input` - Where the answer is read from
+/// * `output` - Where the question (and the closing newline) is written
+///
+/// # Returns
+///
+/// The line read, as [`ask`] returns it.
+///
+/// # Errors
+///
+/// Those of [`ask`].
+fn line_ending_it(
+    prompt: &str,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<String> {
     let line = ask(prompt, input, output, WORDING)?;
     if !line.ends_with('\n') {
         let _ = output.write_all(b"\n").and_then(|()| output.flush());
     }
-    Ok(is_affirmative(&line))
+    Ok(line)
 }
 
 /// Write `prompt` to `output`, then read one line from `input`. The pure
@@ -413,5 +540,44 @@ mod tests {
             return;
         }
         assert!(matches!(confirm_on_terminal("Go? "), Ok(None)));
+        assert!(matches!(shown_line("Email: "), Ok(None)));
+        assert!(matches!(hidden_line("Key: "), Ok(None)));
+    }
+
+    /// What [`edit_hidden`] makes of `keys`, which must all be read.
+    fn edited(keys: Vec<Key>) -> String {
+        let mut keys = keys.into_iter();
+        let line = edit_hidden(|| Ok(keys.next().expect("a key left"))).expect("a line");
+        assert_eq!(
+            keys.next(),
+            None,
+            "a key after Enter was read, or one was not"
+        );
+        line
+    }
+
+    #[test]
+    fn a_hidden_line_is_what_the_keys_type() {
+        use Key::{Backspace, Char, Enter};
+        assert_eq!(edited(vec![Enter]), "");
+        assert_eq!(edited(vec![Char('a'), Char('b'), Enter]), "ab");
+        // On an empty line Backspace does nothing, and later keys count.
+        let keys = vec![Backspace, Char('a'), Backspace, Backspace, Char('b'), Enter];
+        assert_eq!(edited(keys), "b");
+        // A character, not a byte.
+        let keys = vec![Char('a'), Char('\u{20ac}'), Backspace, Enter];
+        assert_eq!(edited(keys), "a");
+        let ignored = [Key::ArrowLeft, Key::Del, Key::Tab, Key::Shift, Key::Unknown];
+        let mut keys = vec![Char('a')];
+        keys.extend(ignored);
+        keys.extend([Char('b'), Enter]);
+        assert_eq!(edited(keys), "ab");
+    }
+
+    #[test]
+    fn a_hidden_line_that_cannot_be_read_is_an_error() {
+        let mut keys = vec![Err(io::Error::other("gone")), Ok(Key::Char('a'))];
+        let error = edit_hidden(|| keys.pop().expect("a key")).expect_err("not read");
+        assert_eq!(error.to_string(), "gone");
     }
 }

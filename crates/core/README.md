@@ -752,8 +752,10 @@ use apvm_core::{License, LicenseStore};
 let store = LicenseStore::new(path);
 let replaced = store.add(License::new("reseller", "qa@example.test", key)?, false)?; // true: replace one of that name
 let license = store.get("reseller")?;
+let license = store.get_unless_typed("reseller", &[("--ver", ver)])?; // refused when a value beside it holds a stored key
 let all = store.list()?;               // sorted by name; empty without a file
 let removed = store.remove("reseller")?; // the last one deletes the file
+let done = store.remove_unchanged(&license)?; // only while stored exactly so: after asking a user; false: it is not
 store.check_writable()?;               // before asking a user for a license; `add` checks again
 ```
 
@@ -767,7 +769,7 @@ store.check_writable()?;               // before asking a user for a license; `a
   temp file of a killed apvm, which may hold keys, is deleted by the next change. Calls block, up to 10 s for the lock:
   use `spawn_blocking` in async code.
 - **No key in errors:** they name the file and the place (`line 3, column 14`, `licenses[1].key`), never the content, and
-  `NotFound` does not repeat the name asked for. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
+  `NotFound` does not repeat the name asked for, nor `KeyTyped` the value that holds a key. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
   I/O errors, where the caller's own fallback applies.
 
 ## Child Processes
@@ -818,7 +820,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Json(serde_json::Error)`  | JSON parse errors                              |
 | `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
 | `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
-| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), a project that takes no license, a name that is not stored or is taken, or an unusable [license file](#licenses) |
+| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), a project that takes no license, a name that is not stored or is taken, a value beside it that holds a stored key, or an unusable [license file](#licenses) |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 

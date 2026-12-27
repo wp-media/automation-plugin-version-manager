@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "--ver contains a stored license key, which is not repeated here: a license is given by its name, and its key only to 'apvm license add'. If the value is meant as it is, pass it another way: a commit or pull request instead of a branch, another directory",
+    "problems": []
+  }
+}

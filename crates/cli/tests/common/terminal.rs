@@ -19,9 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags};
-use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionread};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Action, tcflow};
+use rustix::termios::{Action, LocalModes, tcflow, tcgetattr};
 
 use super::spawn_retrying_busy;
 
@@ -39,6 +39,8 @@ const END: &str = "--- the test read up to here ---";
 pub struct Terminal {
     /// The side apvm gets, held open for as long as this terminal is used.
     slave: File,
+    /// The side the test types on.
+    master: File,
     /// What the terminal shows, the echo of what was typed included.
     shown: Receiver<Vec<u8>>,
     /// The longest wait: [`LIMIT`], but for the tests of this very limit.
@@ -61,9 +63,63 @@ impl Terminal {
             .unwrap_or_else(|e| panic!("no terminal to type on after {LIMIT:?}: {e}"));
         Self {
             slave,
-            shown: read_apart(master),
+            shown: read_apart(master.try_clone().expect("the terminal")),
+            master,
             limit: LIMIT,
         }
+    }
+
+    /// This terminal, but `typed` is typed on it once it no longer shows what
+    /// is typed: the answer to a hidden question, which drops what was typed
+    /// before it. Never typed if that does not happen within [`LIMIT`].
+    pub fn then_unseen(self, typed: &[u8]) -> Self {
+        let slave = self.slave.try_clone().expect("the terminal");
+        let mut master = self.master.try_clone().expect("the terminal");
+        let typed = typed.to_vec();
+        let deadline = Instant::now() + LIMIT;
+        thread::spawn(move || {
+            let echoes = || {
+                let modes = tcgetattr(&slave).expect("the terminal's modes");
+                modes.local_modes.contains(LocalModes::ECHO)
+            };
+            while echoes() {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            master.write_all(&typed).expect("typed");
+        });
+        self
+    }
+
+    /// Type `typed` now.
+    pub fn type_now(&self, typed: &[u8]) {
+        (&self.master).write_all(typed).expect("typed");
+    }
+
+    /// The side a program gets, as its stdin, stdout or stderr.
+    pub fn slave(&self) -> Stdio {
+        self.slave.try_clone().expect("the terminal").into()
+    }
+
+    /// What is shown next, or `None` when nothing is within the limit. Not
+    /// for a terminal that shows characters of several bytes.
+    pub fn shown_next(&self) -> Option<String> {
+        let more = self.shown.recv_timeout(self.limit).ok()?;
+        Some(lossy(&more))
+    }
+
+    /// The terminal's mode, to compare: whether it shows what is typed, and
+    /// what each key does.
+    pub fn mode(&self) -> String {
+        format!("{:?}", tcgetattr(&self.slave).expect("the terminal's mode"))
+    }
+
+    /// How many bytes were typed that no program has read, up to the last
+    /// whole line.
+    pub fn unread(&self) -> u64 {
+        ioctl_fionread(&self.slave).expect("the terminal's input")
     }
 
     /// This terminal, but nothing waits longer than `limit`.

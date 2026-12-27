@@ -35,6 +35,7 @@ use tokio::runtime::Runtime;
 
 use apvm_core::Apvm;
 use apvm_core::config_io::load_config_file;
+use apvm_core::license;
 use apvm_core::projects::ProjectRegistry;
 use apvm_sites::PluginHints;
 use apvm_sites::inventory::io as inventory_io;
@@ -42,7 +43,7 @@ use apvm_sites::inventory::io as inventory_io;
 use crate::commands::json::{self, Reply};
 use crate::commands::{
     BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
-    ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
+    LicenseArgs, ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
 };
 use crate::paths::Paths;
 
@@ -95,6 +96,14 @@ enum Commands {
     Cache(CacheArgs),
     /// View or change configuration settings
     Config(ConfigArgs),
+    /// Store WP Rocket licenses in a private file on this machine
+    ///
+    /// A license is a name you choose, the email it was bought with, and its
+    /// key. They are kept in ~/.apvm/licenses.json, or in the file APVM_LICENSES
+    /// names, which only you can read. The key is asked for without showing it,
+    /// and apvm never prints it. `apvm build wp-rocket <GIT_REF> --license
+    /// <NAME>` puts one into the zip it delivers.
+    License(LicenseArgs),
     /// Manage the SSH servers of the site inventory, and test SSH to them
     Server(ServerArgs),
     /// Manage the WordPress sites of the site inventory, and probe them over SSH
@@ -406,11 +415,12 @@ async fn reply(
 ) -> std::result::Result<Reply, Failure> {
     let command = &cli.command;
     let inventory = || paths.inventory_file(inventory_io::env_override());
+    let licenses = || paths.licenses_file(license::env_override());
     let control_dir = paths.ssh_control_dir();
     match command {
         Commands::Build(args) => {
             let apvm = instance(command, paths).await?;
-            args.reply(&apvm, cli.verbose, console).await
+            args.reply(&apvm, &licenses(), cli.verbose, console).await
         }
         Commands::List => commands::list::reply(&instance(command, paths).await?.registry),
         Commands::Info(args) => args.reply(&instance(command, paths).await?.registry, console),
@@ -419,6 +429,7 @@ async fn reply(
             args.reply(&config.cache_dir, console)
         }
         Commands::Config(args) => args.reply(paths, console),
+        Commands::License(args) => args.reply(&licenses(), console),
         Commands::Server(args) => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
         )),
@@ -463,6 +474,13 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
     // Config command doesn't need APVM instance — handle it early
     if let Commands::Config(args) = &cli.command {
         return Ok(args.execute(paths)?);
+    }
+
+    // License command only uses its file (APVM_LICENSES when set and not
+    // empty, else ~/.apvm/licenses.json) — handle it early
+    let licenses = || paths.licenses_file(license::env_override());
+    if let Commands::License(args) = &cli.command {
+        return Ok(args.execute(&licenses())?);
     }
 
     // Update command has its own GitHub client — handle it early
@@ -512,7 +530,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
     // Dispatch to the appropriate command
     match cli.command {
         Commands::Build(args) => {
-            args.execute(&apvm, cli.verbose).await?;
+            args.execute(&apvm, &licenses(), cli.verbose).await?;
         }
         Commands::List => {
             commands::list::execute(&apvm);
@@ -522,6 +540,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         }
         Commands::Cache(_) => unreachable!("handled above"),
         Commands::Config(_) => unreachable!("handled above"),
+        Commands::License(_) => unreachable!("handled above"),
         Commands::Server(_) => unreachable!("handled above"),
         Commands::Site(_) => unreachable!("handled above"),
         Commands::Group(_) => unreachable!("handled above"),
