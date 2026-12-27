@@ -99,6 +99,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apvm-container"
+version = "3.9.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "apvm-core"
 version = "3.9.0"
 dependencies = [

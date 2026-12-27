@@ -1,0 +1,15 @@
+[package]
+name = "apvm-container"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Containers with PHP for APVM's plugin builds"
+license = "MIT"
+
+# Of apvm's crates it may depend on apvm-process only: apvm-core builds on
+# this crate, never the reverse. A unit test enforces it.
+[dependencies]
+
+[dev-dependencies]
+# A file system root with the files a container has
+tempfile = { workspace = true }
