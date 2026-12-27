@@ -10,7 +10,6 @@ use std::rc::Rc;
 use clap::CommandFactory;
 
 use super::*;
-use crate::commands::wp::install::build::BuildContext;
 
 #[test]
 fn repo_and_uncommitted_parse_with_a_build_and_keep_the_path_as_typed() {
@@ -62,18 +61,6 @@ fn repos_help_in_install_says_it_is_opened_before_any_site_and_never_cached() {
     assert!(text.contains("before any site is reached"), "{text}");
     let entry = &text[..text.find("\n\n  ").unwrap_or(text.len())];
     assert!(!entry.contains("--warm-cache"), "{entry}");
-}
-
-/// A build context whose instance is never made: `made` records a try.
-fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
-    let made = Rc::clone(made);
-    BuildContext {
-        connect: Box::new(move || {
-            made.set(true);
-            Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
-        }),
-        verbose: false,
-    }
 }
 
 #[test]

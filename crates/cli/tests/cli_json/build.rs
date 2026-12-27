@@ -3,17 +3,16 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
 use apvm_process::test_support::stops_soon;
 use serde_json::Value;
 
+use crate::common::key::{self, KEY};
 use crate::common::rocket;
-use crate::common::{APVM, assert_exit, git, stderr, stdout};
+use crate::common::{assert_exit, git, stderr, stdout};
 use crate::lab::{json, zip_of};
-use crate::private::LICENSE_KEY;
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::{Scene, Stderr};
 
@@ -144,10 +143,7 @@ pub const ROWS: &[Row] = &[runs(
             // The key typed as the name: it is not repeated.
             case: "license-unknown",
             exit: 1,
-            ..sample(
-                licensed,
-                &["wp-rocket", "branch:develop", "--license", LICENSE_KEY],
-            )
+            ..sample(licensed, &["wp-rocket", "branch:develop", "--license", KEY])
         },
         Sample {
             // The key typed for the version: it is not repeated.
@@ -159,7 +155,7 @@ pub const ROWS: &[Row] = &[runs(
                     "wp-rocket",
                     "branch:develop",
                     "--ver",
-                    LICENSE_KEY,
+                    KEY,
                     "--license",
                     "reseller",
                 ],
@@ -203,20 +199,27 @@ fn with_licensed_zip() -> Option<Scene> {
 /// stored. Its zip is always the same, whatever `zip` this machine has.
 fn licensed() -> Option<Scene> {
     let scene = Scene::bare()?;
+    add_licensed(&scene);
+    Some(scene)
+}
+
+/// Put [`licensed`]'s repository, tools and license into `scene`. Its zip is
+/// a plugin of version 1.0.
+pub fn add_licensed(scene: &Scene) {
     let sandbox = scene.sandbox();
     rocket::add_repository(sandbox);
     rocket::add_tool(sandbox, "rsync", "exit 0");
     let files = [
-        ("wp-rocket.php", "<?php\n/* Plugin Name: WP Rocket */\n"),
+        (
+            "wp-rocket.php",
+            "<?php\n/*\nPlugin Name: WP Rocket\nVersion: 1.0\n*/\n",
+        ),
         ("licence-data.php", rocket::EMPTY_LICENSE),
     ];
     // Called as `zip -r <file> …`.
     let script = format!("printf '{}' > \"$2\"", octal(&zip_of("wp-rocket", &files)));
     rocket::add_tool(sandbox, "zip", &script);
-    let args = ["license", "add", "reseller", "--key-stdin"];
-    let args = [&args[..], &["--email", "qa@example.test"]].concat();
-    assert_exit(&sandbox.run_binary(Path::new(APVM), &args, LICENSE_KEY), 0);
-    Some(scene)
+    key::store(sandbox);
 }
 
 /// [`repository`], whose script fails.

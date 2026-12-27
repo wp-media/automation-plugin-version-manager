@@ -41,6 +41,7 @@ use apvm_sites::PluginHints;
 use apvm_sites::inventory::io as inventory_io;
 
 use crate::commands::json::{self, Reply};
+use crate::commands::license::Typed;
 use crate::commands::{
     BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
     LicenseArgs, ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
@@ -269,15 +270,36 @@ async fn run(args: &[OsString]) -> ExitCode {
 ///
 /// # Errors
 ///
-/// What clap refuses, `--help` and `--version` (errors to clap too), and
+/// What clap refuses, `--help` and `--version` (errors to clap too),
 /// `--json` with a command that prints nothing
-/// ([`usage::json_with_quiet`]).
+/// ([`usage::json_with_quiet`]), and a value that was meant to be the option
+/// `--license` ([`usage::license_as_a_value`]).
 fn parse(args: &[OsString]) -> std::result::Result<Cli, clap::Error> {
     let cli = Cli::try_parse_from(args)?;
     if cli.json && is_quiet(&cli.command) {
         return Err(usage::json_with_quiet(Cli::command(), args));
     }
+    let values = typed(&cli.command);
+    if values.iter().any(|(_, it)| usage::is_license_option(it)) {
+        return Err(usage::license_as_a_value(Cli::command(), args));
+    }
     Ok(cli)
+}
+
+/// All that was typed to a `command` that has the option `--license`
+/// (`build` and `wp install`), whichever argument clap took it for: what
+/// [`BuildArgs::typed`] and [`WpArgs::typed`] search for a key too.
+///
+/// # Arguments
+///
+/// * `command` - The command parsed
+fn typed(command: &Commands) -> Vec<Typed> {
+    let registry = ProjectRegistry::with_known_projects;
+    match command {
+        Commands::Build(args) => args.typed(&registry()),
+        Commands::Wp(args) => args.typed(&registry()),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether `command` prints nothing at all (`apvm wp is-active --quiet`).
@@ -632,6 +654,8 @@ async fn wp(
         hints,
     };
     let build = args.builds().then(|| commands::wp::BuildContext {
+        licenses: paths.licenses_file(license::env_override()),
+        cache_dir: build_cache_dir(paths.clone()),
         connect: build_connect(paths.clone()),
         verbose,
     });
@@ -649,6 +673,19 @@ fn build_connect(paths: Paths) -> commands::wp::Connect {
     Box::new(move || {
         let config = load_config(&paths).map_err(Failure::unusable_config);
         Box::pin(async move { Ok(connect(config?).await?) })
+    })
+}
+
+/// What reads the cache directory for `wp install --license`: from the
+/// effective config, whose failure is [`build_connect`]'s.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+fn build_cache_dir(paths: Paths) -> commands::wp::CacheDir {
+    Box::new(move || {
+        let config = load_config(&paths).map_err(Failure::unusable_config)?;
+        Ok(config.cache_dir)
     })
 }
 

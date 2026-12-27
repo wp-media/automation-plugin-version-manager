@@ -22,6 +22,8 @@ use apvm_sites::wp::Slug;
 use apvm_sites::{Error, Problem, Targets, printable_clipped};
 use clap::Args;
 
+use crate::commands::license::Typed;
+
 /// Which sites a command works on (plan §5.1 TARGETS). clap refuses a
 /// command without any of them (exit 2).
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -50,6 +52,28 @@ impl TargetArgs {
             .with_groups(&self.groups)
             .with_servers(&self.servers)
             .with_all_sites(self.all_sites)
+    }
+
+    /// What was typed here, for [`license::stored`](crate::commands::license::stored),
+    /// which refuses a key among it: ids are shown and logged, unknown ones
+    /// too.
+    pub fn typed(&self) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            sites,
+            groups,
+            servers,
+            all_sites: _,
+        } = self;
+        let named = |name, ids: &[String]| -> Vec<Typed> {
+            ids.iter().map(|id| (name, id.into())).collect()
+        };
+        [
+            named("--site", sites),
+            named("--group", groups),
+            named("--server", servers),
+        ]
+        .concat()
     }
 }
 
@@ -279,6 +303,21 @@ mod tests {
         );
         let all = parse(&["--all-sites"]).unwrap();
         assert_eq!(all.targets(), Targets::new().with_all_sites(true));
+    }
+
+    #[test]
+    fn every_id_typed_is_searched_for_a_key() {
+        let args = parse(&["-s", "a,b", "-g", "qa", "--server", "eu", "--all-sites"]).unwrap();
+        assert_eq!(
+            args.typed(),
+            [
+                ("--site", "a"),
+                ("--site", "b"),
+                ("--group", "qa"),
+                ("--server", "eu")
+            ]
+            .map(|(name, id)| (name, id.into()))
+        );
     }
 
     /// A command with the plugin flags only.

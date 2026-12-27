@@ -1373,7 +1373,7 @@ apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --
                 [--allow-file-mods] RUN
 SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
-                         [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
+                         [--license <NAME>] [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
                         [--zip <FILE>]…
 ```
 
@@ -1435,7 +1435,7 @@ PLUGINS group): the zips', then the build's.
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
   <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>'][ build-timeout
-  <T>][ build-step-timeout <T>]` (a limit only when it is not the default,
+  <T>][ build-step-timeout <T>][ license '<name>']` (a limit only when it is not the default,
   `<T>` as in `2 h`, `90 min`, `3 s`; typed text
   quoted, a `'` inside written `'\''`, as for the zip's file), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
@@ -1498,6 +1498,41 @@ PLUGINS group): the zips', then the build's.
   checkout without the plugin: `invalid_input` when the build starts.
   Code on another remote: clone it and install with `--repo`
   ([recipe](git-refs.md#building-from-other-sources)).
+  **WP Rocket with its license (`--license <NAME>`, needs `<PLUGIN>`):** the
+  zip installed has the [stored license](../SKILL.md#apvm-license-subcmd)'s
+  email and key, from any source above; the cache never gets them. Before the
+  inventory or any site (`--dry-run` included), `invalid_input`: an unknown
+  name or an unusable license file; anything typed that contains a stored key
+  (plugin, reference, `--ver`, `--variants`, `--repo`, `--from-repo`, `--zip`
+  and site, group and server ids; never repeated); a plugin other than
+  `wp-rocket`; a temporary directory inside the cache. The output starts with
+  `Source   wp-rocket · develop (built after confirmation; cache used when
+  possible; license reseller)`, the summary has `License: reseller`, the run
+  log's `build:` line has ` license 'reseller'`; the key and email are nowhere.
+  The zip's SHA-256, from which the key could be guessed, is only in the message
+  of an `upload_corrupted`.
+  The zip is removed here and on the server at the end. After Ctrl-C or a kill
+  it can stay, key included, on both: in `apvm-deploy-*` in this machine's
+  temporary directory, only yours to read, until a build installed 24 h or more
+  later removes it (on Windows until you delete it); and on the server in
+  `<remote_tmp_dir>/apvm.XXXXXXXXXX`, only for the plugin files' owner to read,
+  until an install on that site 24 h or more later.
+  What WP Rocket then does with it:
+
+  | On the site | Result |
+  |---|---|
+  | `WP_ROCKET_KEY`, `WP_ROCKET_EMAIL` in `wp-config.php` | they win over the zip's |
+  | no license yet; WP Rocket is new there or changes version | checked on the first admin page, then saved; the file is deleted (not on multisite) |
+  | no license yet, same version (`--force`, often a PR's build) | **unlicensed** until WP Rocket's settings are saved (*Validate License*): no admin page checks the key |
+  | a license, new version, same email | the file is deleted and the **old key stays** |
+  | a license, new version, other email | the new license is taken over |
+  | a license, same version, same email | the zip's key is used at once, unchecked; the file stays, and the saved key is still the old one |
+  | a license, same version, other email | **unlicensed** until WP Rocket's settings are saved |
+
+  To switch licenses, or to have the key checked over the same version, use
+  `--if-installed reinstall`: it deletes WP Rocket's data, the old license
+  included. On a multisite only that of the site in the inventory: the other
+  sites keep their saved license, and the rows above hold for each.
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
   regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the

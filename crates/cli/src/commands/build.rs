@@ -178,17 +178,6 @@ pub struct BuildArgs {
     )]
     pub warm_cache: bool,
 
-    /// Put this stored WP Rocket license into the delivered zip (see `apvm
-    /// license`)
-    ///
-    /// Only for wp-rocket. The zip is named `…-licensed-<NAME>.zip` and holds
-    /// your key: do not share it. The build is cached without the license.
-    // On `BuildArgs`, not on the arguments `apvm wp install` shares: it would
-    // accept the option and ignore it. No value parser: clap would quote a
-    // refused value, which may be the key.
-    #[arg(long, value_name = "NAME")]
-    pub license: Option<String>,
-
     /// Stop the build when it takes longer than this in all, in seconds (at
     /// most 86400: 24 h)
     ///
@@ -476,6 +465,15 @@ pub struct SourceArgs {
     /// or `--from-repo`, never cached)
     #[arg(long)]
     pub no_cache: bool,
+
+    /// Put this stored WP Rocket license into the delivered zip (see `apvm
+    /// license`)
+    ///
+    /// Only for wp-rocket. The zip is named `…-licensed-<NAME>.zip` and holds
+    /// your key: do not share it. The build is cached without the license.
+    // No value parser: clap would quote a refused value, which may be the key.
+    #[arg(long, value_name = "NAME")]
+    pub license: Option<String>,
 }
 
 impl std::ops::Deref for BuildArgs {
@@ -530,6 +528,8 @@ impl SourceArgs {
             version,
             variants,
             no_cache: _,
+            // Not repeated unless it is a stored license's name.
+            license: _,
         } = self;
         let unknown_plugin = Some(plugin).filter(|plugin| registry.get(plugin).is_err());
         let plugin = unknown_plugin.map(|it| ("<PLUGIN>", it.into()));
@@ -541,6 +541,33 @@ impl SourceArgs {
             .chain(version)
             .chain(variants.map(|it| ("--variants", it.into())))
             .collect()
+    }
+
+    /// The license `--license` names, once it is known that nothing else typed
+    /// holds a stored key. Whether the plugin takes a license is the caller's
+    /// to check.
+    ///
+    /// # Arguments
+    ///
+    /// * `licenses` - The license file
+    /// * `typed` - All that was typed to the command, [`Self::typed`]'s included
+    ///
+    /// # Returns
+    ///
+    /// `None` without `--license`: the file is not read then.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`license::stored`], which repeat nothing typed.
+    pub(crate) fn stored_license(
+        &self,
+        licenses: &Path,
+        typed: &[Typed],
+    ) -> Result<Option<License>> {
+        let Some(name) = &self.license else {
+            return Ok(None);
+        };
+        license::stored(name, typed, licenses).map(Some)
     }
 
     /// Whether `--ver` is structurally ignored by `builder` — its version
@@ -686,6 +713,26 @@ impl BuildArgs {
         Ok((job, result))
     }
 
+    /// All that was typed and is shown or repeated in an error, but for what
+    /// [`SourceArgs::typed`] leaves out.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    pub fn typed(&self, registry: &ProjectRegistry) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            source,
+            output,
+            warm_cache: _,
+            timeout: _,
+            step_timeout: _,
+            origin,
+        } = self;
+        let output = vec![("[OUTPUT]", output.into())];
+        [source.typed(registry), origin.typed(), output].concat()
+    }
+
     /// The license `--license` names, once it is known that nothing else typed
     /// holds a stored key and that the plugin takes a license.
     ///
@@ -708,18 +755,13 @@ impl BuildArgs {
         registry: &ProjectRegistry,
         licenses: &Path,
     ) -> Result<Option<License>> {
-        let Some(name) = &self.license else {
-            return Ok(None);
-        };
-        let typed = [
-            self.source.typed(registry),
-            self.origin.typed(),
-            vec![("[OUTPUT]", self.output.clone().into())],
-        ]
-        .concat();
-        let license = license::stored(name, &typed, licenses)?;
-        registry.license_file(&self.plugin, &license)?;
-        Ok(Some(license))
+        let license = self
+            .source
+            .stored_license(licenses, &self.typed(registry))?;
+        if let Some(license) = &license {
+            registry.license_file(&self.plugin, license)?;
+        }
+        Ok(license)
     }
 
     /// Show what is about to be done: first the arguments the plugin or
@@ -1460,10 +1502,10 @@ mod tests {
                 version: None,
                 variants: None,
                 no_cache: false,
+                license: None,
             },
             output: PathBuf::from("."),
             warm_cache: false,
-            license: None,
             timeout: 3600,
             step_timeout: 1800,
             origin: OriginArgs {
@@ -2088,6 +2130,10 @@ mod tests {
             more(&["--from-repo", "o/r", "--no-cache", "--trust-fork"]),
             as_typed(&[("--from-repo", "o/r")])
         );
+        let all = parse_build(&["out", "--repo", "x"]).expect("valid");
+        let all = all.typed(&registry).into_iter().map(|(name, _)| name);
+        let all: Vec<_> = all.skip(first.len() - 1).collect();
+        assert_eq!(all, ["<GIT_REF>", "--repo", "[OUTPUT]"]);
         // Only a plugin nobody knows can be a key.
         let mut args = build_args("develop").source;
         args.plugin = "wp-rocket".into();

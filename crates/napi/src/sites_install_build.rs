@@ -212,7 +212,9 @@ pub struct JsInstallBuildOptions {
     /// `process.exit()` or a kill during it leaves the zip in a private
     /// `apvm-deploy-*` folder of the temporary directory: a later
     /// `installBuild()` or `apvm wp install` of a build removes it after 24
-    /// hours; on Windows, delete it by hand.
+    /// hours; on Windows, delete it by hand. During an upload or install it can
+    /// stay on the server too, private to the plugin files' owner, until an
+    /// install there a day later.
     pub license: Option<Either<String, Null>>,
     /// The longest time for the whole build, in **milliseconds**, as
     /// `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);

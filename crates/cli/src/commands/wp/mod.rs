@@ -38,10 +38,12 @@ pub mod uninstall;
 
 use std::path::Path;
 
+use apvm_core::projects::ProjectRegistry;
 use clap::{Args, Subcommand};
 
 use super::inventory::Failure;
-pub use install::build::{BuildContext, Connect};
+use super::license::Typed;
+pub use install::build::{BuildContext, CacheDir, Connect};
 pub use list::Context;
 
 /// Arguments for `apvm wp`.
@@ -130,6 +132,19 @@ impl WpArgs {
     /// instance (`wp install <PLUGIN> <GIT_REF>`).
     pub fn builds(&self) -> bool {
         matches!(&self.action, WpAction::Install(args) if args.builds())
+    }
+
+    /// What was typed to `wp install`, the only command here that has the
+    /// option `--license` ([`install::InstallArgs::typed`]); nothing for the others.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    pub fn typed(&self, registry: &ProjectRegistry) -> Vec<Typed> {
+        match &self.action {
+            WpAction::Install(args) => args.typed(registry),
+            _ => Vec::new(),
+        }
     }
 
     /// `failure`, which stopped the command before it started, as the

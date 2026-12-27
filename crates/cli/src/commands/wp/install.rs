@@ -7,6 +7,7 @@
 //!                 [--allow-file-mods] RUN
 //! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
 //!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
+//!                          [--license <NAME>]
 //!                          [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
 //!                         [--zip <FILE>]…
 //! ```
@@ -24,7 +25,9 @@
 //! else. `--from-repo` builds from another GitHub repository (never
 //! cached); a release reference is refused before any site
 //! (`invalid_input`). A zip of a slug the build installs too is refused
-//! before any site.
+//! before any site. `--license` puts a stored license into the built zip: it
+//! is looked up first of all, as what else was typed may be its key
+//! ([`InstallArgs::license`]); its name is shown and logged, never its key.
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
@@ -49,7 +52,7 @@
 use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildLimits, BuildPackageRequest, LocalSource};
+use apvm_core::{BuildLimits, BuildPackageRequest, License, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
@@ -61,6 +64,7 @@ use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
 use crate::commands::build::{OriginArgs, SourceArgs, build_limits, limit_parser, local};
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
+use crate::commands::license::Typed;
 
 pub mod build;
 pub mod json;
@@ -109,6 +113,7 @@ impl From<Policy> for IfInstalled {
     mut_arg("pkg_version", |arg| arg.requires("plugin").value_name("VERSION")),
     mut_arg("variants", |arg| arg.requires("plugin").help(VARIANTS_HELP).long_help(None)),
     mut_arg("no_cache", |arg| arg.requires("plugin")),
+    mut_arg("license", |arg| arg.requires("plugin").help(LICENSE_HELP).long_help(LICENSE_LONG_HELP)),
     mut_arg("trust_fork", |arg| arg.requires("plugin").help(TRUST_FORK_HELP).long_help(TRUST_FORK_LONG_HELP)),
     mut_arg("repo", |arg| arg.requires("plugin").help(REPO_HELP).long_help(REPO_LONG_HELP)),
     mut_arg("from_repo", |arg| arg.requires("plugin").help(FROM_REPO_HELP).long_help(FROM_REPO_LONG_HELP)),
@@ -202,6 +207,24 @@ fn plugin_name(value: &str) -> Result<String, String> {
     }
     Ok(value.to_string())
 }
+
+/// `--license`'s help in `wp install` (`apvm build`'s is about the zip it
+/// delivers).
+const LICENSE_HELP: &str = "With <PLUGIN>: put this stored WP Rocket license into the zip \
+     installed (see `apvm license`)";
+
+/// `--license`'s long help in `wp install`.
+const LICENSE_LONG_HELP: &str = "With <PLUGIN>: put this stored WP Rocket license into the zip \
+     installed (see `apvm license`)\n\n\
+     Only for wp-rocket. The license is looked up before any site is reached; the zip is built \
+     once the plan is confirmed. The build is cached without the license, and the zip with the \
+     key is removed from this machine and from the server's temporary folder at the end of the \
+     run. After Ctrl-C or a kill it can stay on either, private to its owner, until an install \
+     a day later removes it (on Windows, delete it here yourself).\n\n\
+     On the site, WP_ROCKET_KEY and WP_ROCKET_EMAIL in wp-config.php win over it. Over the same \
+     version WP Rocket does not check the key: a site without a license stays unlicensed until \
+     WP Rocket's settings are saved. A site that already has a license may keep it. To avoid \
+     both, install with --if-installed reinstall, which deletes WP Rocket's data.";
 
 /// `--trust-fork`'s help in `wp install` (`apvm build`'s does not say
 /// that `-y` never approves; "local clone" is `--repo`'s, "another
@@ -298,7 +321,9 @@ impl InstallArgs {
     ///
     /// # Errors
     ///
-    /// A `--repo` that is no usable repository (`invalid_input`), a
+    /// An unusable `--license`, or a value that holds a stored key beside it
+    /// (`invalid_input`), a `--repo` that is no usable repository
+    /// (`invalid_input`), a
     /// refused zip (`package_invalid`) or build declaration (the variant
     /// rules), exit 1, nothing reached; a failed build (`build_failed`,
     /// nothing changed) or a refused one (`not_approved`: code not
@@ -319,9 +344,11 @@ impl InstallArgs {
         lifecycle::execute_or_refuse_with(job, self.run.json, context, control_dir).await
     }
 
-    /// Everything the run needs before any site is reached: `--repo`
-    /// opened (once: its root goes to the build and to the run log), the
-    /// packager, then the job and its notes ([`Self::prepare`]).
+    /// Everything the run needs before any site is reached: the license
+    /// ([`Self::license`]; first, as all errors after it may repeat what was
+    /// typed), `--repo` opened (once: its root goes to the build and to the
+    /// run log), the packager, then the job and its notes
+    /// ([`Self::prepare`]).
     ///
     /// # Arguments
     ///
@@ -331,20 +358,91 @@ impl InstallArgs {
     ///
     /// # Errors
     ///
-    /// [`Self::local_source`]'s, [`Self::packager`]'s, [`Self::prepare`]'s.
+    /// [`Self::license`]'s, [`Self::local_source`]'s, [`Self::packager`]'s,
+    /// [`Self::prepare`]'s.
     async fn prepared(
         &self,
         context: &Context<'_>,
         registry: &ProjectRegistry,
         build: Option<BuildContext>,
     ) -> Result<(Job<'static>, RunNotes, Option<ApvmPackager>), Failure> {
+        let license = self.license(registry, build.as_ref())?;
         let local = self.local_source().await?;
-        let build = self.packager(build, local)?;
+        let build = self.packager(build, local, license)?;
         let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
         let mut terminal = Terminal::new();
         let console = &mut terminal.console();
         let (job, notes) = self.prepare(context, registry, shown, console).await?;
         Ok((job, notes, build.map(|(_, packager)| packager)))
+    }
+
+    /// The license to put into the build (`--license`), once it is known that
+    /// nothing typed holds a stored key and that the build can take it
+    /// ([`BuildPackageRequest::check_license`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - apvm's projects
+    /// * `build` - The license file and the cache directory
+    ///
+    /// # Returns
+    ///
+    /// `None` without `--license`: neither file is read then.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SourceArgs::stored_license`] (nothing typed is repeated)
+    /// and of the check; the config file's.
+    fn license(
+        &self,
+        registry: &ProjectRegistry,
+        build: Option<&BuildContext>,
+    ) -> Result<Option<License>, Failure> {
+        let (Some(source), Some(build)) = (&self.build, build) else {
+            return Ok(None);
+        };
+        let license = source.stored_license(&build.licenses, &self.typed(registry))?;
+        let Some(license) = license else {
+            return Ok(None);
+        };
+        let request = build::build_request(source).license(Some(license.clone()));
+        request.check_license(registry, &(build.cache_dir)()?)?;
+        Ok(Some(license))
+    }
+
+    /// All that was typed and is shown, logged or repeated in an error, but
+    /// for what [`SourceArgs::typed`] leaves out.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    pub fn typed(&self, registry: &ProjectRegistry) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            targets,
+            build,
+            origin,
+            build_timeout: _,
+            build_step_timeout: _,
+            zips,
+            if_installed: _,
+            force: _,
+            activate: _,
+            network: _,
+            keep_siblings: _,
+            no_health_check: _,
+            file_mods: _,
+            run: _,
+        } = self;
+        let build = build.as_ref().map(|source| source.typed(registry));
+        let zips = zips.iter().map(|zip| ("--zip", zip.into())).collect();
+        [
+            build.unwrap_or_default(),
+            targets.typed(),
+            origin.typed(),
+            zips,
+        ]
+        .concat()
     }
 
     /// The build's local clone (`--repo`, its absolute root; a relative
@@ -377,6 +475,7 @@ impl InstallArgs {
     ///
     /// * `build` - What the caller made for [`Self::builds`]
     /// * `local` - The opened `--repo` ([`Self::local_source`])
+    /// * `license` - The license ([`Self::license`])
     ///
     /// # Errors
     ///
@@ -385,6 +484,7 @@ impl InstallArgs {
         &self,
         build: Option<BuildContext>,
         local: Option<LocalSource>,
+        license: Option<License>,
     ) -> Result<Option<(&SourceArgs, ApvmPackager)>, Failure> {
         let Some(source) = &self.build else {
             return Ok(None);
@@ -396,7 +496,8 @@ impl InstallArgs {
             }));
         };
         let packager = ApvmPackager::new(build, source, &self.origin, self.run.json);
-        Ok(Some((source, packager.local(local).limits(self.limits()))))
+        let packager = packager.local(local).limits(self.limits()).license(license);
+        Ok(Some((source, packager)))
     }
 
     /// Inspect the zips and declare the build (both refused before any

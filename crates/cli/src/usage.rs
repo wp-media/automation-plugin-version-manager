@@ -24,8 +24,12 @@ use crate::commands::{
 /// The exit status of refused arguments, clap's own.
 const REFUSED: u8 = 2;
 
-/// What starts an option, and what text editors turn `--` into.
-const DASHES: [&str; 3] = ["-", "–", "—"];
+/// The option whose value may be a key typed by mistake.
+const LICENSE_OPTION: &str = "--license";
+
+/// What starts an option, and what text editors turn `--` into
+/// (U+2010 to U+2015, the minus sign U+2212).
+const DASHES: [&str; 8] = ["-", "‐", "‑", "‒", "–", "—", "―", "−"];
 
 /// What stands for a refused value that is not repeated.
 const LEFT_OUT: &str = "…";
@@ -159,7 +163,7 @@ fn quotes_no_value(error: &clap::Error) -> bool {
         |kind, text: &str| matches!(error.get(kind), Some(ContextValue::String(it)) if it == text);
     match error.kind() {
         ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict => true,
-        ErrorKind::UnknownArgument => is(ContextKind::InvalidArg, "--license"),
+        ErrorKind::UnknownArgument => is(ContextKind::InvalidArg, LICENSE_OPTION),
         _ => false,
     }
 }
@@ -304,6 +308,38 @@ pub fn json_with_quiet(mut apvm: Command, args: &[OsString]) -> clap::Error {
     error.insert(
         ContextKind::InvalidArg,
         ContextValue::String("--json".into()),
+    );
+    // Its text has the usage already; `guidance` reads it from here.
+    error.insert(
+        ContextKind::Usage,
+        ContextValue::StyledStr(command.render_usage()),
+    );
+    error
+}
+
+/// The refusal of a value that looks like the option `--license`
+/// ([`is_license_option`]) in a command clap accepted. With an argument left
+/// out, a pasted `–license` and the key after it pass for two others, which are
+/// shown: `build wp-rocket –license KEY`, `wp install -s –license KEY develop`.
+/// Quotes nothing typed.
+///
+/// # Arguments
+///
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+pub fn license_as_a_value(mut apvm: Command, args: &[OsString]) -> clap::Error {
+    // Gives each command its full name, for the error's usage line.
+    apvm.build();
+    let (_, command) = command_at(&apvm, args);
+    let mut command = command.clone();
+    let mut error = command.error(
+        ErrorKind::UnknownArgument,
+        "a value starts with a dash and 'license': the option is '--license <NAME>', with two \
+         plain hyphens and before any '--'",
+    );
+    error.insert(
+        ContextKind::InvalidArg,
+        ContextValue::String(LICENSE_OPTION.into()),
     );
     // Its text has the usage already; `guidance` reads it from here.
     error.insert(
@@ -468,10 +504,22 @@ fn names_license(arg: &OsStr) -> bool {
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_license_option(arg: &OsStr) -> bool {
-    words_of(arg).any(|word| {
-        let name = without_dashes(word);
-        name.len() < word.len() && starts_with_license(name)
-    })
+    words_of(arg).any(is_option_word)
+}
+
+/// Whether `value` starts with what [`names_license_option`] looks for.
+///
+/// # Arguments
+///
+/// * `value` - A value clap took, compared as bytes: it may not be text
+pub fn is_license_option(value: &OsStr) -> bool {
+    is_option_word(value.as_encoded_bytes().trim_ascii_start())
+}
+
+/// Whether `word` starts with a dash or more, then `license` or `licence`.
+fn is_option_word(word: &[u8]) -> bool {
+    let name = without_dashes(word);
+    name.len() < word.len() && starts_with_license(name)
 }
 
 /// Whether `word` starts with `license`, in any case, or `licence`.
@@ -504,6 +552,7 @@ fn starts_with(word: &[u8], start: &[u8]) -> bool {
     word.get(..start.len())
         .is_some_and(|word| word.eq_ignore_ascii_case(start))
 }
+
 /// What is wrong: clap's text without its `error: ` label and the
 /// [`guidance`] at its end.
 ///
@@ -1088,8 +1137,12 @@ mod tests {
             "build a b c -licence SECRETx",
             "build a b c SECRETx —LICENSE reseller",
             "build a b license SECRETx",
+            "build a b --from-repo –license/SECRETx",
             "wp install a b --license=SECRETx",
             "wp install a b --license SECRETx",
+            "wp install -s a b c SECRETx --license reseller",
+            "wp install -s a b c –license SECRETx",
+            "wp install -s a b c license SECRETx",
             "wp run -s SECRETx plugin install x --license=SECRETx",
         ] {
             let (text, document) = everything_told(&words(line));
@@ -1123,8 +1176,12 @@ mod tests {
                 "a value is required for '--license <NAME>'",
             ),
             (
-                "wp install a b --license x",
+                "wp status a --license x",
                 "unexpected argument '--license' found",
+            ),
+            (
+                "wp install -s a --zip b --license x",
+                "required arguments were not provided:\n  <PLUGIN>",
             ),
             ("build a b --licence x", "'--license'"),
         ] {
@@ -1181,6 +1238,81 @@ mod tests {
     }
 
     #[test]
+    fn the_license_option_taken_for_a_value_is_refused() {
+        let message = "a value starts with a dash and 'license': the option is \
+                       '--license <NAME>', with two plain hyphens and before any '--'";
+        for (line, usage) in [
+            ("build wp-rocket –license SECRETx", "Usage: apvm build "),
+            ("build —license SECRETx", "Usage: apvm build "),
+            ("build a b –license=SECRETx", "Usage: apvm build "),
+            ("build a b -- -Licence=SECRETx", "Usage: apvm build "),
+            ("build a -- --license SECRETx", "Usage: apvm build "),
+            (
+                "wp install -s a b –license=SECRETx",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a –license SECRETx",
+                "Usage: apvm wp install ",
+            ),
+            // As another option's value.
+            ("build a b --ver –license=SECRETx", "Usage: apvm build "),
+            ("build a b -v–license SECRETx", "Usage: apvm build "),
+            (
+                "build a b --variants x,–license SECRETx",
+                "Usage: apvm build ",
+            ),
+            ("build a b --repo –license SECRETx", "Usage: apvm build "),
+            (
+                "wp install -s –license SECRETx develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a,–license=SECRETx wp-rocket develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -g –license SECRETx develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install --server –license SECRETx develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a --zip –license=SECRETx",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a wp-rocket b --ver –license=SECRETx",
+                "Usage: apvm wp install ",
+            ),
+        ] {
+            let (text, document) = everything_told(&words(line));
+            assert!(
+                text.starts_with(&format!("error: {message}\n")),
+                "{line}: {text}"
+            );
+            assert!(text.contains(usage), "{line}: {text}");
+            assert!(!format!("{text}{document}").contains("SECRETx"), "{line}");
+            let document: Value = serde_json::from_str(&document).expect("one document");
+            assert_eq!(document["error"]["message"], message, "{line}");
+            assert_eq!(document["error"]["problems"][0]["location"], "--license");
+        }
+        // Not at the start, or of a command without the option.
+        for line in [
+            "build a license-x ./–license",
+            "build a feature–license",
+            "build a branch:–license --repo ./–license --ver 1–license",
+            "wp install -s a --zip ./–license.zip",
+            "info –license",
+            "wp install -s a b x-license",
+        ] {
+            assert!(parse(&words(line)).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
     fn what_wp_run_passes_on_is_not_the_license_option() {
         let passed_on = "-- plugin install x --license=1";
         let (text, _) = everything_told(&words(&format!("wp run -s q --timeout 0 {passed_on}")));
@@ -1202,6 +1334,11 @@ mod tests {
             "–license",
             "—licence=x",
             "–-—license",
+            "‐license",
+            "‑license",
+            "‒license",
+            "―license",
+            "−−license",
         ] {
             assert!(names_license_option(OsStr::new(arg)), "{arg}");
         }

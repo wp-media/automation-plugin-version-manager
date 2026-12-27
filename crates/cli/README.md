@@ -41,10 +41,10 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
-`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`,
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--license`, `--trust-fork`, `--repo`,
 `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default). `--timeout` and `--step-timeout` are
-`--build-timeout` and `--build-step-timeout` there; `--license` is only of `build`.
+`--build-timeout` and `--build-step-timeout` there.
 
 ### Arguments
 
@@ -315,7 +315,10 @@ nor are refused arguments next to `--license`: they may be the key. Any other va
 that contains the key of a stored license (plugin, reference, output, `--ver`,
 `--variants`, `--repo`, `--from-repo`; any case) is refused too, unrepeated: it would
 show in the output, file names and the cache. If a branch or a folder contains it by
-chance, use the commit or pull request, or another folder.
+chance, use the commit or pull request, or another folder. A pasted `–license` (one
+long dash) that was taken for any value is refused unrepeated (exit 2; a path:
+`./–license`). Otherwise, without `--license`, apvm can't know a key and shows it like
+any text.
 
 - **The zip holds the key**, so whoever has it has the license. It is `0600` on
   Linux and macOS.
@@ -327,14 +330,17 @@ chance, use the commit or pull request, or another folder.
   unpacked or committed, it is packed, key included. Better deliver elsewhere.
 - **On a site**, `WP_ROCKET_KEY` and `WP_ROCKET_EMAIL` in `wp-config.php` win over the
   file. On the first admin page after an install or a version change, WP Rocket checks
-  the key and deletes the file (not on multisite; reinstalling the same version does
-  not trigger it).
-- **A site that already has a license** may not take over the new one. A new version
-  with the same email: the old key stays. The same version with another email:
-  unlicensed until WP Rocket's settings are saved.
-- **To install it:** `apvm wp install` cannot add a license yet; pass the built zip with
-  `--zip`. The run log then has the zip's SHA-256: with the email and the same
-  build, someone could guess the key from it.
+  the key and deletes the file (not on multisite).
+- **Over the same version** (`--force`, often a PR's build) WP Rocket checks nothing: a
+  site without a license stays unlicensed until WP Rocket's settings are saved, and so
+  does one with a license of another email. With the same email, the new key is used at
+  once, and the file stays.
+- **A new version** on a site that has a license with the same email: the old key stays.
+- **To start afresh**, install with `--if-installed reinstall`: it deletes WP Rocket's
+  data, the old license included (on a multisite, only that of the site named).
+- **To install it:** `apvm wp install -s shop wp-rocket pr:12 --license reseller`
+  ([details](#wp-command)). Better than `--zip` with the built zip: that run log has the
+  zip's SHA-256, and with the email and the same build, someone could guess the key from it.
 
 ### Special Keyword Refs
 
@@ -547,7 +553,7 @@ APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 
 ## License Command
 
-Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). `apvm build wp-rocket … --license <NAME>` [puts one into the zip](#license-in-the-zip); `apvm wp install` and the Node.js bindings cannot yet.
+Stores WP Rocket licenses in one private file, `~/.apvm/licenses.json` (or `APVM_LICENSES`). `apvm build wp-rocket … --license <NAME>` [puts one into the zip](#license-in-the-zip), `apvm wp install … --license <NAME>` into the plugin it installs; Node.js takes [`license`](../napi/README.md#licenses).
 
 ```sh
 # Asks for the key without showing it (and for the email without --email)
@@ -763,6 +769,7 @@ apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 1
 apvm wp install -s shop wp-rocket pr:9172 --trust-fork -y          # a fork PR, unasked (scripts, CI)
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket       # a local clone (never cached)
 apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repository (never cached)
+apvm wp install -s shop wp-rocket pr:12 --license reseller --activate   # with a stored license
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -775,7 +782,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing; not with `--json`) |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--license <NAME>`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -933,10 +940,22 @@ shown as `Source   wp-rocket · pr:3 (repo: <owner/repo>; built after
 confirmation; not cached)`; another owner's repository asks as a fork PR does
 (`not_approved` when refused); not found is `invalid_input`; the run log's
 `build:` line has ` repo '<owner/repo>'`;
+`--license <NAME>` (needs `<PLUGIN>`, only `wp-rocket`) puts a stored license
+into the zip installed, as [`apvm build --license`](#license-in-the-zip) does
+(read there when WP Rocket takes it over): looked up
+before any site (`--dry-run` included), refusals are `invalid_input` and never
+repeat a stored key, also one typed as a site, group or server id or in a `--zip`
+path (without `--license`, see the limit there);
+the `Source` line ends `; license <name>)`, the run log's `build:` line has
+` license '<name>'`;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;
-a temp dir left by Ctrl-C is removed by a later build once a day old. A
+a temp dir left by Ctrl-C (`apvm-deploy-*`, readable only by you; with
+`--license` its zip holds the key) is removed by a later build once a day old,
+on Windows only by you; during an upload or install the zip can stay on the
+server too (`apvm.*` in the site's `--tmp-dir`, readable only by the plugin
+files' owner), until an install there a day later. A
 bare `N`/`#N` shows as `PR #N or branch N`. A run that fails before its
 report ends its log with `failed: <code>: <message>` and prints `Log:
 <path>`. If binding the built packages adds a confirmation reason (`network_restore`, `network_switch`), it asks again

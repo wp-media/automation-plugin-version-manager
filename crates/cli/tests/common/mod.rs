@@ -23,6 +23,7 @@
 // Each integration-test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
+pub mod key;
 pub mod rocket;
 pub mod shell;
 pub mod terminal;

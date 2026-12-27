@@ -19,7 +19,10 @@
 //!   `GH_TOKEN`, as the repository is private): the dry run builds
 //!   nothing; applied, the release is downloaded once, shown like `apvm
 //!   build` shows it, installed and activated on both sites; a second run
-//!   with `--if-installed skip` builds nothing.
+//!   with `--if-installed skip` builds nothing;
+//! - `apvm wp install wp-rocket … --license reseller`: a stand-in for WP
+//!   Rocket ([`common::rocket`], no network) is active on both sites with the
+//!   license's constants, and no output has the key.
 //!
 //! Gated like `cli_wp_e2e.rs` (`APVM_E2E_SITES=1`, `eval "$(tests/e2e/
 //! sites/harness.sh env)"`). The test resets both sites with
@@ -33,7 +36,8 @@ mod harness;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use common::{assert_exit, stderr, stdout};
+use common::key::{self, KEY, assert_no_key};
+use common::{assert_exit, rocket, stderr, stdout};
 use harness::{Harness, Lab, json};
 use serde_json::Value;
 use zip::ZipWriter;
@@ -375,4 +379,44 @@ fn a_release_build_installs_and_activates_on_both_sites() {
         2,
         "{text}"
     );
+}
+
+#[test]
+fn a_licensed_build_gives_both_sites_the_license() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _sites = sites_lock();
+    harness.reset(&SITES);
+    let _reset = Reset;
+    let lab = Lab::new(&harness, true);
+    rocket::add_repository(&lab.sandbox);
+    let path = rocket::path(&lab.sandbox);
+    if !rocket::has_tools(&path, &["rsync", "zip"]) {
+        return;
+    }
+    key::store(&lab.sandbox);
+    let args = ["wp", "install", "-g", "qa", "wp-rocket", "branch:develop"];
+    let more = ["--ver", "3.23.5", "--license", "reseller", "--activate"];
+    let env = [("PATH", std::ffi::OsStr::new(&path))];
+    let out = lab.sandbox.run_with_env(&[&args[..], &more].concat(), &env);
+    assert_no_key(&format!("{}{}", stdout(&out), stderr(&out)));
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(text.contains("  License: reseller\n"), "{text}");
+    assert_eq!(text.matches("done  installed ").count(), 2, "{text}");
+
+    for site in SITES {
+        assert_eq!(status(&harness, site, "wp-rocket"), "active", "{site}");
+        // As WordPress reads it: with its plugins loaded, unlike `wp`.
+        let (owner, path) = site_of(site);
+        let read = "echo WP_ROCKET_EMAIL, \" \", strlen( WP_ROCKET_KEY );";
+        let out = harness.root(&format!(
+            "cd / && runuser -u {owner} -- env HOME=/tmp/apvm-e2e-wp-{owner} \
+             wp --path={path} --url=http://{site}.test eval '{read}'"
+        ));
+        let expected = format!("qa@example.test {}", KEY.len());
+        assert_eq!(stdout(&out).trim(), expected, "{site}: {}", stderr(&out));
+    }
+    assert_eq!(staging_dirs(&harness), "", "staging removed");
 }

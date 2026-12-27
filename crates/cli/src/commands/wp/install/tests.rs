@@ -4,7 +4,9 @@
 //! listed (variant, version, warnings, escaping; `--json` keeps stdout
 //! clean).
 
+use std::cell::Cell;
 use std::io::Write;
+use std::rc::Rc;
 use std::time::Duration;
 
 use apvm_sites::Targets;
@@ -74,6 +76,21 @@ fn alpha(dir: &Path) -> PathBuf {
 /// The inspected zips at `paths`.
 fn inspected(paths: &[PathBuf]) -> Vec<PluginPackage> {
     block_on(staging::inspect_all(paths, &hints())).expect("inspected")
+}
+
+/// A build context whose instance is never made: `made` records a try.
+fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
+    let made = Rc::clone(made);
+    BuildContext {
+        licenses: PathBuf::from("no licenses"),
+        // Read only for a license.
+        cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
+        connect: Box::new(move || {
+            made.set(true);
+            Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
+        }),
+        verbose: false,
+    }
 }
 
 #[test]
@@ -764,6 +781,7 @@ fn trust_forks_help_in_install_names_plugin_and_that_yes_never_approves() {
 }
 
 mod from_repo;
+mod license;
 mod local;
 
 /// A builder of plugin `embedded`, whose version comes only from its
