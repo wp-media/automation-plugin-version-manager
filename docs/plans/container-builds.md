@@ -1,0 +1,558 @@
+# Building in a container (Docker, Podman, OrbStack, …)
+
+Status: **planned** for **3.10.0**; third version, after the second audit; P1.1–P1.3 are being built. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Two follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md).
+
+## TL;DR
+
+- **`apvm build wp-rocket pr:12 --container`** runs the plugin's build commands in a throwaway container. `apvm config set container true` makes it the default; `--no-container` builds on the system once. `wp install` of a build and Node.js can do the same.
+- **Each plugin is built with its own lowest PHP**, read from its `Requires PHP` header at the commit that is built.
+- **Only the build commands run in there.** GitHub, git, the token, licenses, the trust question, the cache and the delivery stay on the host. Nothing of the host is mounted: sources go in and zips come out through the engine's own pipes.
+- **What a malicious npm/composer script can do:** it cannot read your files, keys or token. It can reach the internet, your local network and services on this machine: a firewall is the follow-up plan. The question about untrusted code stays.
+- **One small image, made on first use** from text inside apvm, in about 15 s. Before that apvm tells the cost: about 90 MB to download, 470 MB of disk while it is made, 210 MB kept. No compose, no volumes, no build cache left behind.
+- **A cached build never touches the engine.** Container builds have their own mark in the cache key; nothing else of the cache changes.
+- **apvm recommends the container** where it helps: before it builds code of others, and when the system's PHP is not the plugin's lowest one (a warning, never a stop).
+- **The container dies with apvm** (Ctrl-C, `kill -9`, `process.exit()`, time limits).
+- **BackWPup** needs three private libraries: the host fetches them with your token and copies them in. The token never goes in (P7.1, P7.2).
+
+## 1. Facts behind the decisions
+
+"Lab" = the machine of §8. Each row was run, unless a source is named. Gaps in the numbers of facts, errors and decisions are points that are gone (F26–F29: the firewall plan).
+
+| # | Fact | How checked |
+|---|---|---|
+| F1 | **The PHP version changes the zip.** WP Rocket has no `composer.lock`. Built with 8.4 it ships `symfony/css-selector` 7.4 and refuses to run below PHP 8.2 (`platform_check.php`); with 7.4 it ships 5.4 and runs from 7.4 on. The plugin's header says 7.4 in both | lab, develop `540f247` |
+| F2 | **Same PHP version, same result as on the host.** WP Rocket, 8.3.38 on both sides: every file identical. Imagify: identical but for the autoloader's class name (F4 edits `composer.json`) | `diff -r` of the unpacked zips, first version's image |
+| F3 | Today all three plugins happen to declare the same lowest PHP: `Requires PHP: 7.4`. Each header may change on its own | their repositories; BackWPup: the published plugin |
+| F4 | **Imagify cannot be built with its own lowest PHP as it is:** `require-dev` has `roave/security-advisories: dev-master`, which conflicts with every PHP that is not the newest patch; `--no-dev` does not help. After `composer remove --dev --no-update roave/security-advisories` it builds with 7.4, 8.0, 8.3, 8.5. `composer.json` is not in the zip | lab |
+| F5 | That package only blocks versions with known holes. Composer 2.11 does so itself (`policy.advisories.block`, default `true`) | getcomposer.org/doc/06-config.md |
+| F6 | **BackWPup needs the packages `inpsyde/backwpup-archiver` (0.6.1), `inpsyde/backwpup-restore-shared` (0.20.13), `inpsyde/backwpup-shared` (dev-master)** from the private repositories `wp-media/backwpup-{archiver,restore-shared,shared}`: tags and a branch name. Its own repository forbids GitHub forks and has none, so untrusted BackWPup code comes only with `--repo` or `--from-repo` | `installed.json` of the published plugin; GitHub (`allow_forking: false`, read by the supervisor) |
+| F7 | Private packages build without credentials from a bare repository inside the container: git `url.<file>.insteadOf` plus Composer's `preferred-install: source` for `inpsyde/backwpup-*`; by branch, range, exact tag, and with a lock file. **With the default branch and tags only**, `dev-master` and tags work; another branch gives Composer's `could not be resolved`. With `--prefer-dist` it fails. Without history (`--depth=1`) it fails too: Composer clones with `--reference`, which refuses a shallow repository | lab, stand-in library, `priv2.sh`, `priv3.sh` |
+| F8 | Image contents: Alpine 3.23, Node 24.24, npm, git, bash, curl, rsync, zip, unzip, Composer 2.11.4; PHP on top. All of 7.4 and 8.0–8.5 can be made | lab |
+| F9 | Rejected bases: `php:7.4-cli` 626 MB, `node:24-alpine` 238 MB, `composer:2` 311 MB; Node copied from `node:24-alpine` instead of `apk`: 293 MB | lab, `docker images` |
+| F11 | Build times, container (nothing cached) against host (warm caches): WP Rocket 14–16 s / 15 s; Imagify 23–45 s / 20 s, once 64 s. Starting, copying in and out, removing: 1–2 s | lab |
+| F12 | Imagify's peak: 1.6 GB memory, 866 MB in the work folder, 54 processes | lab, cgroup |
+| F13 | **The container ends with its client:** 70–320 ms after `kill -9` of the client; also when stdin closes, at the deadline, at Ctrl-C. No container and no volume left, while a script ignored signals. Docker rootful and rootless, Podman rootless | lab |
+| F14 | **A container reaches much of the host's network:** the host's `0.0.0.0` ports, other containers, the LAN, on OrbStack even `127.0.0.1` services through `host.docker.internal` | lab |
+| F15 | A step (user 1000) has no capability, `NoNewPrivs`, seccomp, no write outside `/work` and `/tmp`; it can neither signal process 1 nor read its environment or open its stdin, because process 1 is root without capabilities. As the same user it could | lab, both engines |
+| F16 | `/run/systemd/container` is `lxc` on an OrbStack machine, and its root's mount source has `/containers/` in it: neither may count as "in a container". `/.dockerenv` (Docker), `/run/.containerenv` (Podman) are right; BuildKit's `RUN` has neither, but `/etc/hosts` mounted from `…/executor/`. A WSL distribution imported from a container's export has `/.dockerenv` | lab |
+| F19 | `--rm` also removes anonymous volumes. **`podman rm -f` does not: it needs `-v`** | docs; lab |
+| F20 | Without `umask 022` files made in a step were `0666`/`0777` on rootless Docker, which `zip` records | lab |
+| F21 | The CLI and the npm package share `~/.apvm/cache` in different versions; the store refuses a newer schema | `storage/src/db/mod.rs` |
+| F22 | The store's version charset has `+`; its limit is 64 characters. A version it refuses is a lookup miss and a "not cached" warning, never an error | `validate_version` in `storage/src/paths.rs`; `fast_path_lookup_and_copy`, `answer` in `turn.rs` |
+| F23 | `config.json`: an older apvm ignores an unknown key, and drops it at its next `config set` | `RawConfigFile` in `config/src/config.rs` |
+| F24 | `apvm_process::output` keeps all a command prints in memory | `process/src/lib.rs` |
+| F30 | **Images made with `run` + `exec` + `commit` leave no build cache.** With `docker build` (BuildKit) 854 MB stayed after the images were removed (audit) | lab |
+| F31 | **Disk, `du` of the engine's data folder, rootless Docker 29** (containerd store: keeps each layer compressed and unpacked), MiB: empty 10; base + PHP 7.4 200; after one and after ten builds 200; another apvm's image beside it 376, old one removed 200; after `container clean` 10. Podman (no compressed copy): 138 | lab; `disk.sh` and `upd.sh` with the 3 MiB larger image of the second version |
+| F32 | **Cost of making**, MB (10⁶) to download / MiB peak / MiB kept, largest of all runs: base 55 / 263 / 156; PHP 7.4 33 / 267 / 34, 8.0 35 / 262 / 33, 8.1 40 / 276 / 43, 8.2 41 / 339 / 47, 8.3 42 / 341 / 46, 8.4 46 / 371 / 50, 8.5 49 / 444 / 59. arm64 all; amd64 by emulation base, 7.4, 8.2, 8.4, 8.5: 1–4 MiB more kept per PHP, peaks up to 40 MiB higher (sampled every 0.3 s, they differ as much between two runs). Base 8–12 s, PHP 4–14 s | lab, `size.sh`; peaks of the second version's runs included |
+| F33 | Two processes that make the same image at once both succeed; the loser's image stays untagged until `image prune -f --filter label=dev.apvm.image=<hash>` | lab |
+| F34 | Removing `alpine@sha256:…` in Docker also removes a tag `alpine:3.23` of the same image. `.RepoTags` of an image pulled by digest is `["…/alpine@sha256:…"]` on Docker 29 and `[]` on Podman. The rule of §3.3 kept the user's tagged image and removed the rest | lab, `race.sh`, both engines |
+| F35 | `docker commit` and `podman commit` write the container's environment into the image: a proxy with its password, from `~/.docker/config.json` or `http_proxy`. `--change 'ENV http_proxy= …'` removes it; at `run` the engine sets it again | lab |
+| F36 | Podman with `env_host`, `netns="host"`, `pidns="host"` in `containers.conf` hands over apvm's environment, network and processes; `--env-host=false --network private --pid private --ipc private` undoes it. **`privileged=true` there gives all capabilities in spite of `--cap-drop ALL`; `--privileged=false` undoes it.** For `volumes=[…]` there no option was found that undoes it. Docker has no `--pid private` and does not need it; `--privileged=false` is fine there | lab |
+| F37 | `docker ps` takes 9 ms, `podman ps` 20 ms; an engine that accepts and never answers is ended by a 1 s limit | lab |
+| F38 | A step over the memory limit exits 137 and the container lives on. `fallocate` of 5 GiB was seen by the disk watch only after 11 s on btrfs, whose free-space number lags | lab |
+| F39 | A local `gulp` (every project with a gulpfile has one, as `gulp-cli` needs it) brings the command: `npx --no-install gulp free …` works without `gulp-cli` | lab, stand-in project |
+| F40 | `composer --version` prints `PHP version 8.3.38 (/usr/bin/php8.3)`, the PHP Composer itself runs with, since Composer 2.7 (#11866). A `composer` whose first line names a fixed PHP uses another one than `php` on `PATH` | this machine; Composer's changelog |
+| F41 | All of a build that is not served from the cache goes through `build_checked_out`: registry, `--repo`, `--from-repo`, warm, licensed, `wp install`. It is called only when variants are left after the last cache lookup, and after the approval of untrusted code | `run_clone_build` in `commands/build.rs`, `build_variants` in `commands/local_build.rs` |
+| F42 | **`docker` can be Podman** (package `podman-docker`): `docker --version` then prints `podman version 5.4.2` on stdout; Docker prints `Docker version 29.…`. Taken for Docker, it would miss Podman's options (F36) | lab, a copy of the package's wrapper |
+| F43 | An image removed by another apvm between `pull` and `run` gives `No such image` / `image not known`; pulling and starting once more succeeds. An image in use cannot be removed: the remove fails | lab, `race.sh` with a pause, both engines |
+| F44 | Removing base and PHP image in one command by id left an untagged base (186 MB) on Docker 29 | lab |
+| F45 | Docker Hub limits downloads per network: `429 Too Many Requests` was hit in the lab. `public.ecr.aws/docker/library` serves the same digests (seen for Alpine and all PHP versions but 8.4, whose check was refused for its rate) | lab |
+
+## 2. What the user gets
+
+### 2.1 CLI
+
+```text
+apvm build <PLUGIN> <GIT_REF> [OUTPUT] [--container | --no-container]
+apvm wp install <PLUGIN> <GIT_REF> …   [--container | --no-container]
+apvm config set container true|false          # default: false
+apvm config set container-engine docker|podman # default: whichever answers, Docker first
+apvm container [status]                        # engine, images and their sizes, whether it can be used here
+apvm container clean [--dry-run]               # remove apvm's images and leftover containers
+```
+
+- Every other option works as today: they act on the host side or are part of the command that runs inside. Making the image is a step (`Making the container image`) and counts for both time limits.
+- A cache hit and a release download need no engine: they work with Docker stopped.
+- Summary, after `Version:`: `  Container: PHP 7.4 (docker)`; from the cache `  Container: yes` (the PHP is not recorded). System builds: unchanged. `--json`: `build.container` = `{"php": "7.4", "engine": "docker"}`, from the cache both `null`; `null` for a system build. Phase: `Preparing the container (docker, PHP 7.4)`, with the engine's context if it is not `default` (`docker, context prod`): a remote engine then gets the sources.
+- `wp install`: the plan's `Source` line ends with `; in a container`, the run log's `build:` line with ` container yes`.
+
+**When a container is impossible:**
+
+| | `--container` typed | `container true` configured |
+|---|---|---|
+| apvm runs inside a container | refused (E1) | builds here, with a note (T9) |
+| No engine, not running, no permission | refused (E2–E4) | refused the same way: who asked for isolation must not lose it silently |
+| The plugin has no container build (BackWPup until P7.2) | refused (E12) | refused (E12) |
+
+### 2.2 All texts for the user
+
+One place for the exact texts; the phases name the row. `<engine>` is `docker` or `podman`. "Untrusted code" is a fork PR, a `--repo` clone or a `--from-repo` repository of others. `-y` of `wp install` changes nothing: the same lines appear. PHP numbers and plugin names are examples. Errors: §2.4.
+
+*tail* = `The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code.`
+
+| # | When | Text |
+|---|---|---|
+| T1 | System build, Composer's PHP is newer than the plugin's lowest (notice `php_differs`) | `This system builds with PHP 8.3, and wp-rocket supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one.` |
+| T2 | The same, older (`php_differs`) | `This system builds with PHP 7.4, but wp-rocket needs PHP 8.0 or later at this commit: the build may fail, or the zip may lack what it needs.` |
+| T3 | After T1 or T2 (notice `container_advice`), naming the PHP the container would use (§3.7) | engine usable: `To build with PHP 7.4, add --container (<engine> is ready).` · does not answer: `To build with PHP 7.4, add --container once <engine> answers (it is installed, but does not answer now).` · none: `To build with PHP 7.4, install Docker or Podman and add --container.` |
+| T4 | System build of untrusted code (`container_advice`): in the question before its `Commit:` line; when nobody can be asked, after the refusal; with `--trust-fork`, before the build commands | usable: `Safer: add --container. ` *tail* · does not answer: `Safer: add --container once <engine> answers (it is installed, but does not answer now). ` *tail* · none: `Safer: install Docker or Podman and add --container. ` *tail* |
+| T5 | The question for a system build | unchanged, with T4 in it |
+| T6 | The question for a container build: replaces `Building it runs … trust this code.` (`that fork's` for a PR, `that code's` for the other two) | `Building it runs that fork's npm/composer scripts in a container: they cannot read your files,\n   keys or token, but they can reach the internet, your network and services on this machine.\n   The zip holds this code: continue only if you trust it on the sites you install it on.` |
+| T7 | One line more in T6 if the plugin has private libraries (P7.2) | `It also gets the 3 private libraries backwpup needs, with their history, and could send them out.` |
+| T8 | A container build of untrusted code, before its private libraries are fetched: also with `--trust-fork` and in Node.js (a `BuildEvent::Warning`; P7.1) | `This code gets the 3 private libraries backwpup needs, with their history, and could send them out.` |
+| T9 | `container true`, but apvm runs in a container (notice `container_not_nested`) | `Note: apvm runs in a container itself, so it builds here` |
+| T10 | Before an image is made (notice `container_image`; numbers from §3.3, only what is missing). It does not ask (D16) | `Making the build image, once: about 90 MB to download, 470 MB of disk while it is made, 210 MB kept by <engine> (apvm container clean removes it)` |
+| T11 | Container build, no usable `Requires PHP` in the plugin's main file (a `BuildEvent::Warning`) | `wp-rocket does not say which PHP it needs (no 'Requires PHP' in wp-rocket.php): building with PHP 7.4, the oldest a container can have` |
+| T12 | Core's three refusals of untrusted code, container build: replaces `on this machine with your permissions` | `in a container, where they cannot read your files, keys or token but reach the internet and your network` |
+| T13 | Help of `--trust-fork`: replaces its last sentence (`Building runs that code's own … not a sandbox.`) | `Building runs that code's own npm/composer scripts: on the system with your permissions, only without well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …); with --container away from your files, keys and token, but not from your network.` |
+
+- T1–T4 only for builds that really run commands: never for a cache hit or a release download. T1 and T2 come with P1.3, without advice.
+- **No advice (T3, T4) where it cannot be followed or was declined:** apvm inside a container; `--no-container` typed; the plugin has no container build. No T3 either if the container's PHP would be the system's, or if there is none for the plugin (E10). The PHP warning itself stays in all of these.
+- `--trust-fork` with a container: nothing more than T8.
+- T4 is told once per command: not again after a question that had it. T3 always follows its warning.
+
+### 2.3 Node.js (parity)
+
+- `Apvm.create({ container?: boolean, containerEngine?: 'docker' | 'podman' })`: that instance's defaults (it never reads `config.json`, as today). `container?: boolean` in the options of `build`, `warmCache`, `buildFromPr`, `buildFromBranch`, `buildFromTag`, `buildFromCommit`, `installBuild` (not `downloadRelease*`).
+- **Inside a container** the instance default behaves like the CLI's config: it builds there (`output.container` is `null`). Only the option of one call is refused (E1).
+- `output.container: { php: string | null, engine: string | null } | null`. `BuildPhase.PrepareContainer`. Event `container_image` with `image: { download, peak, kept }` in bytes. `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun })`.
+- `err.code`: `ContainerUnavailable` (E1–E4), `ContainerFailed` (the rest), with `err.reason` and `err.engine`. `AbortSignal`, `process.exit()` and a worker's end stop the container (F13).
+- **No advice** in results, events or errors: README and type comments say when a container is the better choice.
+
+### 2.4 Errors
+
+`apvm_container::Error`, one variant each; in core `Error::Container { error, untrusted }`. JSON `error.code`: `container_unavailable` (E1–E4), `container_failed`. `<detail>` is the engine's own message, escaped, last 2 000 characters. apvm never runs `sudo`.
+
+**No text sends untrusted code to the system.** The messages below do not name `--no-container`. The CLI adds one sentence of its own, only if the code is trusted: `Or use --no-container: it builds on this machine, with your permissions`. E1 and E12 come before trust is known: they carry their own words. The core's texts name no CLI option, as Node.js shows them too.
+
+| | `reason` | Text |
+|---|---|---|
+| E1 | `insideContainer` | `apvm runs inside a container, where it does not start another one: build here, without asking for a container` |
+| E2 | `noEngine` | `a container build needs Docker or Podman, and neither is installed (looked for 'docker' and 'podman' on PATH). Install one (Docker Desktop, OrbStack, Docker Engine, Podman) and try again`; one engine chosen: `the chosen container engine <engine> is not installed ('<engine>' is not on PATH): install it, or choose no engine` |
+| E3 | `notRunning` | `<engine> is installed but does not answer: <detail>` + `Start it (Docker Desktop, OrbStack or Colima: open or start it; Linux: sudo systemctl start docker; Podman on macOS or Windows: podman machine start) and try again` |
+| E4 | `noPermission` | `your user may not use Docker (no access to its socket): <detail>` + `Add yourself to the 'docker' group (sudo usermod -aG docker "$USER", then log in again; members of it can become root), or use rootless Docker or Podman` |
+| E5 | `image` | `the build image could not be made (<engine>, PHP <v>): <detail>` + download limit: `Docker Hub limits downloads per network: try again later, or log in (<engine> login)`; network: `It needs the internet once, for docker.io, dl-cdn.alpinelinux.org and getcomposer.org`; certificate: `Your network replaces TLS certificates, which the container does not trust`; disk: as E8; else nothing |
+| E6 | `start` | `the container could not be started: <detail>` |
+| E8 | `diskFull` | before: `the engine's disk has <n> free (<path>), and the build needs <m>: free some space (<engine> system df shows what uses it)`; during: `the build was stopped: less than 1 GiB is free on the engine's disk` |
+| E9 | `died` | `the container ended during '<step>'`; a step with exit 137: `'<step>' was killed, most likely for memory (limit 4 GiB, or less in the engine's virtual machine)` |
+| E10 | `phpUnknown` | `<plugin> needs PHP <a> at this commit, and this apvm has containers for 7.4 to 8.5: update apvm` |
+| E11 | `badResult` | `the build did not deliver a usable zip: <why>` (none or several for a pattern, over 256 MiB, refused by the zip check) |
+| E12 | `notSupported` | `<plugin> cannot be built in a container yet. Leaving out the container builds it on this machine, with your permissions: only for code you trust` |
+
+A failing build command stays `Error::Build` / `build_failed` with its stderr. In a container that text is escaped first: control characters except newline and tab become `\u{…}` (`\r\n` counts as newline), so a script cannot drive the terminal (OSC 52, title, clear). System builds keep their text: such a script runs as the user and can write to the terminal anyway.
+
+## 3. Design
+
+### 3.1 Who does what
+
+| Host (unchanged code) | Container |
+|---|---|
+| resolve, trust question, cache lookups, locks, clone with the token, checkout, identity check, version rewrite (`--ver`) | the builder's setup and build commands |
+| fetch the result, check it, license embedding, cache write, delivery | nothing else: no hook, no host path, no environment of the host |
+
+**The engine is asked in one place: `build_checked_out`** (F41), so never when the cache has everything. There: read `Requires PHP` → engine → private libraries (P7.1) → image (cost told first) → container → sources in → commands → zips out → container ends → zips checked. Price: a missing engine shows after the clone (seconds); E1 and E12 need no engine and come first. The advice of §2.2 may ask whether an engine is there; it never does for a build served from the cache.
+
+### 3.2 Crate `container` (`apvm-container`)
+
+A leaf like `apvm-process`, its only `apvm-*` dependency (a test guards it). It knows engines, images and containers, not plugins. Core uses it; the CLI and napi reach it through core's re-export (`apvm_core::container`).
+
+```rust
+pub enum Php { V7_4, V8_0, … V8_5 }                        // P1.2: Display, ALL, digest(); Php::at_least(7, 2) -> Some(V7_4)
+pub fn inside_container() -> bool                           // P1.2, §3.6
+// engine.rs
+pub enum Kind { Docker, Podman }
+pub enum Presence { Usable(Kind), Silent(Kind), Absent }
+pub async fn presence(wanted: Option<Kind>) -> Presence     // for advice: at most 1 s in all, never an error
+pub struct Engine { program: PathBuf, kind: Kind, context: Option<String> }
+impl Engine { pub async fn find(wanted: Option<Kind>) -> Result<Self>; }
+// held.rs: a container that lives as long as its stdin is held
+impl Held {
+    pub async fn start(engine: &Engine, args: &[String], ready: &str, wait: Duration) -> Result<Self>; // until it prints `ready`
+    pub fn exec(&self, options: &[&str], command: &[&str]) -> tokio::process::Command;                 // from apvm_process::command
+    pub async fn ended(&mut self, wait: Duration) -> Option<(ExitStatus, String)>;                     // status, last line of stdout
+    pub async fn finish(self);                                                                         // closes stdin, waits at most 10 s
+}
+// image.rs
+impl Engine { pub async fn missing(&self, php: Php) -> Result<Option<Cost>>; }  // None: the image is there
+impl Engine { pub async fn image(&self, php: Php) -> Result<Image>; }           // makes what is missing
+// run.rs
+impl Engine { pub async fn start(&self, image: &Image, limits: Limits) -> Result<Container>; }
+impl Container {                                                                // on top of Held
+    pub fn exec(&self, dir: &str, command: &str) -> tokio::process::Command;
+    pub async fn put(&self, tar: File) -> Result<()>;
+    pub async fn list(&self, dir: &str, glob: &str) -> Result<Vec<String>>;
+    pub async fn get(&self, path: &str, to: File, most: u64) -> Result<u64>;
+    pub async fn ended(&mut self) -> Option<End>;                               // Deadline | DiskFull | Other(status)
+    pub async fn finish(self);
+}
+```
+
+**Every engine command** is made by one function: without `DOCKER_DEFAULT_PLATFORM` (often `linux/amd64` on Macs: a slow emulated build) and without the names core passes in (`CREDENTIAL_ENV_VARS`: GitHub, npm and Composer tokens; `SSH_AUTH_SOCK` stays only if the engine's address starts with `ssh://`); with `DOCKER_HOST`, `DOCKER_CONTEXT`. Only what Docker and Podman share: `ps`, `info`, `pull`, `image inspect|ls|rm|prune`, `run`, `exec`, `commit`, `rm`.
+
+**Finding the engine:** `docker`, then `podman` on `PATH` (`which`); usable = `<engine> ps -q --filter label=dev.apvm.none` ends with 0 within 10 s. The first usable one wins; if none is, the error is about the first installed one. A configured engine is the only one tried. E4 = stderr has `permission denied` and `docker API`/`docker daemon socket`; other failures are E3. Never a socket path or API client of our own: the CLI knows contexts, Desktop, OrbStack, Colima, SSH and rootless setups.
+
+**Its kind** comes from the program, not its name (F42): `<engine> --version`, stdout starts with `podman` → Podman, else Docker. It decides the options of `run`, the name in every text, and that only Docker is asked for a context (`docker context show`; Podman has none).
+
+### 3.3 Image
+
+Three shell scripts as `include_str!`; no Dockerfile, no builder: `docker build` keeps a cache on the disk that cannot be removed without risk for the user's own (F30), and `docker` installations without buildx exist. `run` + `exec` + `commit` is the same everywhere and leaves nothing.
+
+```sh
+# base.sh → localhost/apvm-build:<hash>-base, from docker.io/library/alpine@sha256:…
+set -eu
+apk upgrade --no-cache
+apk add --no-cache bash ca-certificates curl git nodejs npm patch rsync tar unzip zip
+curl -fsSL -o /usr/local/bin/composer https://getcomposer.org/download/2.11.4/composer.phar
+echo "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de  /usr/local/bin/composer" | sha256sum -c -
+chmod 755 /usr/local/bin/composer
+adduser -D -H -u 1000 -h /work/home build
+mkdir -p /usr/local/etc/php/conf.d
+install -d -o build -g build -m 0755 /work
+```
+
+```sh
+# php-out.sh, in docker.io/library/php@sha256:… (<version>-cli-alpine): PHP with its own libraries, as a tar on stdout
+set -eu
+exec 3>&1 1>&2
+apk add --no-cache patchelf
+mkdir -p /opt/php/bin /opt/php/lib /opt/php/ext
+cp /usr/local/bin/php /opt/php/bin/php
+cp "$(php -r 'echo ini_get("extension_dir");')"/sodium.so /opt/php/ext/
+for b in /opt/php/bin/php /opt/php/ext/sodium.so; do ldd "$b" 2>/dev/null; done | awk '$2=="=>"{print $3}' | sort -u | while read -r l; do cp -L "$l" /opt/php/lib/; done
+ld=$(ls /lib/ld-musl-*.so.1); cp -L "$ld" /opt/php/lib/
+patchelf --set-interpreter "/opt/php/lib/${ld##*/}" --set-rpath /opt/php/lib /opt/php/bin/php
+patchelf --set-rpath /opt/php/lib /opt/php/ext/sodium.so
+for l in /opt/php/lib/*.so*; do case $l in */ld-musl*|*/libc.musl*) ;; *) patchelf --set-rpath /opt/php/lib "$l";; esac; done
+tar -C /opt -cf - php >&3
+```
+
+```sh
+# php-in.sh, in the base image, that tar on stdin → localhost/apvm-build:<hash>-php7.4
+set -eu
+tar -C /opt -xf -
+ln -s /opt/php/bin/php /usr/local/bin/php
+printf 'extension=/opt/php/ext/sodium.so\nmemory_limit=-1\n' > /usr/local/etc/php/conf.d/apvm.ini
+php -r 'exit(extension_loaded("sodium") ? 0 : 1);'
+composer --version
+```
+
+- The official PHP binary is taken out of its image with its own libraries and loader, so PHP 7.4 (from Alpine 3.16) runs beside a current Node on a current Alpine, and all versions share the base. `ldd` of musl takes one file at a time.
+- **Each step:** `pull -q <image@digest>` (Alpine and PHP only); `run -i --rm --pull=never --privileged=false --name apvm-image-<pid>-<8 random hex> --label dev.apvm.container=1 <image> sh -c 'echo up; read -r _'` (a `Held`); `exec` the script; `commit --change 'LABEL dev.apvm.image=<hash>' --change 'LABEL dev.apvm.container=' --change 'CMD ["sh"]' --change 'ENV HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= NO_PROXY= no_proxy= ALL_PROXY= all_proxy= FTP_PROXY= ftp_proxy='` (F35); close stdin. So a killed apvm leaves no container here either. The PHP tar goes through a temporary file of the host (24–40 MB).
+- **Two apvm at once** may both make the image; the last one's tag stays (F33). If `run` fails after a good `pull`, both are done once more (F43: the other one's clean-up came between). No lock file.
+- `<hash>`: first 12 hex digits of SHA-256 over the three scripts, the commit options and the digests. A new apvm with other files makes a new image. Digests are the multi-arch index digests of Docker Hub.
+- **Cost, told before the first byte:** one table in `cost.rs`, in MB (10⁶), from F32 with a margin for the peak, download / peak / kept: base 56 / 290 / 168; PHP 7.4 34 / 300 / 37, 8.0 36 / 300 / 38, 8.1 41 / 320 / 48, 8.2 43 / 380 / 50, 8.3 45 / 380 / 52, 8.4 49 / 410 / 54, 8.5 52 / 490 / 63. With both missing: download and kept add up, peak = max(base peak, base kept + PHP peak). Shown rounded up to 10 MB. One table for amd64 and arm64, as they hardly differ; Podman needs less. CI measures it (P6.1).
+- **Enough space?** Only where it can be known: Linux, engine address `unix://` (Podman: `.Host.ServiceIsRemote` false), `info`'s `.Name` is this host's name, `.DockerRootDir`/`.Store.GraphRoot` exists here. Free space there (`rustix::fs::statvfs`) under the peak + 1 GiB (what process 1 keeps free): E8. Anything unknown: no check, no guess.
+- **Updates:** pinned: Alpine, PHP, Composer; bumped with each apvm release (checklist, P8.1). Not pinned: Alpine's packages (its mirror keeps only the newest). PHP 7.4 and 8.0 get no fixes any more: acceptable, as it runs only in here, on code that is run anyway.
+- **Clean-up after making, and in `container clean`**, best effort, failures only logged at debug: `image prune -f --filter label=dev.apvm.image` (F33); then each of this apvm's pinned digests that the engine has and whose `.RepoTags`, without entries that contain `@sha256:`, is empty (F34) is removed by digest, never with `-f`. So an interrupted making leaves the pulled image (PHP 7.4: 108 MB) only until the next making or `clean`. An image with a real tag is the user's and stays; one that somebody pulled by exactly this digest and never tagged goes too (it can be pulled again). Never anything else without apvm's label.
+- **Old images** (label `dev.apvm.image` with another hash) made more than 24 hours ago are removed after each container build, unless in use: PHP images first, then the base (F44). So an update costs the old image's space only until the first container build; a CLI and an npm package of different versions make theirs anew at most once a day.
+
+### 3.4 Container
+
+```sh
+<engine> run -i --rm --pull=never --name apvm-build-<pid>-<8 random hex> --label dev.apvm.container=1 \
+  <Docker: --network bridge --ipc private | Podman: --network private --ipc private --pid private --env-host=false> \
+  --privileged=false --user 0:0 --cap-drop ALL --security-opt no-new-privileges --read-only \
+  --tmpfs /tmp:size=64m,mode=1777 -v /work \
+  --pids-limit 2048 --memory 4g --memory-swap 4g <image> bash -c "<keeper>" keeper <seconds> 1048576
+<engine> exec --user 1000:1000 -w <dir> -e HOME=/work/home -e TMPDIR=/work/tmp -e CI=1 <name> sh -c 'umask 022; <command>'
+```
+
+`<keeper>` is process 1, a constant in apvm (changing it needs no new image). It lives as long as apvm holds its stdin, and ends at the deadline or when the disk gets full. It is root without any capability, so that the steps, another user, cannot touch it (F15). Tested text:
+
+```bash
+# Process 1 of a build container. $1 most seconds, $2 least free KiB in /work
+end=$((SECONDS + $1)); echo ready
+while :; do
+  read -r -t 1 _; rc=$?
+  [ $rc -ne 0 ] && [ $rc -le 128 ] && exit 0 # apvm let go of stdin, or is gone
+  [ $SECONDS -ge $end ] && { echo deadline; exit 3; }
+  # free blocks, block size, all inodes (0: the file system has no fixed number), free inodes
+  read -r blocks size inodes left <<<"$(stat -f -c '%a %S %c %d' /work)"
+  [ $((blocks * size / 1024)) -lt "$2" ] && { echo "disk $((blocks * size / 1024)) KiB"; exit 4; }
+  [ "$inodes" -gt 0 ] && [ "$left" -lt 20000 ] && { echo "disk $left inodes"; exit 4; }
+done
+```
+
+- **What it protects, to be said truthfully everywhere** (README, skill, npm README). A script cannot read this machine's files, environment, keys, apvm's token and cache. It can: read the sources it was given; send them out; reach the internet, the local network, other containers and services on this machine (their open ports; with OrbStack also those for `127.0.0.1` only; on a cloud server probably its metadata service); put anything into the zip. **From the engine's own settings** it also gets proxy addresses, maybe with a password, and, with Podman, folders named under `volumes` in `containers.conf` (F36).
+- **Three layers against leftovers:** the pipe (F13); the deadline (build limit + 60 s, without a limit 24 h) for a remote engine whose connection dies unnoticed; at the next container build and in `container clean`, `rm -f -v` of apvm-labelled containers with status `exited` or `dead` (`-v`: F19).
+- **Cancel:** the `run` client and each `exec` client start through `apvm_process::spawn`, so a dropped future, `ProcessScope::kill_all` and a killed apvm all close the pipe. No clean-up command has to run.
+- **Step limit:** dropping the `exec` client does not stop the process inside; the build then ends and the container with it.
+- **Limits are for accidents:** memory 4 GiB without swap and 2 048 processes are real limits. Disk is not: engines have none for a volume, so a hostile script can fill the engine's disk for some seconds (F38) until process 1 sees it; then all of it is deleted. The docs say so.
+
+### 3.5 Sources in, zips out
+
+- **In:** a tar stream to `exec -i --user 1000:1000 <name> sh -c 'umask 022; mkdir -p /work/home /work/tmp && exec tar -xf - -C /work'`. **This `mkdir` makes the `HOME` and `TMPDIR` of the steps**; nothing else does. The tar is written by the `tar` crate (0.4.47, new workspace dependency; writing only) to a file in the build's private workspace: `/work/<clone dir>/…` of the work tree without `.git` (links as links, never followed; owner 0; mode 0755 or 0644 from the file, on Windows from `git ls-files -s`), plus `.git`.
+- **`.git` is a new one with the built commit only:** `git init`, `fetch --depth=1 file://<clone> HEAD`, same branch or detached `HEAD`, `read-tree HEAD`. The scripts have internet access, and a `--repo` clone holds every local branch. Composer writes the branch into the zip and BackWPup needs the commit hash, so there must be one. 93 MB become 8 MB (WP Rocket, 0.5 s).
+- **Out:** `list` = `exec … find <dir> -maxdepth 1 -type f -name '<glob>'`; exactly one name per pattern, matching `^[A-Za-z0-9._+-]{1,200}$` and the pattern. `get` = `exec … cat <path>` into a new file on the host, stopped at 256 MiB, the zip check's own limit. No archive of the container's making is unpacked.
+- **Check of the zip** before it is cached or delivered: `staging::inspect`, as `commands/licensed.rs` uses it, which refuses links, `..` and a wrong root folder.
+- What a step prints is kept to its last 4 MiB per stream (F24), and shown only on failure: credentials removed as today, then escaped (§2.4).
+
+### 3.6 Inside a container?
+
+Only on Linux, and only if `/etc/hosts`, `/etc/hostname` or `/etc/resolv.conf` is a mount (`/proc/self/mountinfo`). Then yes if any of:
+
+- the source of that mount has an engine's folder in it: `/docker/containers/`, `/overlay-containers/`, `/kubelet/pods/`, `/executor/` (BuildKit), nerdctl's;
+- `/.dockerenv` or `/run/.containerenv` exists without `/run/WSL` (F16: exports keep these files);
+- `KUBERNETES_SERVICE_HOST` is set.
+
+The variable `container` is no sign. So GitHub's container jobs, devcontainers and Kubernetes count; OrbStack machines, WSL, LXC and VMs do not. A pure function over a struct of these facts, a thin reader beside it. No switch to override it: a false yes still builds on the system.
+
+### 3.7 The plugin's lowest PHP
+
+**Each plugin has its own.** It is the header `Requires PHP:` of the plugin's main file **in the checkout**, never a number in apvm: a branch that raises it is built with the higher PHP without a new apvm. Read with `apvm_sites`' `PluginHeaders::parse` (WordPress's own rules; made `pub`), then only `<digits>.<digits>[.<digits>]` counts, as major.minor. New builder method `main_file() -> Option<&'static str>` (default `None`): `wp-rocket.php`, `imagify.php`, `backwpup.php`.
+
+**The container's PHP** is the first of `Php::ALL` that is not lower (`Php::at_least`; none: E10). Only when the header is missing or unreadable is there nothing to go by: then the constant `PHP_IF_UNKNOWN` (`Php::V7_4`, the oldest one, so that the zip runs on the most sites), and the warning T11.
+
+**PHP of a system build:** `composer --version --no-ansi --no-plugins`, line `PHP version X.Y.Z` (F40); without that line `php -r "echo PHP_VERSION;"`. Run as a step runs (same shell and environment), but in the workspace above the clone, at most 10 s. No answer: no warning; the existing tool check decides about a missing tool. Major.minor differs from the header's: §2.2. Header missing: nothing to compare, no warning.
+
+### 3.8 Builders
+
+New methods of `Builder`, with defaults, so other implementations compile and answer E12:
+
+```rust
+/// Whether it can be built in a container. Default: `false`.
+fn supports_container(&self) -> bool { false }
+/// Commands for a POSIX shell in the image. Default: `setup_commands` then `build_commands`.
+fn container_commands(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<BuildStep>;
+/// Where each zip is. Default: none.
+fn container_artifacts(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<ContainerArtifact>; // {variant_id, dir, glob}
+/// Private Composer libraries it needs (P7.1). Default: none.
+fn private_libraries(&self) -> &'static [PrivateLibrary] { &[] }                                                  // {package, repo: "owner/name"}
+```
+
+`context` then holds `/work/<repo>` and `/work`; the commands already take their paths from it.
+
+- **WP Rocket:** `build_commands_unix` loses its `#[cfg(unix)]` and is returned on every host. Zip: `/work`, `wp-rocket-<version>.zip`.
+- **Imagify:** first `composer remove --dev --no-update roave/security-advisories` when `composer.json` names it (`grep -q … || exit 0`; label `Preparing Composer`; F4, F5), then the official script. Zip: `generatedpackages`. Imagify can thus be built from Windows too: `ensure_platform_supported` is asked only for system builds.
+- **BackWPup:** `false` until P7.2.
+- Hooks (`pre_build_hook`, `build_hook`, `post_build_hook`) are not called: they clean the host's tree or replace shell tools on Windows. CI compares container and host results (P6.1).
+
+### 3.9 Cache: one mark
+
+A container build is stored under the version `<version>+apvm-container` (`3.24.5+apvm-container`). System builds and all existing entries stay as they are: no schema change, no migration, and apvm does not record which PHP the system used (accepted by the user).
+
+**The whole change:** two small functions beside `is_safe_version` in `core/src/commands/build.rs`, `stored_version(version, container) -> String` and its reverse `shown_version(&str) -> &str`, used in one line each by `cache_key` (lookup and lock), the `reuse_and_copy` call in `run_clone_build`, `to_build_metadata`, `exists_in_store`, `missing_variants`, `to_source_artifacts_filtered`; and `shown_version` by `output_of_hit` and by `BuildCommand::turn`, whose text about a wait names the version (else users read `v3.24.5+apvm-container`; its lock keeps the stored one). `commands/cache.rs`, `commands/turn.rs` and the `storage` crate are not touched. One condition in `ensure_safe_version` refuses a typed or detected version with `+apvm-` in it (`… is reserved`), so no system build can write a container's entry.
+
+What follows from it: a container build is never answered with a system's zip nor the reverse; equal container builds wait for each other, a system build of the same commit does not; older apvm versions read and clean the same cache. Results and summaries show the plain version; `apvm cache info|verify|repair|clean` show the stored one with its ending, which tells what the entry is. A version over 49 characters is not cached in a container build (a warning, F22). Never stored, as today: untrusted code, `--repo`, `--from-repo`.
+
+**Download caches** (Composer, npm) are not kept: a script could poison them for the next build, they would be the unneeded volumes the request rules out, and they save nothing measurable (F11).
+
+### 3.10 Advice
+
+- `BuildRequest::advise(Option<Advisor>)`, default `None`: what Node.js and other library users have, so nothing is asked or told. `Advisor` (core) holds one shared `OnceCell<Presence>`: `presence()` runs at most once per command, at most 1 s; hung, broken or without permission is `Silent`.
+- With an `Advisor` and a system build, `build_checked_out` compares the PHP (§3.7) before the first command and, if the code is untrusted (`strip_credentials`) or the PHP differs, reports one event `BuildEvent::SystemBuild { untrusted, php: Option<PhpDiffers { used, lowest, container: Option<Php> }>, presence: Option<Presence> }` (`#[non_exhaustive]` struct). `presence` is `None` when no advice may be given ("No advice" in §2.2; `Advisor::warn_only` for a typed `--no-container`): then no engine is asked.
+- The CLI's `commands/build/container/advice.rs`: pure `advice(plugin, event, already_told) -> Vec<Line { kind, text }>` with T1–T4; used by the question, the refusal without a terminal, the note under `--trust-fork`, the PHP warning, `--json` and the run log (`advice:` lines). `already_told`: the question had T4.
+- `run_approved` gets the `Advisor`: on a refusal it awaits `presence()` before the question. The question, its answers and the default (`N`) stay; the advice says `add --container`, so the approval is always for exactly the run that was asked about.
+
+### 3.11 Private libraries (BackWPup)
+
+Approved by the user for trusted code; for untrusted code a decision of the supervisor after the user's "as long as they can be correctly built": it gets them too, and is told so (T7, T8).
+
+- **When:** in `build_checked_out`, container builds only, so always after the approval, never for a cache hit.
+- **What:** the builder's fixed list, never `composer.json`: code could name any private repository there. Trusted code: all branches and tags; untrusted code: the default branch and tags only. Never `refs/pull`. With history (F7).
+- **How:** on the host, `git init --bare` in the workspace, then with the token (`git/auth.rs`) `git fetch https://github.com/<repo>.git '+refs/heads/<b>:refs/heads/<b>' '+refs/tags/*:refs/tags/*'` (`<b>`: `*`, or the default branch for untrusted code); the default branch from `git ls-remote --symref <url> HEAD`, and `HEAD` set to it. Only files go in, to `/work/private/<name>.git`; the token stays outside.
+- **In the container:** `/work/home/.gitconfig` with `insteadOf` for its `git@github.com:`, `ssh://git@github.com/` and `https://github.com/` addresses; `/work/composer/config.json` with `{"config":{"preferred-install":{"<each package>":"source","*":"dist"}}}`; all three (`private/`, `home/`, `composer/`) are prepared in a folder of the workspace, `pack`'s `extra`. The builder's step runs `COMPOSER_HOME=/work/composer composer install …` without `--prefer-dist`; afterwards `rm -rf` of those packages' `.git` in `vendor`, so that no history gets into the zip.
+
+## 4. Decisions
+
+| # | Decision | Reason, alternatives in one line |
+|---|---|---|
+| D1 | Nothing of the host is mounted, the cache neither | A mount is writable by the scripts or shows other builds; VMs, remote engines and SELinux do not share every folder; file owners differ. Cost: under 1 s |
+| D2 | **The question about untrusted code stays**, with a true text (T6) | The container protects this machine's files, not its network, nor the site that gets the zip |
+| D3 | `wp …` commands, git and the clone stay on the host; `wp install`'s build can use a container | They need SSH keys, the agent and `known_hosts`, and run no foreign code here |
+| D4 | No compose | One container, no services. Podman and Colima users often lack it |
+| D5 | Exec per step instead of one script | Labels, limits, stderr and exit code per command stay as they are |
+| D6 | No firewall in this version | The user's decision; designed and tested in [container-firewall](container-firewall.md). Until then the texts say what is reachable |
+| D7 | The internet stays open | npm, Composer and Strauss need it. So sources can be sent away: hence the short `.git` |
+| D8 | `--container`/`--no-container`, config `container`; no environment variable | Like `--no-cache`, `--no-license`. A variable reaches every script silently |
+| D9 | Always the lowest PHP the plugin supports | The user's decision; choosing it is the follow-up plan |
+| D10 | Own crate | Testable alone with a fake engine, as `apvm-process` and `apvm-sites` |
+| D11 | Private libraries: fixed list, fetched by the host after the approval, for untrusted code too, with fewer branches (§3.11) | Without them such code cannot be built; the question and the warning tell it. Rejected: names from `composer.json` (any private repository), one commit without history (F7) |
+| D12 | The image is not published, no Dockerfile | The request: only the files. Scripts instead of a Dockerfile: F30 |
+| D13 | An older apvm's `config set` can drop `container` (F23), which switches the isolation off: accepted | Told in the README; the `Container:` line shows how each zip was built |
+| D14 | The mark has no number | A changed recipe does not make old zips wrong, as an updated system PHP does not today. If ever needed: `+apvm-container2` |
+| D15 | The advice names an option; no third answer at the question | Safe and small: the approval stays about one kind of run. Costs one repeated command |
+| D16 | The cost of the image is told, not asked | Asked for with `--container` or the config; a question would stop scripts |
+| D17 | Imagify is built without its development package `roave/security-advisories` (F4, F5) | Else not with its lowest PHP. The user was told |
+| D18 | One retry instead of a lock between two makers (F43) | A lock needs a place both agree on, and does not work with a remote engine |
+| D19 | `container-engine` / `containerEngine` stays | Who has both engines may want the rootless one; CI needs it to test Podman beside Docker |
+
+## 5. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Existing builds change | Every new branch depends on a request for a container or an `Advisor`; the runner's and the cache's existing tests stay unedited (P3.3, P4.1); JSON only gains fields |
+| Users take the container for full protection | T4, T6, T12, T13 and the docs name what is reachable; the question stays (D2); the firewall is planned |
+| Private libraries leave with untrusted code | Only after an approval that says so; fixed list; no pull requests or other branches; the token stays outside |
+| The PHP warning annoys who always builds with a newer PHP | Wanted by the user; one line per build, never a stop |
+| A hole in the engine or kernel lets a script out | Not ours to close: no capabilities, seccomp, other user, rootless engines recommended in the docs. The question stays (D2) |
+| Docker Hub, Alpine or getcomposer unreachable or limited; a pinned digest disappears | Two pulls, once; E5 names the reason and the hosts; weekly CI (P6.1) |
+| Upstream changes a build script and needs a tool the image lacks | The step fails with its stderr; new image with the next release |
+| Company TLS inspection: the image or a step's download fails | E5's certificate case; documented: build on the system |
+| Podman/Docker word their errors anew | Texts only choose the advice; `<detail>` is always shown; the retry (F43) reads no text |
+| Told sizes become untrue | One table, checked by CI against `du` |
+
+## 6. Phases
+
+Stack: Rust 1.97, tokio 1, clap 4, napi 3; new: `tar` 0.4.47; `sha2` 0.11 and `rustix` 1.1.6 are in the workspace. Image: Alpine 3.23, Node 24 LTS, Composer 2.11.4, PHP 7.4 and 8.0–8.5. **Every phase:** AGENTS.md's validation suite; unit tests for each function; **README, skill and AGENTS.md lists in the same change as the commands, options, notices or JSON they describe**, samples in `cli/tests/cli_json/`. "Fake engine": a shell script `tests/support/fake-engine` that records its arguments and answers from files (Unix), like `tests/support/fake-remote`; `FORBIDDEN=1` makes every call fail the test. **Tests with a real engine** are `#[ignore]`d, need `APVM_E2E_CONTAINER=docker|podman`, and run in CI or the lab only, never with the engine of a development machine.
+
+Order, at most three workers:
+
+| Step | At the same time |
+|---|---|
+| 1 | P1.1, P1.2, P1.3 (running) |
+| 2 | P2.1, P3.1, P3.2 |
+| 3 | P2.2, P2.3 |
+| 4 | P2.4, P3.3 |
+| 5 | P4.1 (P2.4 may still run) |
+| 6 | P4.2 |
+| 7 | P5.1, P5.4, P7.1 |
+| 8 | P5.2, P5.5 |
+| 9 | P5.3 (P5.5 may still run) |
+| 10 | P6.1, P7.2 |
+| 11 | P8.1 |
+
+**Shared files.** The owner merges first; the other takes develop in and adds its lines.
+
+| Step | File | Owner |
+|---|---|---|
+| 2 | root `Cargo.toml`, `Cargo.lock` | P3.2 (`tar`); P2.1 takes only crates of the workspace into `container/Cargo.toml` (its lines in `Cargo.lock`: `cargo check` after the merge) |
+| 2 | `core/Cargo.toml` | P3.1 (`apvm-container`); P3.2 adds `tar` |
+| 2 | `core/src/build/mod.rs` | P3.2; P3.1 does not touch it |
+| 3 | `container/Cargo.toml`, `Cargo.lock` | P2.2; P2.3 needs no new dependency. `container/src/lib.rs` is finished by P2.1 |
+| 4 | AGENTS.md, skill, `cli/README.md` | P2.4; P3.3 has nothing for users |
+| 7 | AGENTS.md, skill, `cli/README.md`, `core/README.md` | P5.1; P5.4 writes only `napi/README.md`, P7.1 only code comments |
+| 7 | `napi/src/types.rs` | P5.4 |
+| 8 | – | P5.2 only CLI, P5.5 only napi |
+| 10 | – | P6.1 only `.github/`, `tests/`; P7.2 the rest |
+
+### P1.1 — `apvm-process`: bounded output, input from a file · S · medium · Depends: – · ∥ P1.2, P1.3
+- `process/src/lib.rs` (new code in `process/src/captured.rs`): `output_tail(command, most)` keeps the last `most` bytes per stream while reading all; `feed(command, input: std::fs::File)` streams it to stdin and closes it (a broken pipe is no error: the exit status tells); `save(command, to: std::fs::File, most)` writes stdout to `to`, and past `most` kills the tree and returns `FileTooLarge`.
+- `BuildRunner::run` uses `output_tail` with 4 MiB (its `BuildOutput.stdout` may then be cut: note it in its doc).
+- Tests: exact boundary, one byte more, both streams full at once (no deadlock), child that never reads, dropped future kills the tree.
+- Done: existing tests of `process` and `runner.rs` unchanged and green.
+
+### P1.2 — Crate `container`: PHP versions, "inside a container?" · S · easy · Depends: – · ∥ P1.1, P1.3
+- New `container/{Cargo.toml,src/lib.rs,src/php.rs,src/inside.rs}`, root `Cargo.toml`, dependency-guard test as in `apvm-process`, AGENTS.md (crate). `Php` with the digest table; `at_least(major, minor)`; §3.6 as `Facts::read()` and pure `Facts::inside()`.
+- Tests: each sign of §3.6, alone and with what it needs; the mountinfo lines of an OrbStack machine, Docker, rootless Docker, Podman, BuildKit (F16) and a WSL distribution with `/.dockerenv`; `at_least` of 5.6, 7.2, 7.4, 8.0, 8.5, 8.6.
+- Done: `inside_container()` is false on this machine and on CI runners, true in `docker run`.
+
+### P1.3 — Warning about the system's PHP · S · medium · Depends: – · ∥ P1.1, P1.2
+- Independent of containers; recommends nothing yet. `core/src/build/php.rs` (new): `PhpVersion { major, minor }`, `lowest_php(builder, checkout)`, pure `parse_composer_line`, `parse_header` (§3.7); `BuildRunner::used_php()` (one new method in `runner.rs`; P1.1 changes only `run` there); `Builder::main_file`; `PluginHeaders::parse` made `pub`. `core/src/commands/checked_out.rs`: before `execute_build`, if `CheckedOut.check_php` and they differ, `BuildEvent::SystemBuild(SystemBuild { php })`. `BuildRequest::check_php(bool)`, `WarmRequest` too, default `false`; passed on by `build.rs`, `local_build.rs`.
+- CLI: `commands/build.rs`, `commands/build/json.rs`, `commands/wp/install/{build,json}.rs` set it and show §2.2's warning (in text above the spinner, as `Reference:` is; notice `php_differs`; run log `advice:` line). napi: never sets it; its reporter skips the event (`js_event(event) -> Option<JsBuildEvent>`).
+- Tests: newer, older, equal, other patch only; no header; `Requires PHP: 7`, `>=7.4`, shell text; Composer without the line, `php` fallback, neither, one that hangs (10 s, moved clock); a `composer` script whose PHP differs from `php` on `PATH`; exactly one event for several variants, one for a warm; none for a cache hit, a release, a full reuse after checkout; napi gets no event.
+- Done: with the option off, no extra process starts.
+
+### P2.1 — Finding an engine, holding a container · M · medium · Depends: P1.2 · ∥ P3.1, P3.2
+- `container/src/{engine.rs,error.rs,held.rs}`, `container/{Cargo.toml,src/lib.rs}`, `tests/support/fake-engine`. §3.2; `error.rs` with **all** variants of §2.4, E1–E12, and their exact texts (a plugin is only a name in them), so that no later phase edits it; the one function that makes engine commands; `presence()`; the kind (F42); `Held`, which both the image's making and the build container use. `lib.rs` also declares `pub mod image; pub mod run;`, two files with their module comment only, so that P2.2 and P2.3 do not meet there. All modules are `pub`: nothing is dead code before core uses it.
+- Random part of names: the standard library's randomly keyed hasher, as `random_u64` in `sites/src/remote/script.rs`.
+- Tests with the lab's real messages: `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`; `failed to connect to the docker API at unix:///x.sock; check if the path is correct and if the daemon is running: …`; `Cannot connect to the Docker daemon at tcp://127.0.0.1:1. Is the docker daemon running?`; Docker down and Podman up; wanted engine missing; `docker` that prints `podman version 5.4.2` is Podman and gets no `context` call; engine that hangs (10 s; `presence` 1 s for both engines together; moved clock); `GITHUB_TOKEN` and `SSH_AUTH_SOCK` not in the engine's environment, the latter there for `ssh://`. `Held`: ready, never ready, ends before it is ready, dropped closes stdin, `finish` waits at most 10 s.
+- Done: every text of §2.4 is asserted word for word.
+
+### P2.2 — The image · M · medium · Depends: P2.1 · ∥ P2.3
+- `container/src/{image.rs,cost.rs,recipe/{base,php-out,php-in}.sh}`, `container/Cargo.toml` (`sha2`, `rustix`, `tempfile`). §3.3, E5, E8 before. Classify the reason: `429`, `toomanyrequests`, `rate limit` → download limit; `no space left on device` → disk; `x509`, `certificate` → certificate; `failed to do request`, `dial tcp`, `i/o timeout`, `no such host`, `Could not resolve host`, `temporary error` → network. First match in this order.
+- Tests: hash changes with each input; exact arguments and order; nothing made when both images exist; only PHP when the base exists, with its own cost; cost sums; space check: enough, too little, remote engine, other host name, folder missing (the last three: no check); failure texts, the lab's 429 message included. Clean-up: digest with `["…@sha256:…"]`, `[]`, `null` removed, with a real tag kept, absent, in use (the remove fails: no error); nothing without apvm's label otherwise; old images: 23 h, 25 h, in use, PHP before base. `run` that fails once after a good `pull` is retried once, twice is E5; a failed `pull` is not retried. Clean-up failures do not fail the build; dropped mid-way closes stdin.
+- Done: also a real-engine test: PHP 7.4 and 8.4 made, base shared, no proxy value in the image, no pinned image left, the user's `alpine:3.23` tag kept, two makers at once, `docker system df` shows no build cache.
+
+### P2.3 — The container · M · medium · Depends: P1.1, P2.1 · ∥ P2.2
+- `container/src/{run.rs,keeper.sh}`. §3.4, §3.5's `put`/`list`/`get`, E6, E8 during, E9. Wait for `ready` at most 60 s. After a failed `exec`, ask `ended()` for up to 3 s and prefer its reason to the engine's text. `finish` never fails a build.
+- Every value in a `sh -c` text is a constant or matches `[A-Za-z0-9._+/-]`; the glob is quoted.
+- Tests (fake engine): exact arguments of `run` and `exec` for both kinds; each end reason; `put` makes `/work/home` and `/work/tmp`; names refused by `list`; `get` over the limit; dropped `Container` closes stdin; two at once have different names. Real engine: **`mktemp -d` and `cd ~` work in a step**; client killed; process 1 cannot be signalled, nor its environment or stdin opened; no capability, also with Podman's `privileged=true`, `env_host`, `netns`, `pidns` in `containers.conf`; disk and memory limits. It needs an image: made by P2.2, or before that merge `alpine` with `bash` and a user 1000, made by the test.
+- Done: after each real-engine test no container and no volume is left.
+
+### P2.4 — `apvm container` · S · easy · Depends: P2.2, P2.3, P3.1 · ∥ P3.3, P4.1
+- `container/src/upkeep.rs` (`status`, `clean`), `container/src/lib.rs`, `cli/src/commands/container.rs`, `cli/src/commands/container/json.rs`, `main.rs`, `uninstall.rs`. JSON of `status`: `{"container": {"inside": bool, "engine": "docker"|null, "context": …, "problem": {"reason", "message"}|null, "images": [{"tag", "php": "7.4"|null, "bytes", "created", "current": bool}], "bytes": n}}`. An image's `bytes`: `image inspect`'s `.Size` for the base, minus the base's for a PHP image (that number includes the base; F31's engines agree with `du`). Never makes an image; exit 0 also without an engine.
+- `clean` removes only what carries apvm's labels and no running container, PHP images before the base (F44), containers with `rm -f -v`; then the pinned digests by §3.3's rule. `apvm uninstall` adds a line when `status` finds images: `Build images stay in <engine>: remove them first with 'apvm container clean'`.
+- Before P5.1 nothing else makes such images: the help says `Show or remove the images apvm makes for builds in a container`, and no option of a build is named yet.
+- Tests: images of three hashes, a running container kept, an interrupted making (digest only) removed, dry run, engine down, JSON.
+
+### P3.1 — Builders · S · easy · Depends: P1.2, P1.3 · ∥ P2.1, P3.2
+- `core/src/build/plugins/{mod.rs,wpr.rs,imagify.rs}`; `core/Cargo.toml` and `core/src/lib.rs` (`pub use apvm_container as container;`). §3.8 without `private_libraries`.
+- Tests: WP Rocket's commands on a Windows path are the Unix ones with `/work` (runs in Windows CI); Imagify's order, with and without the package in `composer.json`; default of an unknown builder.
+
+### P3.2 — Sources as a tar · S · medium · Depends: P1.3 · ∥ P2.1, P3.1
+- New `core/src/build/sources.rs`, `core/src/build/mod.rs`, root and core `Cargo.toml` (`tar`). §3.5's tar and short `.git`: `pack(checkout: &Path, extra: Option<&Path>, workspace: &Path) -> Result<File>`, where the content of the folder `extra` lands in `/work` itself (for P7.1; `None` until then); git runs as elsewhere in `core/src/git`. Until P3.3 uses it: `#[cfg_attr(not(test), expect(dead_code, reason = "used by container builds"))]`.
+- Tests: links (also to outside, dangling, to a folder: never followed), `+x`, names with spaces and UTF-8, paths over 100 characters, empty folders, a changed work tree over `HEAD` (`--uncommitted`); `.git` has one commit and the branch name or a detached `HEAD`, no other branch's object; `git status` in the unpacked tree equals the checkout's.
+
+### P3.3 — Running a build in it · M · hard · Depends: P1.3, P2.2, P2.3, P3.1, P3.2 · ∥ P2.4
+- New `core/src/build/container.rs` (§3.1's line, §3.7's choice with `PHP_IF_UNKNOWN` and T11, §2.4's escapes); `core/src/build/{runner.rs,mod.rs,progress.rs}`, `core/src/commands/checked_out.rs`, `core/src/{error.rs,deploy.rs}` (`Error::Container { error: Box<apvm_container::Error>, untrusted: bool }`, the two codes in `error_code`), `napi/src/{types.rs,error.rs}` (the new phase and a `Status` only, so that it compiles). `CheckedOut` gets `place: Place<'_>` (`System` | `Container { wanted: Option<Kind> }`), `System` everywhere for now. `execute_build` splits into shared parts; the container's way skips the tool check, the hooks, and wants `build_subdirectory` `None`. `BuildRunner::run` gets its command from one place. New `BuildPhase::PrepareContainer` (also in `ALL`), `BuildEvent::ContainerImage(Cost)`.
+- Zips land in a fresh folder of the workspace, so `deliver` and the cache write work unchanged.
+- Tests, with the fake engine executing in a local folder (`exec` → `sh -c` there): a whole build, step order, failing step's text, redaction and escapes (OSC 52, `\r`, tab), step limit; cost event before the first `pull`, none when the image is there; PHP from the header for three plugins with three different headers (7.4, 8.1, 8.6: the last E10), no header (7.4 and T11), 5.6 (7.4 without T11); no environment variable of the host in any argument.
+- Done: `runner.rs`'s and `checked_out.rs`'s existing tests unedited but for the new field.
+
+### P4.1 — Requests, with the cache mark · M · hard · Depends: P3.3 · ∥ P2.4
+- `core/src/commands/{build.rs,local_build.rs}`, new `core/src/commands/container.rs`, `core/src/lib.rs`: `BuildRequest`, `WarmRequest`, `BuildPackageRequest` get `container: Option<ContainerRequest>` (`#[non_exhaustive]`, `engine: Option<Kind>`; default `None`) with setters; `BuildOutput.container: Option<ContainerOrigin { php: Option<Php>, engine: Option<String> }>`. §3.9's change, no more. `ensure_platform_supported` only for system builds.
+- In `container.rs`: `container_possible(&Project) -> Result<()>` (E1, E12), called first in `produce_plain`; and the one pure rule the CLI and napi share, `Placement::choose(asked: Option<bool>, default: bool, inside: bool) -> System | Container | SystemInsideContainer`: asked decides; else the default, but `SystemInsideContainer` when `inside`.
+- Tests: `choose` as a table; system and container entries of one commit side by side, a hit from each, never the other's; partial reuse; locks, and the text of a wait without the ending; warm; a cache written by 3.9.0's layout is hit by a system build and missed by a container build; `+apvm-` refused; 49 and 50 characters. **Fake engine with `FORBIDDEN=1`:** full hit before the clone, full reuse after the checkout, release download; and a miss asks it exactly once. Time limits. `cache_e2e.rs` unchanged.
+
+### P4.2 — Untrusted code · XS · easy · Depends: P4.1 · ∥ –
+- `core/src/{error.rs,commands/trust.rs,commands/build.rs,commands/local_build.rs}`: `ForkNotApproved`, `LocalRepoNotTrusted`, `SourceRepoNotTrusted` get `in_container: bool` (T12).
+- Tests: each text in both forms, the old ones unchanged; untrusted code is asked about in a container build too, before the clone and the engine; an untrusted build is never stored nor served.
+
+### P5.1 — `apvm build` and the config keys · M · medium · Depends: P2.4, P4.2 · ∥ P5.4, P7.1
+- `config/src/config.rs`: `ConfigKey::{Container, ContainerEngine}` in `ConfigFile` only (the runtime `Config` and napi are untouched). `cli/src/{sanitize.rs,commands/config.rs,commands/config/{json,setting}.rs}`.
+- `cli/src/commands/build.rs` and new `commands/build/container.rs`: `ContainerArgs { container, no_container (conflicts) }`, `Placement::choose`. Summary, JSON, T9, T10, `--help`; `--no-container` sentence of §2.4; T6 for all three questions (`approval{.rs,/local.rs,/source_repo.rs}`); T13. README and skill: §3.4's "What it protects", D13.
+- Tests: flags × config × inside; CLI test with the fake engine on `PATH` (`cli/tests/cli_container.rs`); `config` output with and without the keys; no error of an untrusted build names `--no-container`; the existing question tests stay.
+
+### P5.2 — `apvm wp install` · S · medium · Depends: P5.1 · ∥ P5.5
+- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`: same `ContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `container_possible` before any site is reached; the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
+
+### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5
+- T3, T4, §3.10. `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/container/advice.rs`, `approval.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.
+- Tests: the function as a table: untrusted × PHP (newer, older, equal) × container's PHP (the system's, another, none) × presence (3) × each reason for no advice × already told; one probe per command over question, retry and build; hanging engine: question after at most 1 s, with the "does not answer" text; `--trust-fork`, none when served from the cache; `--no-container` typed: PHP warning without advice, no engine call; `-y` of `wp install` changes nothing; JSON samples; napi: no event, no engine call.
+
+### P5.4 — Node.js: builds · M · medium · Depends: P4.2 · ∥ P5.1, P7.1
+- `napi/src/{config.rs,apvm.rs,types.rs,progress.rs,error.rs,sites_install_build.rs}`, `napi/README.md`, `__tests__/container.test.ts` (fake engine; never commit generated files). §2.3 without `containerStatus` and `cleanContainers`. README and type comments: what it protects, and when to use it (untrusted code; a system PHP that is not the plugin's lowest).
+- Tests: each method takes the option; instance default and override by `container: false`; inside a container (facts injected): default builds there, the call's option is E1; error codes and `reason`; cached build without an engine; the `container_image` event; abort closes the container (fake engine records the end of stdin); types.
+
+### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · XS · easy · Depends: P2.4, P5.4 · ∥ P5.2, P5.3
+- `napi/src/{apvm.rs,types.rs}`, `napi/README.md`, `__tests__/container.test.ts`: `upkeep.rs` as P2.4's JSON has it, in camel case. Tests: images, no engine, dry run.
+
+### P6.1 — CI with real engines · M · medium · Depends: P5.1–P5.5 · ∥ P7.2
+- `.github/workflows/ci.yml`, job `container` on `ubuntu-24.04`, matrix `docker`, `podman`: P2.2's and P2.3's real tests; `apvm build` of WP Rocket and Imagify at a fixed commit, each with its lowest PHP; WP Rocket from a local clone (`--repo`) whose committed header says `Requires PHP:` the runner's own PHP version, with and without `--container`, then `diff -r` (F2); a local repository whose npm/composer scripts try what F15 lists and to read a host file and variable, make a link `imagify-x.zip → /etc/passwd`, print escapes and flood stdout; kill apvm mid-build. **Disk:** `du` of the data folder: ten builds leave no more than the first; after `container clean` as before (± 10 MB). Budget: 10 min. Docker Hub's limit (F45): one making per engine, images reused by all tests of the job; a 429 is retried after a pause, then reported as such.
+- `.github/workflows/container-pins.yml`, weekly, like `qa-pins.yml`, on `ubuntu-24.04` and `ubuntu-24.04-arm`: make every PHP version, compare download (received bytes), peak and kept with the table: not above it, not below half of it; open an issue on failure or when a newer PHP image or Composer exists.
+- macOS and Windows runners have no Linux engine: fake engine (macOS), arguments and pure parts (Windows).
+
+### P7.1 — Private libraries · S · medium · Depends: P4.2 · ∥ P5.1, P5.4
+- `Builder::private_libraries` (`core/src/build/plugins/mod.rs`), new `core/src/git/private.rs`, `core/src/build/container.rs`, `core/src/commands/checked_out.rs`. §3.11, T8. No plugin has a list yet, so nothing changes for users. A token that cannot read one, or none: `<plugin> needs the private repository <repo>, which apvm's GitHub token cannot read: use a token that can` (`Error::Build`).
+- `CheckedOut.token` and `run_local_build` promise that the token is only kept out of errors: change both comments to "and used to fetch the plugin's private libraries for a container build".
+- Tests with a stand-in builder and local repositories, no network: trusted: branch, tag, lock file; untrusted: only the default branch and tags in the bare repository, T8 before the fetch, once; no `refs/pull`; no fetch on a cache hit, a system build, or before an approval; the token in no argument, file or environment of the engine.
+
+### P7.2 — BackWPup · M · hard · Depends: P5.3, P7.1 · ∥ P6.1
+- `core/src/build/plugins/bwu.rs`: `supports_container`, the three of F6, `container_commands` (`COMPOSER_HOME=…`, no `--prefer-dist`, `rm` of the packages' `.git`, `npx --no-install gulp …` instead of `gulp` (F39), so the image needs no `gulp-cli`), `container_artifacts`. T7 in `cli/src/commands/build/approval{.rs,/local.rs,/source_repo.rs}`. READMEs, skill.
+- `dev-master` needs `master` to be `backwpup-shared`'s default branch (untrusted code gets no other): check it first; if it is not, name the branch in the list.
+- **Needs the user's token once, on this machine:** build `free`, `pro-de`, `pro-en` with `--no-container` and `--container`, same PHP, compare file by file. Differences must be explained before `supports_container` returns `true`. Everything else works without this phase.
+- Tests: commands and artifacts per variant; T7 in the three questions for BackWPup, not for WP Rocket; T4 now also for BackWPup.
+
+### P8.1 — Release 3.10.0 · S · easy · Depends: all (without P7.2: BackWPup answers E12) · ∥ –
+- Read README, skill and `--help` once as a whole: what is and is not protected (§3.4), engines tested, disk use, the limits. Bump pins (digests, Composer), run P6.1, skill check against the binary, usual release steps. Try once by hand: Docker Desktop or OrbStack on macOS, Windows with Docker Desktop if at hand. Add "bump the container pins" to the release checklist. Clear this plan as the other released ones. Publishing needs the user's word.
+
+## 7. Later, not in this plan
+
+- The firewall: [container-firewall](container-firewall.md). Prepared here: process 1 is a script of apvm's, root, and says `ready` before anything runs; error reasons can grow; what is reachable is said in one place (§2.2, §3.4).
+- Choosing the PHP: [container-php-choice](container-php-choice.md). Prepared here: every version with `+apvm-` is reserved and the plain mark means "lowest PHP"; `build.container.php` may be `null`; `ContainerRequest` can grow; image tags name the PHP.
+- The PHP difference as plain data for Node.js.
+- Tell at `wp install` that a zip's `platform_check.php` needs a newer PHP than the site has: catches F1 for system builds and every `--zip`.
+- A third answer at the question that switches the build to a container (D15).
+- `public.ecr.aws/docker/library` as a second source when Docker Hub refuses (same digests, F45).
+- A company's own certificate in the image.
+
+## 8. Lab
+
+OrbStack machine `apvm-docker-lab` (Debian 13, arm64, isolated, limited to 15 GB, 1.9 GB used, stopped, no secrets, no images). One user at a time: take `~/.cache/apvm-sup/lab.lock` first (common-rules.md). `orb start apvm-docker-lab`, `orb -m apvm-docker-lab bash`; `~/lab/README` explains rootless Docker 29, rootful Docker and Podman 5.4 and each script. `~/lab/v4` is this version: `keeper.sh`, `commit.sh` with the recipe, `size.sh`, `run1.sh` (both plugins on both engines), `race.sh`, `priv3.sh`, `shim/docker`; `~/lab/v3` the one with the firewall. Stop it with `orb stop apvm-docker-lab`, remove it with `orb delete apvm-docker-lab`.
+
+## 9. Not verified
+
+- BackWPup itself: `backwpup-pro` and its libraries are private. F6 comes from the published plugin, F7 and F39 from stand-ins; that it has a local `gulp` follows from how `gulp-cli` works; that `master` is the default branch of `backwpup-shared` is a guess (P7.2 checks).
+- Docker Desktop, Colima, Podman machine, macOS and Windows hosts, WSL2, a remote engine, SELinux, rootful Podman (failed to start in the lab for a reason of that machine), a cloud server's metadata service.
+- amd64: images made and started by emulation; no plugin built; PHP 8.0, 8.1, 8.3 not measured there (the table's margin covers what the others differ by).
+- The images were last measured from `public.ecr.aws` (F45); the making's order with one retry was run as a script, not as apvm's code.
+- F2 was compared with the first version's image, which had `gulp-cli` more. CI compares again.
+- Whether `docker ps` for the advice wakes a sleeping OrbStack or Desktop; the 1 s limit holds either way.
+- The told cost with engines other than Docker 29 with the containerd store and Podman 5.4.
+- E3's text for a stopped Podman machine; engines older than those two; Podman's words for a download limit.
+
+## 10. For the user
+
+1. **To do (P7.2):** one comparison build of BackWPup on this machine, with a token that can read `backwpup-archiver`, `backwpup-restore-shared` and `backwpup-shared`. Without it 3.10.0 ships without BackWPup in containers.
+2. **To know:** without the firewall a script in the container reaches the internet, the local network and services on this machine. Approved untrusted BackWPup code also gets the three private libraries. An older apvm's `config set` drops `container true` (D13).
