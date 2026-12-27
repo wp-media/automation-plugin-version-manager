@@ -513,7 +513,7 @@ async fn next_piece(stream: &mut Option<impl AsyncRead + Unpin>, piece: &mut [u8
 /// # Arguments
 ///
 /// * `command` - The engine's `run`
-fn shield_from_interrupt(command: &mut Command) {
+pub(crate) fn shield_from_interrupt(command: &mut Command) {
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
