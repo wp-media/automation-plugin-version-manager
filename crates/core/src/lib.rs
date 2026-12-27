@@ -73,6 +73,10 @@ use apvm_process as process;
 pub use apvm_config::Config;
 pub use error::{Error, Result};
 
+// What builds in a container need, so consumers have no direct dependency on
+// apvm-container.
+pub use apvm_container as container;
+
 // Re-export key types for convenience
 pub use apvm_process::ProcessScope;
 pub use build::BuildContext;
