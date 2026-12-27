@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1.1, P1.2, P3.1 and P3.2 are done, P1.3 is in audit. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1.1, P1.2, P2.3, P3.1 and P3.2 are done, P1.3 is in audit. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -47,7 +47,7 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1,
 | F33 | Two processes that make the same image at once both succeed; the loser's image stays untagged until `image prune -f --filter label=dev.apvm.image=<hash>` | lab |
 | F34 | Removing `alpine@sha256:…` in Docker also removes a tag `alpine:3.23` of the same image. `.RepoTags` of an image pulled by digest is `["…/alpine@sha256:…"]` on Docker 29 and `[]` on Podman. The rule of §3.3 kept the user's tagged image and removed the rest | lab, `race.sh`, both engines |
 | F35 | `docker commit` and `podman commit` write the container's environment into the image: a proxy with its password, from `~/.docker/config.json` or `http_proxy`. `--change 'ENV http_proxy= …'` removes it; at `run` the engine sets it again | lab |
-| F36 | Podman with `env_host`, `netns="host"`, `pidns="host"` in `containers.conf` hands over apvm's environment, network and processes; `--env-host=false --network private --pid private --ipc private` undoes it. **`privileged=true` there gives all capabilities in spite of `--cap-drop ALL`; `--privileged=false` undoes it.** For `volumes=[…]` there no option was found that undoes it. Docker has no `--pid private` and does not need it; `--privileged=false` is fine there | lab |
+| F36 | **Podman's `containers.conf` joins or gives away much by default,** and each has an option against it, in `isolation()` of `container/src/run.rs`: `env_host`, `env`, `netns`, `pidns`, `ipcns`, `utsns`, `cgroupns`, `cgroups="disabled"` (no limit holds), `privileged` (all capabilities in spite of `--cap-drop ALL`). **`podman exec` reads `privileged` there too,** whatever the container has: a full bounding set, until the `exec` gets `--privileged=false` itself. Podman also copies this machine's `/etc/hosts` (`--no-hosts`), and `mounts.conf` puts files into `/run/secrets` (an empty mount there hides them). **`volumes`, `mounts` and `devices`: no option; a file named in `CONTAINERS_CONF_OVERRIDE` with `volumes=[]`, `mounts=[]`, `devices=[]` undoes them** (local Podman). `userns`, `init`, `umask`, `pids_limit`, `read_only`, `default_capabilities` do no harm. `--unsetenv-all` needs Podman 4.0; a proxy from apvm's environment stays with it | lab, Podman 5.4; `run_e2e.rs`; Podman's release notes |
 | F37 | `docker ps` takes 9 ms, `podman ps` 20 ms; an engine that accepts and never answers is ended by a 1 s limit | lab |
 | F38 | A step over the memory limit exits 137 and the container lives on. `fallocate` of 5 GiB was seen by the disk watch only after 11 s on btrfs, whose free-space number lags | lab |
 | F39 | A local `gulp` (every project with a gulpfile has one, as `gulp-cli` needs it) brings the command: `npx --no-install gulp free …` works without `gulp-cli` | lab, stand-in project |
@@ -60,6 +60,9 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1,
 | F46 | **`config.platform.php` in a `composer.json` is the PHP Composer picks libraries for, whatever runs it.** BackWPup pins `7.4`: its zip does not depend on the system's PHP that way (published plugin: platform check 70400). WP Rocket and Imagify pin none. Composer takes `7` as 7.0 and a number (`7.4` without quotes) as absent | the audit of P1.3, reproduced; Composer 2.11.3 (`show --platform`); their public `composer.json` |
 | F47 | With `DOCKER_HOST` set, Docker's context is `default`, whatever machine that is; `docker context inspect` with `{{.Name}} {{.Endpoints.docker.Host}}` tells the address too, without the engine | lab |
 | F48 | **An engine's `run` stopped between its `create` and its `start` leaves its container for good.** Killed: 5 of 40 starts on Docker, 13 of 40 on Podman, of status `created` (Podman also `initialized` and `Storage`, seen with `ps --external`), with volumes, on Podman also volumes alone. Interrupted by Ctrl-C: one ran on. **Docker under load can also miss an end of stdin that comes before the start:** one container of some 240, with 40 starts at once, ran on, and killing its client did not help. As apvm does it now (§3.4): the CLI and an apvm that goes on left none, with 1, 5 and 40 at once; `process.exit()` and Ctrl-C none but that one. 40 at once took up to 68 s to be gone | lab, `container/tests/engine_e2e.rs` and scripts around it |
+| F49 | When the container ends, an `exec` client in it ends within 0.1 s: status 137, on Podman also 255. Later ones: 1 (Docker), 125 (Podman). A process that a step leaves behind with stdout open holds Docker's client for 2 s, Podman's not at all | lab |
+| F50 | Without a terminal the engines' "detach" bytes (Ctrl-P Ctrl-Q) in the stdin of `exec -i` are bytes like others | lab |
+| F51 | Podman refuses `--filter status=dead`; `{{.State}}` and `{{.RunningFor}}` of `ps` are worded alike in both | lab |
 
 ## 2. What the user gets
 
@@ -188,13 +191,15 @@ impl Held {
 impl Engine { pub async fn missing(&self, php: Php) -> Result<Option<Cost>>; }  // None: the image is there
 impl Engine { pub async fn image(&self, php: Php) -> Result<Image>; }           // makes what is missing
 // run.rs
-impl Engine { pub async fn start(&self, image: &Image, limits: Limits) -> Result<Container>; }
-impl Container {                                                                // on top of Held
+pub struct Limits { time, free, idle }                       // Limits::of(build's time limit)
+impl Engine { pub async fn start(&self, image: &str, limits: Limits) -> Result<Container>; } // removes leftovers first
+impl Container {                                             // on top of Held
     pub fn exec(&self, dir: &str, command: &str) -> tokio::process::Command;
-    pub async fn put(&self, tar: File) -> Result<()>;
-    pub async fn list(&self, dir: &str, glob: &str) -> Result<Vec<String>>;
-    pub async fn get(&self, path: &str, to: File, most: u64) -> Result<u64>;
-    pub async fn ended(&mut self) -> Option<End>;                               // Deadline | DiskFull | Other(status)
+    pub async fn put(&mut self, tar: File) -> Result<()>;
+    pub async fn find(&mut self, dir: &str, glob: &str) -> Result<String>;             // the one file's name
+    pub async fn get(&mut self, path: &str, to: File, most: u64) -> Result<u64>;
+    pub async fn ended(&mut self) -> Option<End>;            // Deadline | DiskFull | Other(status); waits up to 3 s
+    pub async fn failure(&mut self, step: &str, code: Option<i32>) -> Option<Error>;   // None: the step's own fault
     pub async fn finish(self);
 }
 ```
@@ -262,35 +267,15 @@ composer --version
 
 ### 3.4 Container
 
-```sh
-<engine> run -i --rm --pull=never --name apvm-build-<pid>-<8 random hex> --label dev.apvm.container=1 \
-  <Docker: --network bridge --ipc private | Podman: --network private --ipc private --pid private --env-host=false> \
-  --privileged=false --user 0:0 --cap-drop ALL --security-opt no-new-privileges --read-only \
-  --tmpfs /tmp:size=64m,mode=1777 -v /work \
-  --pids-limit 2048 --memory 4g --memory-swap 4g <image> bash -c "<keeper>" keeper <seconds> 1048576
-<engine> exec --user 1000:1000 -w <dir> -e HOME=/work/home -e TMPDIR=/work/tmp -e CI=1 <name> sh -c 'umask 022; <command>'
-```
+`container/src/run.rs` has the arguments of `run` and `exec`, each with its reason, and `run/tests.rs` pins them. In short: root without capabilities as process 1, the steps as user 1000 with `--privileged=false`, `no-new-privileges`, a read-only system, `/work` as the container's own volume, 64 MB of `/tmp`, 4 GiB of memory without swap, 2 048 processes, networks and namespaces of its own (F36). A step is `sh -c 'umask 022; cd -- "$1" || exit 1; shift; <command>' sh <dir>` with `HOME`, `TMPDIR`, `CI=1`: `cd` and not the engine's `-w`, as the folder may be a link by then, which engines have followed out of a container (CVE-2024-21626).
 
-`<keeper>` is process 1, a constant in apvm (changing it needs no new image). It lives as long as apvm holds its stdin, and ends at the deadline or when the disk gets full. It is root without any capability, so that the steps, another user, cannot touch it (F15). Tested text:
+Process 1 is `container/src/keeper.sh`, a part of apvm (changing it needs no new image). It lives as long as apvm holds its stdin. It ends by itself at the deadline, when the disk gets full, when it cannot look at the disk any more (a step used up all processes), and when no sources came within 10 minutes (a container that nobody holds, F48). The steps, another user, cannot touch it (F15).
 
-```bash
-# Process 1 of a build container. $1 most seconds, $2 least free KiB in /work
-end=$((SECONDS + $1)); echo ready
-while :; do
-  read -r -t 1 _; rc=$?
-  [ $rc -ne 0 ] && [ $rc -le 128 ] && exit 0 # apvm let go of stdin, or is gone
-  [ $SECONDS -ge $end ] && { echo deadline; exit 3; }
-  # free blocks, block size, all inodes (0: the file system has no fixed number), free inodes
-  read -r blocks size inodes left <<<"$(stat -f -c '%a %S %c %d' /work)"
-  [ $((blocks * size / 1024)) -lt "$2" ] && { echo "disk $((blocks * size / 1024)) KiB"; exit 4; }
-  [ "$inodes" -gt 0 ] && [ "$left" -lt 20000 ] && { echo "disk $left inodes"; exit 4; }
-done
-```
-
-- **What it protects, to be said truthfully everywhere** (README, skill, npm README). A script cannot read this machine's files, environment, keys, apvm's token and cache. It can: read the sources it was given; send them out; reach the internet, the local network, other containers and services on this machine (their open ports; with OrbStack also those for `127.0.0.1` only; on a cloud server probably its metadata service); put anything into the zip. **From the engine's own settings** it also gets proxy addresses, maybe with a password, and, with Podman, folders named under `volumes` in `containers.conf` (F36).
-- **Three layers against leftovers:** the pipe (F13); the deadline (build limit + 60 s, without a limit 24 h) for a remote engine whose connection dies unnoticed, and for a container that missed the end of stdin (F48); at the next container build and in `container clean`, `rm -f -v` of apvm-labelled containers with status `exited` or `dead`, and of those `created` or `initialized` more than an hour ago (F48: the engine's program was killed while one starts, by a hanging engine's time limit or by others; younger ones may be another apvm's) (`-v`: F19).
-- **Cancel:** the clients start through `apvm_process::spawn`; a dropped future kills them, which ends a running container. No clean-up command has to run. **While a container starts, its `run` is not stopped** (F48): it has a process group of its own (Ctrl-C) and is in no `ProcessScope` (`process.exit()`), so that the end of apvm only closes its stdin. A start that is given up goes on in a blocking task, which waits until the container runs, closes stdin and waits for the end, 60 s at most; the CLI's exit waits 2 s for it. A start that takes too long gets 10 s more and is then killed. What cannot be solved, as nobody is left to act: apvm ends in that moment and the engine hangs (the client stays until the engine answers or stops), or Docker misses the end of stdin (the deadline above ends it).
+- **What it protects, to be said truthfully everywhere** (README, skill, npm README). A script cannot read this machine's files, environment, keys, apvm's token and cache. It can: read the sources it was given; send them out; reach the internet, the local network, other containers and services on this machine (their open ports; with OrbStack also those for `127.0.0.1` only; on a cloud server probably its metadata service); put anything into the zip. **From the engine's own settings** it also gets proxy addresses, maybe with a password, and, with Podman, what `volumes`, `mounts` and `devices` in `containers.conf` name (F36).
+- **Three layers against leftovers:** the pipe (F13); the deadline (build limit + 60 s, without a limit 24 h) for a remote engine whose connection dies unnoticed, and the 10 minutes for a container that missed the end of stdin (F48); at the next container build and in `container clean`, `rm -f -v` of apvm-labelled containers that ended, and of those `created` or `initialized` more than an hour ago (F48: the engine's program was killed while one starts, by a hanging engine's time limit or by others; younger ones may be another apvm's) (`-v`: F19).
+- **Cancel:** the clients start through `apvm_process::spawn`; a dropped future kills them, which ends a running container. No clean-up command has to run. **While a container starts, its `run` is not stopped** (F48): it has a process group of its own (Ctrl-C) and is in no `ProcessScope` (`process.exit()`), so that the end of apvm only closes its stdin. A start that is given up goes on in a blocking task, which waits until the container runs, closes stdin and waits for the end, 60 s at most; the CLI's exit waits 2 s for it. A start that takes too long gets 10 s more and is then killed. What cannot be solved, as nobody is left to act: apvm ends in that moment and the engine hangs (the client stays until the engine answers or stops), or Docker misses the end of stdin (process 1 ends after 10 minutes without sources).
 - **Step limit:** dropping the `exec` client does not stop the process inside; the build then ends and the container with it.
+- **All processes used up** by a step: process 1 cannot start `stat` any more; bash tries for 15 s and ends, with the container (lab).
 - **Limits are for accidents:** memory 4 GiB without swap and 2 048 processes are real limits. Disk is not: engines have none for a volume, so a hostile script can fill the engine's disk for some seconds (F38) until process 1 sees it; then all of it is deleted. The docs say so.
 
 ### 3.5 Sources in, zips out
@@ -298,7 +283,7 @@ done
 - **In:** a tar stream to `exec -i --user 1000:1000 <name> sh -c 'umask 022; mkdir -p /work/home /work/tmp && exec tar -xf - -C /work'`. **This `mkdir` makes the `HOME` and `TMPDIR` of the steps**; nothing else does. The tar is made by `build::sources::pack` (`core/src/build/sources.rs`; `tar` 0.4.47, writing only) in a file without a name in the build's private workspace: `/work/<clone dir>/…` of the work tree without anything named `.git`, plus a new `.git`. Links as links, never followed; owner 0; mode 0755 or 0644, times kept (a zip holds them). Where git says that the disk keeps no executable bit or no links (`core.fileMode`, `core.symlinks`: Windows), both come from the commit.
 - **`.git` is a new one with the built commit only:** its objects (`pack-objects --revs`, cut off as for `--depth=1`), `HEAD` on the same branch or detached, `shallow`, `read-tree`, and the name of the one tag that `git describe --tags --exact-match` gives (an annotated one without its text). Put together, not fetched: a fetch writes this machine's path into `FETCH_HEAD`, and `git init` copies the user's template with its hooks. The scripts have internet access, and a `--repo` clone holds every local branch. Composer writes the branch into the zip and BackWPup needs the commit hash, so there must be one. No remote, no reflog.
 - **One difference to a system build:** Composer writes the root package's version into `vendor/composer/installed.php`, which Imagify's zip keeps. With a tag at the commit it is the same (`v2.3.5`). Without one, for a detached commit or a feature branch, Composer names the nearest main branch it finds (`dev-develop`) on the system; in the container it finds none and writes `dev-<sha>` or `dev-<branch>`. Accepted: the same text would need the name of another branch, which may be private in a `--repo` clone.
-- **Out:** `list` = `exec … find <dir> -maxdepth 1 -type f -name '<glob>'`; exactly one name per pattern, matching `^[A-Za-z0-9._+-]{1,200}$` and the pattern. `get` = `exec … cat <path>` into a new file on the host, stopped at 256 MiB, the zip check's own limit. No archive of the container's making is unpacked.
+- **Out:** `find` asks `find <dir> -maxdepth 1 -type f -name <glob> -print0` and takes exactly one name, checked again on the host: 1–200 characters of `A-Za-z0-9._+-`, not starting with `.` or `-`, matching the pattern (only `*` has a meaning). `get` = `cat <path>` into a new file on the host, stopped at 256 MiB, the zip check's own limit, and after 10 minutes (a pipe in the zip's place). All are arguments, none is part of a shell's text. No archive of the container's making is unpacked.
 - **Check of the zip** before it is cached or delivered: `staging::inspect`, as `commands/licensed.rs` uses it, which refuses links, `..` and a wrong root folder.
 - What a step prints is kept to its last 4 MiB per stream (F24), and shown only on failure: credentials removed as today, then escaped (§2.4).
 
@@ -463,11 +448,13 @@ Order, at most three workers:
 - Tests: hash changes with each input; exact arguments and order; nothing made when both images exist; only PHP when the base exists, with its own cost; cost sums; space check: enough, too little, remote engine, other host name, folder missing (the last three: no check); failure texts, the lab's 429 message included. Clean-up: digest with `["…@sha256:…"]`, `[]`, `null` removed, with a real tag kept, absent, in use (the remove fails: no error); nothing without apvm's label otherwise; old images: 23 h, 25 h, in use, PHP before base. `run` that fails once after a good `pull` is retried once, twice is E5; a failed `pull` is not retried. Clean-up failures do not fail the build; dropped mid-way closes stdin.
 - Done: also a real-engine test: PHP 7.4 and 8.4 made, base shared, no proxy value in the image, no pinned image left, the user's `alpine:3.23` tag kept, two makers at once, `docker system df` shows no build cache.
 
-### P2.3 — The container · M · medium · Depends: P1.1, P2.1 · ∥ P2.2
-- `container/src/{run.rs,keeper.sh}`. §3.4, §3.5's `put`/`list`/`get`, E6, E8 during, E9. Wait for `ready` at most 60 s. After a failed `exec`, ask `ended()` for up to 3 s and prefer its reason to the engine's text. `finish` never fails a build.
-- Every value in a `sh -c` text is a constant or matches `[A-Za-z0-9._+/-]`; the glob is quoted.
-- Tests (fake engine): exact arguments of `run` and `exec` for both kinds; each end reason; `put` makes `/work/home` and `/work/tmp`; names refused by `list`; `get` over the limit; dropped `Container` closes stdin; two at once have different names. Real engine: **`mktemp -d` and `cd ~` work in a step**; client killed; process 1 cannot be signalled, nor its environment or stdin opened; no capability, also with Podman's `privileged=true`, `env_host`, `netns`, `pidns` in `containers.conf`; disk and memory limits. It needs an image: made by P2.2, or before that merge `alpine` with `bash` and a user 1000, made by the test.
-- Done: after each real-engine test no container and no volume is left.
+### P2.3 — The container · done · ∥ P2.2
+§3.2 has what it offers, §3.4 the reasons. For later phases:
+- `start` takes the image's name (`image.name()`). **Pack the sources before it:** `put` must come within `Limits::idle` (10 minutes), and makes `/work/home` and `/work/tmp`.
+- After each step that failed ask `failure(label, code)` first (up to 3 s); `None`: the step's own stderr is the reason. After a step that was stopped (step limit), only `finish` or drop.
+- `put` that fails without the container's end is E6 (`the sources could not be copied in: …`); `find` and `get` give E11.
+- P2.4: `Engine::remove_leftovers` and `leftovers` (crate-private) are the containers' part of `clean`.
+- Real engine: `container/tests/run_e2e.rs`, which makes its own small image; also for P6.1. It needs an engine without other containers.
 
 ### P2.4 — `apvm container` · S · easy · Depends: P2.2, P2.3, P3.1 · ∥ P3.3, P4.1
 - `container/src/upkeep.rs` (`status`, `clean`), `container/src/lib.rs`, `cli/src/commands/container.rs`, `cli/src/commands/container/json.rs`, `main.rs`, `uninstall.rs`. JSON of `status`: `{"container": {"inside": bool, "engine": "docker"|null, "context": …, "problem": {"reason", "message"}|null, "images": [{"tag", "php": "7.4"|null, "bytes", "created", "current": bool}], "bytes": n}}`. An image's `bytes`: `image inspect`'s `.Size` for the base, minus the base's for a PHP image (that number includes the base; F31's engines agree with `du`). Never makes an image; exit 0 also without an engine.
@@ -539,6 +526,7 @@ Order, at most three workers:
 ## 7. Later, not in this plan
 
 - The firewall: [container-firewall](container-firewall.md). Prepared here: process 1 is a script of apvm's, root, and says `ready` before anything runs; error reasons can grow; what is reachable is said in one place (§2.2, §3.4).
+- `volumes`, `mounts` and `devices` of Podman's settings kept out: `CONTAINERS_CONF_OVERRIDE` with a file of apvm's for its `run` (F36); to be decided what happens to the user's own override.
 - Choosing the PHP: [container-php-choice](container-php-choice.md). Prepared here: every version with `+apvm-` is reserved and the plain mark means "lowest PHP"; `build.container.php` may be `null`; `ContainerRequest` can grow; image tags name the PHP.
 - The PHP difference as plain data for Node.js.
 - Tell at `wp install` that a zip's `platform_check.php` needs a newer PHP than the site has: catches F1 for system builds and every `--zip`.

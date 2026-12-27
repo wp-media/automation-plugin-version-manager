@@ -415,17 +415,21 @@ async fn a_step_that_uses_up_all_processes_ends_with_the_container() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     let mut container = start(&engine).await;
-    let bomb = "b() { b | b & }; b; while :; do :; done";
+    // A shell that cannot fork ends; `exec` keeps its place, so that process 1
+    // finds none free
+    let bomb = "echo 'trap \"exec sh /work/bomb\" EXIT; while :; do sleep 300 & done' >bomb; \
+                sh bomb >/dev/null 2>&1 &";
+    does(&container, bomb).await;
     let started = Instant::now();
-    let mut command = container.exec("/work", bomb);
-    let run = apvm_process::output_tail(&mut command, 1 << 20);
-    let ended = tokio::time::timeout(Duration::from_secs(45), run).await;
-    let ended = ended.map(|tail| tail.map(|tail| tail.output.status));
-    println!(
-        "all processes used up: {ended:?} after {:?}",
-        started.elapsed()
-    );
-    println!("the container: {:?}", container.ended().await);
+    let end = loop {
+        if let Some(end) = container.ended().await {
+            break end;
+        }
+        assert!(started.elapsed() < Duration::from_secs(45), "it lives on");
+    };
+    println!("the container ended after {:?}", started.elapsed());
+    // bash gives up after 15 s and ends
+    assert!(matches!(end, End::Other(_)), "{end:?}");
     container.finish().await;
     nothing_is_left(&engine, "all processes used up").await;
 }
@@ -467,7 +471,7 @@ async fn it_ends_by_itself_at_its_limits() {
     nothing_is_left(&engine, "unused").await;
 
     let mut container = start(&engine).await;
-    let eat = "awk 'BEGIN { x = \"0123456789abcdef\"; while (1) x = x x }'";
+    let eat = "awk 'BEGIN { while (1) a[i++] = sprintf(\"%1000000s\", \"\") }'";
     let (code, ..) = step(&container, "/work", eat).await;
     let error = container.failure("npm ci", code).await.expect("a reason");
     let text = "'npm ci' was killed, most likely for memory";
@@ -541,16 +545,22 @@ async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
         let run = [&head, options, &[MADE_IMAGE, "sh", "-c", command]].concat();
         ask(&engine, &run).await.expect("a container");
     }
+    // As one that another apvm is about to start
+    let young = ["create", "--name", "apvm-e2e-young"];
+    let young = [&young, &ours[..], &[MADE_IMAGE, "true"]].concat();
+    ask(&engine, &young).await.expect("a container");
     let ended = ask(&engine, &["wait", "apvm-e2e-ended", "apvm-e2e-other"]).await;
     ended.expect("their end");
     start(&engine).await.finish().await;
     let (containers, volumes) = left(&engine).await;
-    let rest = ["rm", "-f", "-v", "apvm-e2e-runs", "apvm-e2e-other"];
-    ask(&engine, &rest).await.expect("the rest");
-    assert!(!containers.contains("ended"), "{containers}");
-    assert!(containers.contains("runs"), "{containers}");
-    assert!(containers.contains("other"), "{containers}");
-    assert_eq!(volumes.lines().count(), 1, "{volumes}");
+    let rest = ["apvm-e2e-runs", "apvm-e2e-other", "apvm-e2e-young"];
+    let removed = ask(&engine, &[&["rm", "-f", "-v"], &rest[..]].concat()).await;
+    removed.expect("the rest");
+    assert!(!containers.contains("apvm-e2e-ended"), "{containers}");
+    for name in rest {
+        assert!(containers.contains(name), "{name}: {containers}");
+    }
+    assert_eq!(volumes.lines().count(), 2, "{volumes}");
     nothing_is_left(&engine, "leftovers").await;
 }
 

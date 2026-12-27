@@ -10,7 +10,7 @@
 //! - A step is an unprivileged user without any capability, on a read-only
 //!   system, with limits. It cannot touch process 1 (`keeper.sh`), which ends
 //!   the container. Podman's own settings (`containers.conf`) could undo most
-//!   of that, so every one of it is said on the command line ([`isolation`]).
+//!   of that, so every one of it is said on the command line (`isolation`).
 //! - Nothing of this machine goes in but the tar of [`Container::put`]. Two
 //!   things the engine adds by itself, and no option stops it: a proxy's
 //!   address, and folders and devices named in `containers.conf`.
@@ -55,8 +55,8 @@ const FIND_LIMIT: Duration = Duration::from_secs(60);
 /// a remote engine, and an end when a script put a pipe in the zip's place.
 const GET_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-/// How much is kept of the names [`Container::find`] gets.
-const NAMES_KEPT: usize = 64 * 1024;
+/// How much is kept of a list that the engine or the container gives.
+const LIST_KEPT: usize = 64 * 1024;
 
 /// The free space on the engine's disk below which a build is stopped.
 pub const LEAST_FREE: u64 = 1 << 30;
@@ -154,8 +154,8 @@ pub struct Container {
 }
 
 impl Engine {
-    /// Starts the container of a build. First it removes what stopped
-    /// containers of apvm are left, as after a crash of the engine.
+    /// Starts the container of a build. First it removes what is left of
+    /// earlier ones, as after a crash of the engine.
     ///
     /// # Arguments
     ///
@@ -168,7 +168,7 @@ impl Engine {
     /// [`Error::Start`], as from [`Held::start`].
     pub async fn start(&self, image: &str, limits: Limits) -> Result<Container> {
         // Best effort: another apvm may be doing the same
-        let _ = timeout(LEFTOVERS_LIMIT, self.remove_ended()).await;
+        let _ = timeout(LEFTOVERS_LIMIT, self.remove_leftovers()).await;
         let args = run_args(self.kind(), image, limits);
         let held = Held::start(self, "build", &args, READY, READY_LIMIT).await?;
         Ok(Container {
@@ -177,26 +177,30 @@ impl Engine {
         })
     }
 
-    /// Removes apvm's containers that have ended, with their volumes. Never
+    /// Removes what is left of apvm's containers, with their volumes. Never
     /// fails: what cannot be removed stays.
-    pub(crate) async fn remove_ended(&self) {
-        let mut ps = self.command();
-        ps.args(["ps", "-a", "-q", "--filter"])
-            .arg(format!("label={LABEL}"));
-        for state in ended_states(self.kind()) {
-            ps.arg("--filter").arg(format!("status={state}"));
-        }
-        let Ok(listed) = apvm_process::output_tail(&mut ps, NAMES_KEPT).await else {
-            return;
-        };
-        let ids = String::from_utf8_lossy(&listed.output.stdout).into_owned();
-        // A wrapper around the engine may print more than ids
-        let is_id = |line: &&str| !line.is_empty() && line.bytes().all(|b| b.is_ascii_hexdigit());
-        let ids: Vec<&str> = ids.lines().map(str::trim).filter(is_id).collect();
-        if listed.output.status.success() && !ids.is_empty() {
+    pub(crate) async fn remove_leftovers(&self) {
+        let ids = self.leftovers().await;
+        if !ids.is_empty() {
             let mut rm = self.command();
             rm.args(["rm", "-f", "-v"]).args(ids);
-            let _ = apvm_process::output_tail(&mut rm, NAMES_KEPT).await;
+            let _ = apvm_process::output_tail(&mut rm, LIST_KEPT).await;
+        }
+    }
+
+    /// The ids of apvm's containers that nobody uses any more
+    /// ([`is_left_over`]); none if the engine does not tell.
+    async fn leftovers(&self) -> Vec<String> {
+        let mut ps = self.command();
+        ps.args(["ps", "-a", "--filter"])
+            .arg(format!("label={LABEL}"))
+            .args(["--format", "{{.ID}} {{.State}} {{.RunningFor}}"]);
+        match apvm_process::output_tail(&mut ps, LIST_KEPT).await {
+            Ok(listed) if listed.output.status.success() => {
+                let lines = String::from_utf8_lossy(&listed.output.stdout);
+                lines.lines().filter_map(is_left_over).collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -288,7 +292,7 @@ impl Container {
             "-print0",
         ];
         let mut find = self.held.exec(&AS_BUILD_USER, &wanted);
-        let found = apvm_process::output_tail(&mut find, NAMES_KEPT);
+        let found = apvm_process::output_tail(&mut find, LIST_KEPT);
         let (code, why) = match timeout(FIND_LIMIT, found).await {
             Ok(Ok(found)) if found.output.status.success() => {
                 return the_only_one(&found.output.stdout, dir, glob).map_err(|why| self.bad(&why));
@@ -404,17 +408,28 @@ impl Container {
     }
 }
 
-/// The states of a container that has ended, in the engine's words: Podman
-/// refuses Docker's `dead`.
+/// The id in a line `<id> <state> <age>` of `ps` if that container is left over:
+/// it has ended, or was made more than an hour ago and never started, as its
+/// engine's program was killed in between. A younger one may be about to start.
+///
+/// Both engines word the age alike, `5 minutes ago`, `About an hour ago`. It is
+/// the engine's own clock, which may be another machine's.
 ///
 /// # Arguments
 ///
-/// * `kind` - The engine
-const fn ended_states(kind: Kind) -> &'static [&'static str] {
-    match kind {
-        Kind::Docker => &["exited", "dead"],
-        Kind::Podman => &["exited"],
-    }
+/// * `line` - The line; a wrapper around the engine may print others
+fn is_left_over(line: &str) -> Option<String> {
+    const LONG: [&str; 5] = ["hour", "day", "week", "month", "year"];
+    let mut words = line.split_whitespace();
+    let (id, state) = (words.next()?, words.next()?);
+    let is_old = words.any(|word| LONG.contains(&word.trim_end_matches('s')));
+    let left = match state {
+        "exited" | "stopped" | "dead" => true,
+        "created" | "initialized" => is_old,
+        _ => false,
+    };
+    let is_id = id.len() >= 12 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (left && is_id).then(|| id.to_string())
 }
 
 /// The options that keep apart what the engine's own settings may join.

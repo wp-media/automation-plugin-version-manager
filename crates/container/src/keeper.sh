@@ -11,7 +11,8 @@ while :; do
   [ -n "$idle" ] && [ $SECONDS -ge "$idle" ] && { echo unused; exit 5; }
   # free blocks, block size, all inodes (0: the file system has no fixed number), free inodes
   read -r blocks size inodes left <<<"$(stat -f -c '%a %S %c %d' /work)"
-  # No answer, as when a step uses up all processes: nobody watches the disk
+  # Nobody watches the disk. bash ends by itself, after 15 s, when a step has
+  # used up all processes and `stat` cannot start
   [ -n "$left" ] || { echo unwatched; exit 5; }
   [ $((blocks * size / 1024)) -lt "$2" ] && { echo "disk $((blocks * size / 1024)) KiB"; exit 4; }
   [ "$inodes" -gt 0 ] && [ "$left" -lt 20000 ] && { echo "disk $left inodes"; exit 4; }

@@ -7,6 +7,6 @@ crates/sites/tests/fixtures/** -text
 # test inputs: the on-disk compatibility tests need them byte-exact.
 crates/storage/tests/fixtures/** -text
 
-# Shell scripts that are compiled into apvm and run in a container: CRLF from
-# a Windows checkout would break every line of them.
+# Shell scripts that apvm embeds and runs in containers: with CRLF they fail,
+# and the image would get another name than on other systems.
 crates/container/src/**/*.sh text eol=lf

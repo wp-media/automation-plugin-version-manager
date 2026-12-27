@@ -11,11 +11,13 @@
 //!   the one way to run its program. [`presence()`] is the quick question for
 //!   advice.
 //! - [`held::Held`]: a container that is gone when apvm is.
+//! - [`run::Container`]: the container of one build: sources in, commands, the
+//!   zip out. What runs in it may be hostile.
 //! - [`Error`]: every reason why there is no container build, with its text.
 //!   What others say in it is a [`shown::Shown`], safe to print.
 //!
 //! apvm-core re-exports it as `apvm_core::container`; no build uses it yet, and
-//! [`image`] and [`run`] are still empty.
+//! [`image`] is still empty.
 
 pub mod engine;
 pub mod error;

@@ -139,30 +139,53 @@ fn a_container_starts_with_exactly_these_options() {
 }
 
 #[test]
-fn what_has_ended_is_removed_first() {
-    let ps = "ps -a -q --filter label=dev.apvm.container=1 --filter status=exited";
-    for (kind, ps) in [
-        (Kind::Docker, format!("{ps} --filter status=dead")),
-        (Kind::Podman, ps.to_string()),
+fn what_is_left_over_is_removed_first() {
+    test(|| async {
+        let setup = Setup::docker("");
+        let ps = "cat <<'E'\nEmulating Docker\n0a1b2c3d4e5f exited 2 minutes ago\n\n\
+                  aaaaaaaaaaaa running 2 days ago\nff00ff00ff00 created 3 hours ago\nE";
+        setup.fake.answer("ps", ps);
+        // That it fails is no matter
+        setup.fake.answer("rm", "exit 1");
+        let _container = setup.container().await;
+        let calls: Vec<String> = setup.fake.calls().iter().map(|c| c.join(" ")).collect();
+        let ps = "ps -a --filter label=dev.apvm.container=1 \
+                  --format {{.ID}} {{.State}} {{.RunningFor}}";
+        assert_eq!(calls[0], ps);
+        assert_eq!(calls[1], "rm -f -v 0a1b2c3d4e5f ff00ff00ff00");
+        assert!(calls[2].starts_with("run "), "{calls:?}");
+    });
+}
+
+#[test]
+fn left_over_is_what_ended_or_never_started_for_an_hour() {
+    for (state, left) in [
+        ("exited Less than a second ago", true),
+        ("dead 3 seconds ago", true),
+        ("stopped 3 seconds ago", true),
+        ("created About a minute ago", false),
+        ("created 59 minutes ago", false),
+        ("created About an hour ago", true),
+        ("initialized 2 days ago", true),
+        ("created 5 weeks ago", true),
+        ("created", false),
+        ("running 2 years ago", false),
+        ("paused 2 months ago", false),
+        ("removing 2 hours ago", false),
+        ("", false),
     ] {
-        test(move || async move {
-            let setup = Setup::new(kind, "");
-            let ids = "echo Emulating; echo; echo 0a1b2c3d4e5f; echo ' ff00ff00ff00 '; echo --all";
-            setup.fake.answer("ps", ids);
-            // That it fails is no matter
-            setup.fake.answer("rm", "exit 1");
-            let _container = setup.container().await;
-            let calls: Vec<String> = setup.fake.calls().iter().map(|c| c.join(" ")).collect();
-            assert_eq!(calls[0], ps);
-            assert_eq!(calls[1], "rm -f -v 0a1b2c3d4e5f ff00ff00ff00");
-            assert!(calls[2].starts_with("run "), "{calls:?}");
-        });
+        let id = "0a1b2c3d4e5f";
+        let found = is_left_over(&format!("{id} {state}"));
+        assert_eq!(found.as_deref(), left.then_some(id), "{state}");
+    }
+    for id in ["--all", "deadbeef", "0a1b2c3d4e5g", "Emulating"] {
+        assert_eq!(is_left_over(&format!("{id} exited 1 day ago")), None);
     }
 }
 
 #[test]
 fn nothing_is_removed_when_the_engine_does_not_know() {
-    for ps in ["", "echo 0a1b2c3d4e5f; exit 1", "echo unknown"] {
+    for ps in ["", "echo 0a1b2c3d4e5f exited; exit 1", "echo unknown"] {
         test(move || async move {
             let setup = Setup::docker("");
             setup.fake.answer("ps", ps);
@@ -482,6 +505,9 @@ fn a_file_that_cannot_be_read_or_written_is_told() {
         let to = File::open(setup.path("docker")).expect("a file");
         let error = container.get("/work/a.zip", to, 99).await;
         assert_eq!(error.expect_err("not writable").reason(), "badResult");
+        // A file system with a lower limit is not a file that is too large
+        const EFBIG: i32 = 27;
+        assert!(!is_over_limit(&io::Error::from_raw_os_error(EFBIG)));
     });
 }
 
