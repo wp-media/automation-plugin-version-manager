@@ -57,12 +57,14 @@ pub fn edit(
     input: &mut impl Input,
 ) -> Result<Outcome, Failure> {
     check_shapes(args).map_err(failure)?;
-    store.check_writable().map_err(failure)?;
     let new_name = args.new_name.as_deref().map(str::trim);
     let typed = new_name.map(|name| ("--name", name));
     let old = store
         .get_unless_typed(&args.name, typed.as_slice())
         .map_err(failure)?;
+    // Root can read another user's licenses, but must not change them: say so
+    // before asking for a key that could not be stored.
+    store.check_writable().map_err(failure)?;
     if let Some(name) = new_name.filter(|name| *name != old.name()) {
         ensure_free(store, name).map_err(taken_or_failed)?;
     }

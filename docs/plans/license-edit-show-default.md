@@ -93,7 +93,7 @@ What `apvm build` does (first row that fits; "takes a license" = only `wp-rocket
 | D10 | **WL D16 with the default:** the same check (`LicenseStore::get_unless_typed`) over the same `typed()` lists. Where the default does not count, and with `--no-license`, `licenses.json` is not read, so a key typed as another value shows as in 3.8.0 | One path: the default only supplies the *name*, all after that is the code of `--license` |
 | D11 | **`--no-license` is protected like `--license`, by the same rule:** any argument that starts with dashes and `license`, `licence`, `no-license` or `no-licence` (prefix, any case, any dash, every command). clap's refusals next to it quote nothing typed (`'…'` for `--no-license=SECRETx`); `list --no-license` keeps its quote (`quotes_no_value`), a misspelling such as `--no-licence` or `--no-license-foo` loses it, as `--licensefoo` today. As a value of `build` or `wp install` it is refused (exit 2) | One rule instead of two. The last part is a security rule: a pasted `–no-license` would become `[OUTPUT]` and the default would apply |
 | D12 | **`edit`: key only by `--new-key` (prompt) or `--key-stdin`** (one line from a pipe; on a terminal it asks, as in `add`). Not `--key`: next to `server edit --key <PATH>` it invites a value | WL D5 |
-| D13 | **`edit` checks all it can before it asks for the key:** new name and email (shape), the file, the license, a taken new name. Then writes only if the license is still exactly the one it started from, under the lock; else `inventory_changed` | WL §4 (no lock during a question); same rule as `remove` |
+| D13 | **`edit` checks all it can before it asks for the key:** new name and email (shape), the license, whether the file may be changed, a taken new name. Then writes only if the license is still exactly the one it started from, under the lock; else `inventory_changed` | WL §4 (no lock during a question); same rule as `remove` |
 | D14 | **No option given: exit 2** (clap group, as `server edit`). **Same values: exit 0**, `License 'reseller' is unchanged.`, nothing written | Pattern of `server edit` |
 | D15 | **Renaming onto another license is refused,** `--replace` does not exist here: `a license named 'agency' exists already: choose another name, or remove that one first` | Two licenses would become one by a typo |
 | D16 | **`add --replace` stays** as it is: it sets everything at once | Compatibility |
@@ -244,9 +244,9 @@ pub fn takes_license(&self, project: &str) -> bool
 In `cli/src/commands/license/edit.rs` (`edit`) and `license.rs` (`show`), without anything about the default. For P5:
 
 - `Outcome::Edited { license, old_name, changed }` and `Outcome::Shown(license)`; texts in `edited_text` and `show_text` (columns widen by themselves with the `default` row), documents `json::Edited` and `json::Shown`. `changed` empty: nothing was written.
-- `edit` calls `check_writable` before it reads the license (only as root does this make a difference; no test shows it); a taken new name is `Failure::Usage` (D15), before and under the lock.
+- `edit` calls `check_writable` once it has found the license, so that root in a user's folder reads `none is stored`, as with `show` (no test: it takes two users); a taken new name is `Failure::Usage` (D15), before and under the lock.
 - Tests: `license/tests/edit.rs` (`Meanwhile`: another apvm changes the file during the question). Samples `license-edit`, `--unchanged`, `--refused`, `license-show`, `--unknown`.
-- No option given: exit 2 with the usage, but `usage.rs` drops clap's list of what is missing, as for every `license` command.
+- No option given: exit 2, naming the options there are (`usage.rs` keeps clap's list of missing arguments, which quotes nothing typed).
 
 ### P4. `apvm build` uses the default
 
