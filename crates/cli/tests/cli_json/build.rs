@@ -149,6 +149,22 @@ pub const ROWS: &[Row] = &[runs(
                 &["wp-rocket", "branch:develop", "--license", LICENSE_KEY],
             )
         },
+        Sample {
+            // The key typed for the version: it is not repeated.
+            case: "license-key-typed",
+            exit: 1,
+            ..sample(
+                licensed,
+                &[
+                    "wp-rocket",
+                    "branch:develop",
+                    "--ver",
+                    LICENSE_KEY,
+                    "--license",
+                    "reseller",
+                ],
+            )
+        },
     ],
 )];
 

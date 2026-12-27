@@ -309,8 +309,10 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   build without the license, so any license, or none, reuses it. An `[OUTPUT]`
   inside the cache directory is refused.
 - An unknown name is refused before anything is built and not repeated (it may be the
-  key); nor is what stands next to `--license` when arguments are refused
-  (`invalid value '…' for '--timeout <SECS>'`).
+  key). So is any other value that contains the key of **any** stored license, in any
+  case (plugin, reference, output, `--ver`, `--variants`, `--repo`, `--from-repo`): it
+  would end up in output, file names and the cache. When arguments are refused, what
+  stands next to `--license` is not repeated either (`invalid value '…' for '--timeout <SECS>'`).
 - **In a clone:** the zip is left out of later `--repo … --uncommitted` builds by its
   name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
 - **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
@@ -1326,6 +1328,7 @@ token never breaks a public build's clone.
 | `license file '<path>' is a symbolic link …` / `is not valid (…)` | Not followed, not repaired. Point `APVM_LICENSES` at the real file; fix the place named, or delete the file and add the licenses again. |
 | `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. From `build --license`: `<NAME>` is the license's name, not its key; `apvm license add` stores one. |
 | `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
+| `<argument> contains a stored license key, which is not repeated here: …` (`build --license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If a branch or folder really contains it by chance, use the commit or PR number, or another folder. Never ask for the key or read the license file. |
 | `'<plugin>' takes no license: only wp-rocket does` (`build --license`) | Drop `--license`. Nothing was built. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |

@@ -16,14 +16,14 @@ mod access;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use apvm_sites::private_file::{self, Contexts, FileError, FileKind, FileLock};
 use serde::{Deserialize, Serialize};
 
-use super::{License, LicenseError};
+use super::{License, LicenseError, refuse_typed_keys};
 use access::{Access, Purpose, SystemAccess};
 
 /// The environment variable that points front ends at another license file.
@@ -133,6 +133,33 @@ impl LicenseStore {
     pub fn get(&self, name: &str) -> Result<License, LicenseError> {
         let mut licenses = self.list()?;
         let index = position(&licenses, name)?;
+        Ok(licenses.swap_remove(index))
+    }
+
+    /// The license called `name`, for a front end that was given `typed`
+    /// beside it: refused when one of these values holds the key of any stored
+    /// license, typed in the wrong place. Call it before anything is done with
+    /// them or shown.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The license's name (white space around it is ignored)
+    /// * `typed` - Each value as typed, after the name of its argument
+    ///   (`--ver`). A path not made absolute: the working directory may hold a
+    ///   key in its name
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get`](Self::get), then [`LicenseError::KeyTyped`]: a key
+    /// counts wherever it is in a value, ASCII case ignored.
+    pub fn get_unless_typed(
+        &self,
+        name: &str,
+        typed: &[(&str, impl AsRef<OsStr>)],
+    ) -> Result<License, LicenseError> {
+        let mut licenses = self.list()?;
+        let index = position(&licenses, name)?;
+        refuse_typed_keys(&licenses, typed)?;
         Ok(licenses.swap_remove(index))
     }
 

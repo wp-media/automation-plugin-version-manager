@@ -311,7 +311,11 @@ a fork, `--no-cache` too). The header and the summary say `License: reseller`,
 and a warning follows on stderr: `Warning: The zip holds the key of license
 'reseller': do not share it.` An unknown name, another plugin or an unusable
 license file is refused before anything is built. The name is then not repeated,
-nor are refused arguments next to `--license`: they may be the key.
+nor are refused arguments next to `--license`: they may be the key. Any other value
+that contains the key of a stored license (plugin, reference, output, `--ver`,
+`--variants`, `--repo`, `--from-repo`; any case) is refused too, unrepeated: it would
+show in the output, file names and the cache. If a branch or a folder contains it by
+chance, use the commit or pull request, or another folder.
 
 - **The zip holds the key**, so whoever has it has the license. It is `0600` on
   Linux and macOS.

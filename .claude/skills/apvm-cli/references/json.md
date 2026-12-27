@@ -195,8 +195,8 @@ there is no report (`error`, `aborted`).
   or `null` when the file could not be cached (exit 0; a `build` notice says why).
 - `local` is set with `--repo`, `from_repo` with `--from-repo`.
 - `license` is the name of the license in the zip (`--license`), else `null`; the
-  file is then `wp-rocket-<version>-licensed-<name>.zip`. An unknown name, or another
-  plugin, is `invalid_input`; an output directory in the cache is `build_failed`.
+  file is then `wp-rocket-<version>-licensed-<name>.zip`. An unknown name, another
+  plugin, or a value that contains a stored key is `invalid_input`; an output directory in the cache is `build_failed`.
 
 ## list and info
 

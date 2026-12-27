@@ -9,7 +9,8 @@
 //! `--from-repo` from another GitHub repository ([`from_repo`]). `--timeout`
 //! and `--step-timeout` limit how long it may take ([`BuildArgs::limits`]).
 //! `--license` puts a stored license into the delivered zip; its name is
-//! shown only once it is found, as an unknown one may be the key.
+//! shown only once it is found, as an unknown one may be the key. It is looked
+//! up before anything typed is used or shown, as that may be the key too.
 //! Text and `--json` ([`json`]) share the whole run ([`BuildArgs::run`]);
 //! only where it is shown ([`View`]) and what follows it differ.
 
@@ -36,7 +37,7 @@ use apvm_sites::printable;
 
 use super::inventory::{Console, Failure};
 use super::json::Reply;
-use super::license;
+use super::license::{self, Typed};
 use crate::color::{self, Color};
 use crate::status;
 
@@ -327,6 +328,24 @@ pub struct OriginArgs {
     pub from_repo: Option<GitHubRepo>,
 }
 
+impl OriginArgs {
+    /// What was typed here, for [`license::stored`], which refuses a key among
+    /// it.
+    pub(crate) fn typed(&self) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            trust_fork: _,
+            repo,
+            uncommitted: _,
+            from_repo,
+        } = self;
+        let repo = repo.iter().map(|it| ("--repo", it.into()));
+        let from_repo = from_repo.iter().map(|it| it.full_name().into());
+        repo.chain(from_repo.map(|it| ("--from-repo", it)))
+            .collect()
+    }
+}
+
 /// What one run of `apvm build` builds, fixed before the first attempt and
 /// shared by its retry ([`BuildArgs::attempt`]).
 struct Job {
@@ -496,6 +515,34 @@ impl SourceArgs {
         trimmed.to_string()
     }
 
+    /// What was typed here, for [`license::stored`], which refuses a key among
+    /// it. A plugin that apvm knows is left out: it is no key, and is shown in
+    /// any case.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    pub(crate) fn typed(&self, registry: &ProjectRegistry) -> Vec<Typed> {
+        // Every field is named, so that a new one is not forgotten.
+        let Self {
+            plugin,
+            git_ref,
+            version,
+            variants,
+            no_cache: _,
+        } = self;
+        let unknown_plugin = Some(plugin).filter(|plugin| registry.get(plugin).is_err());
+        let plugin = unknown_plugin.map(|it| ("<PLUGIN>", it.into()));
+        let version = version.iter().map(|it| ("--ver", it.into()));
+        let variants = variants.iter().flatten();
+        plugin
+            .into_iter()
+            .chain([("<GIT_REF>", git_ref.into())])
+            .chain(version)
+            .chain(variants.map(|it| ("--variants", it.into())))
+            .collect()
+    }
+
     /// Whether `--ver` is structurally ignored by `builder` — its version
     /// comes only from source, never from a build parameter. Known before any
     /// network or build work, unlike a release/cache version mismatch (which
@@ -602,9 +649,9 @@ impl BuildArgs {
     /// # Errors
     ///
     /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
-    /// [`BuildFailure::Core`] for any core error (an unknown plugin, an
-    /// unusable `--license` and an unusable `--repo` before anything is
-    /// printed).
+    /// [`BuildFailure::Core`] for any core error (an unusable `--license`, a
+    /// value that holds a stored key beside it, an unknown plugin and an
+    /// unusable `--repo` before anything is printed).
     async fn run(
         &self,
         apvm: &Apvm,
@@ -612,9 +659,10 @@ impl BuildArgs {
         view: &View,
         ask: approval::Ask<'_>,
     ) -> std::result::Result<(Job, apvm_core::BuildOutput), BuildFailure> {
+        // First: the errors of all that follows may repeat what was typed.
+        let license = self.stored_license(&apvm.registry, licenses)?;
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
-        let license = self.stored_license(&apvm.registry, licenses)?;
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).
@@ -638,8 +686,8 @@ impl BuildArgs {
         Ok((job, result))
     }
 
-    /// The license `--license` names, once it is known that the plugin takes
-    /// one.
+    /// The license `--license` names, once it is known that nothing else typed
+    /// holds a stored key and that the plugin takes a license.
     ///
     /// # Arguments
     ///
@@ -652,8 +700,9 @@ impl BuildArgs {
     ///
     /// # Errors
     ///
-    /// Those of [`license::stored`], and [`apvm_core::LicenseError::NotSupported`].
-    /// None repeats an unknown name: it may be the key.
+    /// Those of [`license::stored`], which repeat nothing typed, then those of
+    /// [`ProjectRegistry::license_file`]: an unknown plugin, or one that takes
+    /// no license.
     fn stored_license(
         &self,
         registry: &ProjectRegistry,
@@ -662,7 +711,13 @@ impl BuildArgs {
         let Some(name) = &self.license else {
             return Ok(None);
         };
-        let license = license::stored(name, licenses)?;
+        let typed = [
+            self.source.typed(registry),
+            self.origin.typed(),
+            vec![("[OUTPUT]", self.output.clone().into())],
+        ]
+        .concat();
+        let license = license::stored(name, &typed, licenses)?;
         registry.license_file(&self.plugin, &license)?;
         Ok(Some(license))
     }
@@ -1991,6 +2046,54 @@ mod tests {
             let expected = format!("'{plugin}' takes no license: only wp-rocket does");
             assert_eq!(error, expected);
         }
+    }
+
+    #[test]
+    fn everything_typed_is_searched_for_a_key() {
+        let registry = ProjectRegistry::with_known_projects();
+        let typed = |line: &[&str]| -> Vec<(&'static str, String)> {
+            let args = parse_build(line).expect("valid");
+            let typed = [args.source.typed(&registry), args.origin.typed()].concat();
+            let text = |(name, value): Typed| (name, value.into_string().expect("UTF-8"));
+            typed.into_iter().map(text).collect()
+        };
+        // `parse_build` starts with a plugin and a reference.
+        let first = typed(&[]);
+        assert_eq!(first.last().expect("a reference").0, "<GIT_REF>");
+        let more = |line: &[&str]| typed(line).split_off(first.len());
+        let as_typed = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            pairs
+                .iter()
+                .map(|(name, it)| (*name, it.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            more(&[
+                "--ver",
+                "v",
+                "--variants",
+                "a,b",
+                "--repo",
+                "dir/x",
+                "--uncommitted"
+            ]),
+            as_typed(&[
+                ("--ver", "v"),
+                ("--variants", "a"),
+                ("--variants", "b"),
+                ("--repo", "dir/x"),
+            ])
+        );
+        assert_eq!(
+            more(&["--from-repo", "o/r", "--no-cache", "--trust-fork"]),
+            as_typed(&[("--from-repo", "o/r")])
+        );
+        // Only a plugin nobody knows can be a key.
+        let mut args = build_args("develop").source;
+        args.plugin = "wp-rocket".into();
+        assert_eq!(args.typed(&registry), [("<GIT_REF>", "develop".into())]);
+        args.plugin = "x".into();
+        assert_eq!(args.typed(&registry)[0], ("<PLUGIN>", "x".into()));
     }
 
     #[test]

@@ -460,6 +460,52 @@ fn a_key_typed_for_the_name_is_repeated_nowhere() {
 }
 
 #[test]
+fn a_key_typed_anywhere_beside_the_license_is_refused() {
+    let Some(lab) = Lab::new() else { return };
+    let develop = "branch:develop";
+    // `Lab::build` checks that no output holds it.
+    for (argument, args) in [
+        ("<PLUGIN>", &[KEY, develop][..]),
+        ("<GIT_REF>", &["wp-rocket", KEY]),
+        ("<GIT_REF>", &["wp-rocket", "pr:FAKEkey1"]),
+        ("[OUTPUT]", &["wp-rocket", develop, KEY]),
+        ("[OUTPUT]", &["wp-rocket", develop, "a/FAKEKEY1/b"]),
+        ("--ver", &["wp-rocket", develop, "--ver", KEY]),
+        ("--ver", &["wp-rocket", develop, "--ver=3.23.5-fakekey1"]),
+        (
+            "--variants",
+            &["wp-rocket", develop, "--variants", "a,fakekey1"],
+        ),
+        ("--repo", &["wp-rocket", "HEAD", "--repo", "dir/fakekey1"]),
+        (
+            "--from-repo",
+            &["wp-rocket", develop, "--from-repo", "fakekey1/x"],
+        ),
+        (
+            "--from-repo",
+            &["wp-rocket", develop, "--from-repo", "x/fakekey1"],
+        ),
+    ] {
+        let refusal = format!("{argument} contains a stored license key, which is not repeated");
+        let args = [args, &LICENSE].concat();
+        assert_refused(&lab, &args, 1, "invalid_input", &refusal);
+    }
+    assert_eq!(lab.holding_the_key(), [""; 0].map(PathBuf::from));
+}
+
+#[test]
+fn a_working_directory_named_like_a_key_refuses_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    let dir = lab.sandbox.scratch().join(KEY);
+    fs::create_dir(&dir).expect("a directory");
+    let mut command = lab.command(&[&["build"], &DEVELOP[..], &LICENSE].concat());
+    // Not `Lab::output_of`: the directory delivered to is shown.
+    let out = command.current_dir(&dir).stdin(Stdio::null()).output();
+    assert_exit(&out.expect("apvm runs"), 0);
+    assert_eq!(names_in(&dir), [LICENSED]);
+}
+
+#[test]
 fn a_license_that_can_not_be_used_is_refused_before_anything_is_built() {
     let Some(lab) = Lab::new() else { return };
     let imagify = ["imagify", "branch:develop", LICENSE[0], LICENSE[1]];

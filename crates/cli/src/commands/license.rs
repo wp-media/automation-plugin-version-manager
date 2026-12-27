@@ -12,6 +12,7 @@
 //! be a key in the wrong place, so a name is repeated only once it is stored
 //! or was accepted; [`crate::usage`] does the same for arguments clap refuses.
 
+use std::ffi::OsString;
 use std::path::Path;
 
 use apvm_core::{License, LicenseError, LicenseStore};
@@ -156,20 +157,26 @@ impl LicenseArgs {
     }
 }
 
+/// A value as typed, after the name of its argument as the help has it.
+pub type Typed = (&'static str, OsString);
+
 /// The stored license called `name`, for a command that uses one
-/// (`apvm build --license`).
+/// (`apvm build --license`). To be called before anything typed is used or
+/// shown.
 ///
 /// # Arguments
 ///
 /// * `name` - As typed; it may be a key in the wrong place
+/// * `typed` - What else was typed, which may be one too
 /// * `file` - The license file
 ///
 /// # Errors
 ///
-/// Those of [`LicenseStore::get`]: an unknown name (not repeated), a file
-/// that is refused or cannot be read.
-pub fn stored(name: &str, file: &Path) -> apvm_core::Result<License> {
-    Ok(LicenseStore::new(file).get(name)?)
+/// Those of [`LicenseStore::get_unless_typed`]: an unknown name or a value
+/// that holds a stored key (neither is repeated), a file that is refused or
+/// cannot be read.
+pub fn stored(name: &str, typed: &[Typed], file: &Path) -> apvm_core::Result<License> {
+    Ok(LicenseStore::new(file).get_unless_typed(name, typed)?)
 }
 
 /// The command's failure for the store's `error`.

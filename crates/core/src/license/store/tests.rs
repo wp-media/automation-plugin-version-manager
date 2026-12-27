@@ -207,6 +207,30 @@ fn an_unknown_name_is_never_repeated_and_creates_nothing() {
 }
 
 #[test]
+fn a_license_is_not_given_beside_any_stored_key() {
+    let (_dir, store) = store();
+    store.add(license("a"), false).unwrap();
+    let other = License::new("b", "qa@example.test", "otherkey").unwrap();
+    store.add(other, false).unwrap();
+
+    let found = store.get_unless_typed(" a ", &[("--ver", "3.23.5")]);
+    assert_eq!(found.unwrap(), license("a"));
+    // Its own key, and that of a license nobody asked for.
+    for value in [KEY, "x/OTHERKEY"] {
+        let error = store
+            .get_unless_typed("a", &[("--ver", value)])
+            .unwrap_err();
+        assert!(matches!(error, LicenseError::KeyTyped { .. }), "{error:?}");
+        assert_eq!(error.code(), Some("invalid_input"));
+        assert_no_key(&error);
+    }
+    // An unknown name comes first: it tells which names there are.
+    let error = store.get_unless_typed(KEY, &[("--ver", KEY)]).unwrap_err();
+    assert!(matches!(error, LicenseError::NotFound { .. }), "{error:?}");
+    assert_no_key(&error);
+}
+
+#[test]
 fn missing_folders_are_created() {
     let (dir, _) = store();
     let store = LicenseStore::new(dir.path().join("a/b/licenses.json"));
