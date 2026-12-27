@@ -108,6 +108,26 @@ mod tests {
 
     use super::*;
 
+    /// The next higher version. A new variant does not compile until it has a
+    /// place here.
+    fn next(php: Php) -> Option<Php> {
+        match php {
+            Php::V7_4 => Some(Php::V8_0),
+            Php::V8_0 => Some(Php::V8_1),
+            Php::V8_1 => Some(Php::V8_2),
+            Php::V8_2 => Some(Php::V8_3),
+            Php::V8_3 => Some(Php::V8_4),
+            Php::V8_4 => Some(Php::V8_5),
+            Php::V8_5 => None,
+        }
+    }
+
+    #[test]
+    fn no_version_is_missing_from_all() {
+        let every: Vec<Php> = std::iter::successors(Some(Php::V7_4), |php| next(*php)).collect();
+        assert_eq!(every, Php::ALL);
+    }
+
     #[test]
     fn every_version_is_shown_as_major_and_minor_lowest_first() {
         let shown: Vec<String> = Php::ALL.iter().map(Php::to_string).collect();
