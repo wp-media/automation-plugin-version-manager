@@ -210,7 +210,7 @@ export declare class Apvm {
    * `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
    * `variants`, `version`, `noCache`, `allowBindConfirmations`,
    * `approvedForkCommit`, `trustFork`, `repoPath`, `includeUncommitted`,
-   * `fromRepo`, `buildTimeoutMs` and `buildStepTimeoutMs`.
+   * `fromRepo`, `license`, `buildTimeoutMs` and `buildStepTimeoutMs`.
    *
    * A fork PR not owned by the project repository's owner builds only
    * when approved (its scripts run on this machine), as in `build()`:
@@ -236,8 +236,9 @@ export declare class Apvm {
    *
    * (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
    * not a `SiteManager`, bad targets or options, an unknown project, a
-   * missing, unknown or repeated variant), before any build or
-   * connection, both fork approvals included; `VariantConflict` for two
+   * missing, unknown or repeated variant, a `license` that is not
+   * stored or not for the project), before any build or connection,
+   * both fork approvals included; `VariantConflict` for two
    * variants installing to one slug; `ConfirmationRequired` as above;
    * the build's errors (`GenericFailure` for git/build failures,
    * `BuildTimedOut` for a build stopped at a time limit
@@ -342,6 +343,12 @@ export declare class Apvm {
    * another owner than the project repository's needs the same
    * approval.
    *
+   * With `license` (the name of a license stored with `apvm license
+   * add`), the delivered zip holds that license, key included, and
+   * `output.license` is its name. Only `wp-rocket` takes one; the cache
+   * never gets it. It is read before anything else is used: another option
+   * that holds a stored key is refused by its name, never quoted.
+   *
    * # Throws
    *
    * (Rejects)
@@ -352,7 +359,10 @@ export declare class Apvm {
    *   `includeUncommitted: true` comes without `repoPath`, or
    *   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
    *   `gitRef`, missing or hidden from the token, the project's own
-   *   repository or not the project's code, `timeoutMs` or
+   *   repository or not the project's code, `license` is not stored
+   *   (the message never repeats the name: it may be a key), another
+   *   option beside it holds a stored key, the project takes none or the
+   *   license file is refused, `timeoutMs` or
    *   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
    *   `signal` is not an `AbortSignal`
    * - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
@@ -383,7 +393,9 @@ export declare class Apvm {
    *   makes the same artifacts counts for that one
    * - `BuildCancelled` for a build whose `signal` aborted before the
    *   promise settled
-   * - `GenericFailure` for git, build, or I/O errors
+   * - `GenericFailure` for git, build, or I/O errors, a license file that
+   *   cannot be read, or a `license` with `outputDir` in the cache
+   *   directory
    *
    * # TypeScript
    *
@@ -438,7 +450,8 @@ export declare class Apvm {
    * (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
    * without a token, both fork approvals, a time limit out of range, a
    * `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
-   * another repository are never cached), `BuildTimedOut` at a time limit,
+   * another repository are never cached, a `license`: the cache never
+   * gets one), `BuildTimedOut` at a time limit,
    * `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
    * build, or I/O errors, and for a fork PR not owned by the project
    * repository's owner, whatever its approval options (such builds are
@@ -1458,6 +1471,20 @@ export interface BuildOptions {
    */
   fromRepo?: string | null
   /**
+   * Put a stored license into the delivered zip: the license's name, such
+   * as `'reseller'`, never its key. Only for `wp-rocket`. Store one with
+   * the CLI, `apvm license add reseller`; it is read from the file in
+   * `APVM_LICENSES`, else `~/.apvm/licenses.json`.
+   *
+   * The zip is named `wp-rocket-<version>-licensed-<name>.zip` and holds
+   * the license's key: do not share it. The build is cached without the
+   * license. An unknown name, a stored key in another option, another
+   * project or an unusable license file rejects with `InvalidArg` before
+   * anything is built; the message never repeats an unknown name or that
+   * option's value. `null` is absent.
+   */
+  license?: string | null
+  /**
    * The longest time for the whole build, in **milliseconds**: a whole
    * number from 1 to 86400000 (24 h); anything else rejects with
    * `InvalidArg`. Defaults to 3600000 (1 h). It ends when the zips are
@@ -1740,6 +1767,11 @@ export interface JsBuildOutput {
    * or transfer), not as typed. `null` for every other build.
    */
   fromRepo: string | null
+  /**
+   * The name of the license in the delivered zip (`license`). The zip
+   * then holds that license's key: do not share it. `null` without one.
+   */
+  license: string | null
 }
 
 /**
@@ -2226,6 +2258,23 @@ export interface JsInstallBuildOptions {
    */
   fromRepo?: string | null
   /**
+   * Install the package with this stored license in it, as `build()`'s
+   * `license`: the license's name, such as `'reseller'`, never its key.
+   * Only for `wp-rocket`. An unknown name, a stored key in another option
+   * or a target's id, another project or an unusable license file rejects
+   * with `InvalidArg` before any site is reached, also with `dryRun`. A
+   * site that already has a license may keep it. `null` is absent.
+   *
+   * The zip, which holds the key, is removed once the run ended. A
+   * `process.exit()` or a kill during it leaves the zip in a private
+   * `apvm-deploy-*` folder of the temporary directory: a later
+   * `installBuild()` or `apvm wp install` of a build removes it after 24
+   * hours; on Windows, delete it by hand. During an upload or install it can
+   * stay on the server too, private to the plugin files' owner, until an
+   * install there a day later.
+   */
+  license?: string | null
+  /**
    * The longest time for the whole build, in **milliseconds**, as
    * `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);
    * anything else rejects with `InvalidArg` before anything is reached.
@@ -2681,7 +2730,12 @@ export interface JsPackage {
   file: string
   /** Its size in bytes. */
   size: number
-  /** Its SHA-256, lowercase hex. */
+  /**
+   * Its SHA-256, lowercase hex. For a package with a license
+   * (`installBuild()`'s `license`, or a licensed zip given to
+   * `install()`), keep it to yourself: whoever has the license's email
+   * and the same build can guess the key from it.
+   */
   sha256: string
 }
 
@@ -3956,6 +4010,12 @@ export interface WarmOptions {
    * accepted at runtime only (as absent).
    */
   fromRepo?: never
+  /**
+   * Not a warm option: a license goes only into a delivered zip, never
+   * into the cache. Any value but `null` rejects with `InvalidArg`.
+   * Typed `never`, as `fromRepo`.
+   */
+  license?: never
   /**
    * The longest time for the whole warm, in **milliseconds**, as
    * `BuildOptions`' (default 3600000, 1 h; waiting for another build
