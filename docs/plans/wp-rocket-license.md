@@ -342,10 +342,13 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
     licensed::refuse_warm(warm_cache)?;
     let file = self.registry.license_file(&request.project, &license)?; // before any work
     let hints = self.registry.plugin_hints()?;
-    let stage = licensed::Stage::replacing(&mut request.output_dir)?; // keeps the real one
-    let held = licensed::HoldSuccess::new(reporter);
-    let mut produced = self.produce_plain(request, &held, warm_cache).await?;
-    stage.deliver(&mut produced.output, &license, &file, &hints, reporter).await?;
+    let limit = request.limits.step;
+    // Keeps the real output directory; refuses one in the cache.
+    let stage = Stage::replacing_output_of(&mut request, &self.config.cache_dir)?;
+    let mut produced = self.produce_plain(request, &HoldSuccess(reporter), warm_cache).await?;
+    let inspect = stage.inspect(&produced.output, hints);
+    let package = within(limit, Some(step::ADD_LICENSE), inspect).await?; // the last await
+    stage.deliver(&mut produced.output, &package, &license, &file, reporter)?;
     Ok(produced)
 }
 ```
@@ -354,7 +357,9 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
 
 - `Stage`: a temporary folder (`apvm-license-`, `0700` set at creation as in `private_dir.rs`) and the real output directory. It only ever holds unlicensed zips.
 - `HoldSuccess`: a `ProgressReporter` that passes every event on but `BuildSucceeded`, whose paths are the stage's.
-- `Stage::deliver`: (a) exactly one artifact, else `Error::Build`: WP Rocket has no variants, and with several a failure could leave half of them delivered; (b) `apvm_sites::ops::staging::inspect` the staged zip (the last await; a refusal names the file, not the temporary folder); (c) then **without any await**: `create_output_dir`, `embed` to `licensed_name(filename, license.name())`; (d) set `output.license`, `result.build_dir` and the artifact's `path`, `filename`, `size` (`origin` stays: `cache` or `built` is still true); (e) report `StepCompleted` with the label `Added license '<name>'` (command text: `licence-data.php`), then `BuildSucceeded` with the final paths. The root folder comes from `package.slug()`.
+- **Not into the cache:** an output directory in the cache directory is refused (`Error::Cache`, naming both) before any work, and again right before the zip is written. In a cached build's own folder, `ArtifactStore::repair` would take the licensed zip for that build after the database is lost. Real paths are compared (`build::fs::real_path`: missing folders, links, `..`), with the cache off too.
+- `Stage::inspect`, in the limited step `add the license`: (a) exactly one artifact, else `Error::Build`: WP Rocket has no variants, and with several a failure could leave half of them delivered; (b) `apvm_sites::ops::staging::inspect` the staged zip (a refusal names the file, not the temporary folder).
+- `Stage::deliver`, **not async**, so nothing can be awaited in it: (c) `create_output_dir`, `embed` to `licensed_name(filename, license.name())`; (d) set `output.license`, `result.build_dir` and the artifact's `path`, `filename`, `size` (`origin` stays: `cache` or `built` is still true); (e) report `StepCompleted` with the label `Added license '<name>'` (command text: `licence-data.php`), then `BuildSucceeded` with the final paths. The root folder comes from `package.slug()`.
 - `refuse_warm`: `Error::Cache`, as `local_build::refuse_warm` (kept total; no request can ask for it).
 
 4. `to_source_artifacts*`: empty when `license` is set; say so in the docs (D9).

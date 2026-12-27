@@ -505,6 +505,7 @@ fn assemble(
         version_override: built.version_override,
         local: Some(ctx.origin),
         from_repo: None,
+        license: None,
     }
 }
 

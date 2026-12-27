@@ -135,6 +135,8 @@ pub struct Built {
     /// The other GitHub repository built, `owner/repo`; `null` without
     /// `--from-repo`.
     from_repo: Option<String>,
+    /// The name of the license in the zip; `null` without one.
+    license: Option<String>,
 }
 
 /// A resolved git reference.
@@ -250,6 +252,7 @@ impl Built {
             version_override,
             local,
             from_repo,
+            license,
         } = output;
         let BuildResult {
             artifacts,
@@ -276,6 +279,7 @@ impl Built {
                 .collect(),
             local: local.as_ref().map(Local::from),
             from_repo: from_repo.clone(),
+            license: license.clone(),
         }
     }
 }

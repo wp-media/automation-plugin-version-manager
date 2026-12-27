@@ -143,6 +143,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
         version_override: None,
         local: None,
         from_repo: None,
+        license: None,
     }
 }
 

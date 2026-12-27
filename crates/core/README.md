@@ -74,6 +74,7 @@ apvm-core/src/
 │   ├── checked_out.rs  Steps shared by builds with a checked-out tree (identity, version, builder, artifacts)
 │   ├── checkout.rs     Checking out a resolved ref by its exact kind, verified (pinned for another repository)
 │   ├── from_repo.rs    Guards of builds from another GitHub repository (`from_repo`)
+│   ├── licensed.rs     Licensed builds: a license added to the delivered copy only
 │   ├── local_build.rs  Builds from a developer's local repository (`--repo`)
 │   ├── trust.rs        Trust gate for code not from the registry repository's owner
 │   └── turn.rs         Whether a build starts now or waits for an identical one
@@ -323,7 +324,7 @@ Current implementations:
 - **`ImagifyBuilder`** (`imagify.rs`) — single output, version optional (detected from or rewritten into `imagify.php`)
 
 `ProjectRegistry::license_file(project, &license)` returns that file, or `LicenseError::NotSupported`. Its
-`content` holds the key: never log it. Nothing puts it into a build yet.
+`content` holds the key: never log it. [Licensed builds](#licensed-builds) put it into the zip.
 
 ### Plugin hints (site deployment)
 
@@ -494,8 +495,8 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
 override `no_cache`, `fork_approval`, `local: Option<LocalSource>`,
-`from_repo: Option<GitHubRepo>` and the [`limits`](#time-limits-and-cancelling)). A
-request with `local` takes the [local pipeline](#local-repository-builds)
+`from_repo: Option<GitHubRepo>`, the [`limits`](#time-limits-and-cancelling) and a
+[`license`](#licensed-builds)). A request with `local` takes the [local pipeline](#local-repository-builds)
 right after the project/platform/version checks; one with `from_repo`
 [builds from that repository](#builds-from-another-github-repository).
 Otherwise it:
@@ -534,6 +535,7 @@ Builds, warms and installs need a Tokio runtime with time enabled (`enable_all`)
 | `check out` | everything from there to the verified commit, uncommitted changes included |
 | the builder's label | each tool install, setup or build command |
 | `download the release` | all assets together |
+| `add the license` | inspecting the built zip, with a `license` only; writing the licensed one is not interrupted |
 | `write the cache` | warms only |
 
 Two steps do not end the build at their limit: an optional tool that is not installed in time is a `Warning`, and a version not found in time before the clone is read after it. Looking a build up in the cache and waiting for another build count for `build` only.
@@ -603,6 +605,19 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 `BuildOutput::from_repo = Some(<canonical owner/repo>)`; `description()` ends with ` (repo: <owner/repo>)`.
 
+### Licensed builds
+
+`BuildRequest::new("wp-rocket", git_ref, out).license(Some(License::new(name, email, key)?))` delivers one zip with that license in it, `wp-rocket-<version>-licensed-<name>.zip`, on Unix `0600`. Every source works, `no_cache` too (`commands::licensed`):
+
+1. `BuildCommand::produce` takes the license out of the request. Refused before any work: a project that takes none (`LicenseError::NotSupported`), a warm, and an output directory in the cache directory (`Error::Cache`; real paths are compared, with the cache off too): there `ArtifactStore::repair` could take the zip for a cached build.
+2. The pipeline above runs as without a license, only into a private temporary folder. It never sees the license: cache keys, locks and stored files are the same, a cached zip is reused for any license, and identical builds share one run whatever their licenses.
+3. That zip is inspected (`PluginPackage::inspect`; `Error::Sites` when it is no plugin zip). Then its copy with the plugin's license file replaced, or added, is written to the output directory under its final name, complete or not at all. The zip without the license never gets there.
+4. `StepCompleted` (`Added license '<name>'`) and `BuildSucceeded` with the delivered path follow. `BuildOutput::license` is the license's name; an artifact's `origin` still says whether the plugin was built or cached.
+
+**Never store a licensed zip:** `to_source_artifacts()` and `to_source_artifacts_filtered()` return nothing for it, and storing nothing is an error, so check `output.license` first. A kill can leave an `apvm-license-*` folder without a key in the temporary directory, or, within milliseconds, an `.apvm-licensed-*.tmp` with the key in the output directory; both are private to you.
+
+**Keep the output directory outside a clone built with `uncommitted`:** zips built before are packed as any untracked file, and in a very small plugin one of them can make the inspection refuse the new zip as ambiguous.
+
 ### `BuildOutput`
 
 The return type of a successful build:
@@ -617,10 +632,11 @@ pub struct BuildOutput {
     pub version_override: Option<VersionOverride>, // Set if the source version was rewritten
     pub local: Option<LocalOrigin>,         // Local-repository builds only
     pub from_repo: Option<String>,          // Builds from another GitHub repository only
+    pub license: Option<String>,            // Name of the license in the zip; set: the zip holds its key
 }
 ```
 
-`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0), so prefer the requests' `new` and setters.
+`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0, `license` of `BuildRequest` and `BuildOutput` since 3.8.0), so prefer the requests' `new` and setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
 `PR #123 (branch: feature/x) @ a1b2c3d`; `… (repo: owner/repo)` for another

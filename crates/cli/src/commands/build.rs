@@ -2173,6 +2173,7 @@ mod tests {
             version_override: None,
             local,
             from_repo: None,
+            license: None,
         }
     }
 
