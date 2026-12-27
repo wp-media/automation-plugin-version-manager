@@ -202,6 +202,21 @@ impl ProjectRegistry {
         })
     }
 
+    /// Whether `project`'s plugin takes a license, for a front end that has
+    /// none at hand: asks what [`license_file`](Self::license_file) asks. No
+    /// I/O.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - The project's name
+    ///
+    /// # Returns
+    ///
+    /// `false` also for an unknown project.
+    pub fn takes_license(&self, project: &str) -> bool {
+        self.license_file(project, &License::placeholder()).is_ok()
+    }
+
     /// Every registered project, in name order (the map's own order is
     /// unspecified).
     fn by_name(&self) -> Vec<&Project> {
@@ -352,6 +367,18 @@ mod tests {
             registry.license_file("nope", &license),
             Err(Error::ProjectNotFound(name)) if name == "nope"
         ));
+    }
+
+    #[test]
+    fn whether_a_project_takes_a_license_is_told_without_one() {
+        let registry = ProjectRegistry::with_known_projects();
+        let mut taking: Vec<&str> = registry.list().map(|p| p.name.as_str()).collect();
+        assert_eq!(taking.len(), 3);
+        taking.retain(|name| registry.takes_license(name));
+        assert_eq!(taking, ["wp-rocket"]);
+        for unknown in ["nope", "", "WP-Rocket"] {
+            assert!(!registry.takes_license(unknown), "{unknown:?}");
+        }
     }
 
     #[test]

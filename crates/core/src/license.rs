@@ -1,7 +1,7 @@
 //! WP Rocket licenses: a validated name, email and key, and the file a
 //! plugin carries them in.
 //!
-//! [`LicenseStore`] keeps licenses in a file.
+//! [`LicenseStore`] keeps licenses in a file, and which one is the default.
 //!
 //! The key is a secret. [`License`] has no `Display` and no `Serialize`, its
 //! `Debug` shows only the name and [`LicenseFile`]'s hides the content, and no
@@ -84,6 +84,16 @@ impl License {
             email: email.to_string(),
             key: key.to_string(),
         })
+    }
+
+    /// A valid license with no real values, for asking a builder whether its
+    /// plugin takes one. Never written anywhere.
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            name: "placeholder".to_string(),
+            email: "placeholder@example.test".to_string(),
+            key: "00000000".to_string(),
+        }
     }
 
     /// Checks a name as [`License::new`] does (white space around it is
@@ -204,6 +214,18 @@ pub enum LicenseError {
         known: Vec<String>,
     },
 
+    /// No stored license has the default's name
+    /// ([`LicenseStore::default_license`]), which is not repeated.
+    #[error(
+        "the default license is not stored any more ({}): set one with \
+         'apvm license default <NAME>', or clear it with 'apvm license default --unset'",
+        stored_text(known)
+    )]
+    DefaultNotStored {
+        /// The names there are, sorted.
+        known: Vec<String>,
+    },
+
     /// A value typed beside a license's name holds a stored key
     /// ([`LicenseStore::get_unless_typed`]). The value is not repeated.
     #[error(
@@ -224,7 +246,8 @@ pub enum LicenseError {
         name: String,
     },
 
-    /// The license file, or its lock file, is refused as it is.
+    /// The license file, its lock file or the default's file is refused as it
+    /// is.
     #[error("license file '{}' {reason}", shown(path))]
     File {
         /// The refused file.
@@ -242,8 +265,8 @@ pub enum LicenseError {
         waited: Duration,
     },
 
-    /// The license file, its lock file or its folder could not be read,
-    /// written or created, or the path names no file.
+    /// The license file, its lock file, the default's file or their folder could
+    /// not be read, written or created, or the path names no file.
     #[error("{context} '{}': {source}", shown(path))]
     Io {
         /// What was being done, e.g. `cannot read the license file`.

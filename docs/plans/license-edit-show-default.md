@@ -168,7 +168,7 @@ New errors (`invalid_input`, exit 1):
 | R1 | What inherits the whole terminal (a script started by hand, `make`, `npm run`, an agent or CI job with a pseudo-terminal) delivers a licensed zip under another name | Only once a default is set on that machine; T1 and the warning are then on that terminal; paragraph E, README, skill and release notes say: put `--no-license` into scripts. Capturing, piping or `--json` switches the default off (D2). A script that expects the usual name breaks rather than uploading the key; one with `*.zip` does not |
 | R2 | Someone gets used to the default and shares a zip | Table above; `apvm license default --unset` |
 | R3 | "I set a default and it is not used" (`\| tee`, `> file`, `--json`, installs) | T2 and T4 say it each time, with the option to pass |
-| R4 | Two files drift apart | One lock for both; the order of writes in P2; a default that names nothing is refused loudly (D8), never guessed |
+| R4 | Two files drift apart | One lock for both; the order of writes (`LicenseStore::save_both`); a default that names nothing is refused loudly (D8), never guessed |
 | R5 | A change of `LicenseStore::edit` breaks what WL audited | Its tests stay unchanged; P1 and P2 are core only and small |
 | R6 | 3.8.0 removes the default license, and later someone adds one of the same name with 3.8.0: the old choice is alive again | T1 shows it. 3.9.0's own `add` drops it (D7, T3b) |
 | R7 | Collision with replace-chrono | Its files: `storage`, `core/src/maintenance.rs`, `cli/src/update_check.rs`, `cli/src/commands/cache*`, `napi/src/cache*`, `Cargo.toml`/`Cargo.lock`, dependency tables of the READMEs. This plan touches none of them before P7 and adds no dependency. Shared are only README files, in other sections. At most three workers for **both** plans |
@@ -182,7 +182,7 @@ Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2,
 | Phase | Depends on | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|
 | P1 store: change a license (done) | – | – | XS | easy |
-| P2 store: the default | P1 | P3 | M | medium |
+| P2 store: the default (done) | P1 | P3 | M | medium |
 | P3 `license edit`, `show` | P1 | P2, P4, P6 | S | easy |
 | P4 `apvm build` uses the default, `--no-license`, `wp install` tells | P2 | P3, P6 | M | medium |
 | P5 `license default`, and the default in the other `license` commands | P2–P4 | P6 | S | easy |
@@ -204,40 +204,16 @@ For every phase: fake keys only, `APVM_CACHE_DIR`, `APVM_INVENTORY`, `APVM_LICEN
 - It does not search `new`'s name for other licenses' keys (D17 is the front end's, through `get_unless_typed`).
 - It and `remove_at` go through `edit_at` (look, lock, look again, change) into `edit`.
 
-### P2. Store: the default
+### P2. Store: the default (done)
 
-**Goal:** the store knows a default license and keeps it right through every change. **Files:** `core/src/license/store.rs`, new `core/src/license/store/default.rs` and its tests, `core/src/license.rs` (variant, placeholder), `core/src/projects/registry.rs`, `core/README.md`.
+`LicenseStore::{default_license, has_default, set_default, clear_default}` in `core/src/license/store/default.rs`, `LicenseError::DefaultNotStored { known }`, `ProjectRegistry::takes_license(project)`; contracts in their docs. For the next phases:
 
-```rust
-/// The default license; `None` only when nothing is at the default's path.
-/// Errors: `File` (either file refused), `DefaultNotStored`, `Io` (also an unreadable folder).
-pub fn default_license(&self) -> Result<Option<License>, LicenseError>
-/// Whether something is at the default's path; `false` when that cannot be told.
-/// Only for telling that a default is not used, never to decide that there is none.
-pub fn has_default(&self) -> bool                       // symlink_metadata(..).is_ok()
-/// Makes the stored license `name` the default. Whether that changed anything.
-pub fn set_default(&self, name: &str) -> Result<bool, LicenseError>
-/// Deletes the default's file, whatever it says. Whether there was one.
-pub fn clear_default(&self) -> Result<bool, LicenseError>
-/// (ProjectRegistry) Whether the project's plugin takes a license; `false` for an unknown one. No I/O.
-pub fn takes_license(&self, project: &str) -> bool
-```
-
-- **Path:** the license file's name + `.default` (constant `DEFAULT_SUFFIX`), `with_file_name`; call `private_file::check_path` first, as `open` does.
-- **`takes_license`** asks the builder's `license_file` with a private placeholder license (`License::placeholder()`, `pub(crate)`, no real values): one source of truth, no second list.
-- **Reading** goes through the same `read` as `licenses.json` (mode, owner, link, size), so give `read`, `refused`, `io_error` and the write part of `save` the path as a parameter. Parse like `parse`: BOM, `VersionOnly` first, `deny_unknown_fields`, `License::check_name`; position only in errors, never content.
-- **Loading for a change** (`edit`, under the lock): the default counts only if it names a stored license, else it is treated as none (D7, D9) and its file goes with the change. A default file that cannot be read or parsed is left alone by `add`, `remove`, `update_unchanged`.
-- **After the change:** removed license was the default → none; `update_unchanged` renamed it → the new name.
-- **Order of writes:** the default file first, then `licenses.json`; if the second fails, put the old default back (best effort) and return the error. A crash in between leaves a default that names nothing (refused, D8) or none: never another license. `set_default` and `clear_default` do not write `licenses.json`; all others write it as today.
-- **`set_default`, in this order:** `check_writable` (`licenses.json` is a regular, private, valid file of one's own; if missing, no folder of another user) → the name is stored, else `NotFound`, unrepeated, nothing created → `check_target` of the default's path (no link, no folder) → an existing default file is private and one's own (`Access::refusal`, `Purpose::Change`) → lock → the last three again → the same name already: `false`; any other or invalid content is replaced.
-- **`clear_default`, in this order,** never reading `licenses.json`, so it works when that is broken, not private or missing: `check_target` of the default's path → nothing there: `Ok(false)`, nothing created → its file is private and one's own (as above) → `Access::foreign_folder` finds none (else `sudo` would leave a lock file of root's in the user's folder) → lock (`licenses.json.lock`) → the file checks again → delete. The content is not read. An own file with mode 0644 is refused by both, with the usual `chmod 600`.
-- Delete leftovers of both files (`private_file::remove_leftovers` twice; `clear_default` only the default's).
-- A reader between the two writes of a rename can see `DefaultNotStored` once: documented, not locked against.
-- `LicenseError` is `non_exhaustive`: the variant is additive; `code()` gives `invalid_input` by its `_` arm.
-
-**Tests:** set/read/clear; set twice → `false`; exact bytes of the file and `0600`; `licenses.json` byte-identical after `set_default`; rename and `add(…, true)` keep it, remove clears it, removing the last license leaves only the lock file; leftover name: refused by `default_license`, not repeated (use the key as the name), dropped by `add` of that name and by any other change; broken/newer/unknown field/BOM/too large/0644/link/folder, each for reading, set and clear; a folder without access → `default_license` is `Io`, `has_default` `false`; a broken default does not stop `add`, `remove`, `update_unchanged`, `list`, and stays; `clear_default` with `licenses.json` broken, 0644, a link, missing; `set_default` with each → refused, nothing written; foreign owner of either file and foreign folder (fake `Access`): refused before a lock file is made; failing second write restores the old default (an `Access` that counts its calls and refuses the last one); `set_default` against a concurrent remove; 3.8.0's format test (`a_license_comes_back_as_it_was_stored`) unchanged; `takes_license` for every registered project and an unknown one.
-
-**Done:** suite green; `list`, `get`, `add`, `remove` of a store without a default touch no new file (test on the folder's entries).
+- `default_license()` is `None` only when nothing is at the default's path. `has_default()` reads no file and is `false` when it cannot tell: only for "not used" notes (T2, T4).
+- **The store keeps the default right by itself:** renamed or replaced, it follows; removed, it is cleared; one that names nothing goes with the next change of the licenses. The methods for that do not report it: P5 reads `default_license()` before the change.
+- **A default file that cannot be used** (broken, open to others, a link) stops no change and is left alone. `set_default` replaces broken, too large or newer content; it and `clear_default` refuse a link, a folder, a file others can read or own.
+- `set_default` needs a usable `licenses.json`; `clear_default` never reads it.
+- `default_license()` takes no lock: during another apvm's rename or removal of the default it can give `DefaultNotStored` once.
+- The text of a default file that is not valid ends as in §3; one of a newer apvm says `was written by a newer apvm (version 2): update apvm`, without that remedy.
 
 ### P3. `apvm license edit` and `show`
 

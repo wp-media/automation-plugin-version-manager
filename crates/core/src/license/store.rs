@@ -11,16 +11,22 @@
 //! change is one rename under a lock, so a reader needs no lock and a failed
 //! write leaves the old file whole. The next change deletes the temp file a
 //! killed one left.
+//!
+//! Which license is the default is in a second file ([`default`]), kept right
+//! by every change of the licenses.
 
 mod access;
+mod default;
 #[cfg(test)]
 mod tests;
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use apvm_sites::private_file::{self, Contexts, FileError, FileKind, FileLock};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{License, LicenseError, refuse_typed_keys};
@@ -33,13 +39,16 @@ pub const LICENSES_ENV: &str = "APVM_LICENSES";
 /// The license file's name in a front end's default folder.
 pub const LICENSES_FILE_NAME: &str = "licenses.json";
 
-/// The format version this build reads and writes.
+/// The format version of both files that this build reads and writes.
 const VERSION: u64 = 1;
 
 /// The largest file read or written.
 const MAX_BYTES: usize = 1024 * 1024;
 
-/// What the file's I/O errors say was being done.
+/// What to do about a license file that is not valid.
+const REMEDY: &str = "fix it, or delete it and add the licenses again";
+
+/// What the I/O errors of both files say was being done.
 const CONTEXTS: Contexts = Contexts {
     path: "invalid license file path",
     dir: "cannot create the license folder",
@@ -74,6 +83,9 @@ fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
 /// change waits up to [`LOCK_WAIT`](apvm_sites::private_file::LOCK_WAIT) for
 /// another apvm's, so from async code use `spawn_blocking`.
 ///
+/// One license can be the default ([`set_default`](Self::set_default)); its
+/// name is in the file `<license file>.default`, under the same rules.
+///
 /// # Example
 ///
 /// ```
@@ -84,7 +96,10 @@ fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
 /// let store = LicenseStore::new(dir.path().join("licenses.json"));
 /// store.add(License::new("reseller", "qa@example.test", "fakekey1")?, false)?;
 /// assert_eq!(store.get("reseller")?.email(), "qa@example.test");
-/// store.remove("reseller")?; // the last one: deletes the file
+/// store.set_default("reseller")?;
+/// assert_eq!(store.default_license()?.as_ref().map(License::name), Some("reseller"));
+/// store.remove("reseller")?; // the last one: deletes the file, and the default
+/// assert!(store.default_license()?.is_none());
 /// assert!(store.list()?.is_empty());
 /// # Ok(())
 /// # }
@@ -92,6 +107,13 @@ fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicenseStore {
     path: PathBuf,
+}
+
+/// What a change works on.
+struct Stored {
+    licenses: Vec<License>,
+    /// The name of the default license: always one of `licenses`.
+    default: Option<String>,
 }
 
 impl LicenseStore {
@@ -186,7 +208,8 @@ impl LicenseStore {
     /// # Arguments
     ///
     /// * `license` - The license
-    /// * `replace` - Whether it may take the place of one of the same name
+    /// * `replace` - Whether it may take the place of one of the same name. If
+    ///   that is the default, it stays the default
     ///
     /// # Returns
     ///
@@ -207,7 +230,8 @@ impl LicenseStore {
     }
 
     /// Removes the license called `name` (white space around it is ignored),
-    /// and with the last one the file. The lock file stays.
+    /// and with the last one the file. The lock file stays. If it was the
+    /// default, there is none then.
     ///
     /// # Returns
     ///
@@ -240,7 +264,7 @@ impl LicenseStore {
     /// Puts `new` in the place of `old`, also under another name, but only
     /// while `old` is stored exactly so, email and key included: for a front
     /// end that asked the user for the new values first. Compared under the
-    /// lock.
+    /// lock. If `old` was the default, `new` is.
     ///
     /// # Arguments
     ///
@@ -283,7 +307,7 @@ impl LicenseStore {
     ///
     /// * `find` - Called without the lock and again under it, as the licenses
     ///   may have changed in between
-    /// * `change` - Edits the licenses, given that index
+    /// * `change` - Removes the license at that index, or puts another there
     ///
     /// # Returns
     ///
@@ -299,9 +323,9 @@ impl LicenseStore {
     ) -> Result<T, LicenseError> {
         // Without the lock first: with no such license, nothing is created.
         find(&self.list()?)?;
-        self.edit(&SystemAccess, |licenses| {
-            let index = find(licenses)?;
-            Ok(change(licenses, index))
+        self.edit(&SystemAccess, |stored| {
+            let index = find(&stored.licenses)?;
+            Ok(stored.change_at(index, change))
         })
     }
 
@@ -316,7 +340,8 @@ impl LicenseStore {
         replace: bool,
         access: &impl Access,
     ) -> Result<bool, LicenseError> {
-        self.edit(access, |licenses| {
+        self.edit(access, |stored| {
+            let licenses = &mut stored.licenses;
             let same = licenses.iter_mut().find(|old| old.name() == license.name());
             match same {
                 Some(_) if !replace => Err(LicenseError::Exists {
@@ -334,13 +359,17 @@ impl LicenseStore {
         })
     }
 
-    /// Loads the licenses, applies `change` and writes the result, all under
-    /// the lock, so that concurrent changes all land.
+    /// Loads the licenses and the default, applies `change` and writes the
+    /// result, all under the lock, so that concurrent changes all land.
+    ///
+    /// A default that names no stored license counts as none, so its file goes
+    /// with the change: a license added later must not become the default by
+    /// its name. A default's file that cannot be used is left alone.
     ///
     /// # Arguments
     ///
     /// * `access` - Who may use the file, and the lock's wait
-    /// * `change` - Edits the licenses; its error leaves the file as it was
+    /// * `change` - Edits them; its error leaves the files as they were
     ///
     /// # Returns
     ///
@@ -352,18 +381,73 @@ impl LicenseStore {
     fn edit<T>(
         &self,
         access: &impl Access,
-        change: impl FnOnce(&mut Vec<License>) -> Result<T, LicenseError>,
+        change: impl FnOnce(&mut Stored) -> Result<T, LicenseError>,
     ) -> Result<T, LicenseError> {
         self.check_writable_with(access)?;
-        let _lock = FileLock::acquire(&self.path, access.lock_wait(), &CONTEXTS)
-            .map_err(|error| self.file_error(error))?;
-        let mut licenses = self.load(access, Purpose::Change)?;
-        // A killed apvm may have left a file with keys. No other writer has
-        // one now: each holds the lock.
-        private_file::remove_leftovers(&self.path);
-        let value = change(&mut licenses)?;
-        self.save(licenses, access)?;
+        let _lock = self.lock(access)?;
+        let licenses = self.load(access, Purpose::Change)?;
+        // A killed apvm may have left a file with keys.
+        self.remove_leftovers()?;
+        // An unusable one reads as none, before and after: it is not touched.
+        let before = self.default_name(access, Purpose::Change).ok().flatten();
+        let default = before.clone().filter(|name| is_stored(&licenses, name));
+        let mut stored = Stored { licenses, default };
+        let value = change(&mut stored)?;
+        self.save_both(before.as_deref(), stored, access)?;
         Ok(value)
+    }
+
+    /// Deletes the temp files a killed apvm left of either file. The caller
+    /// holds the lock, so no other writer has one now.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`default_path`](Self::default_path).
+    fn remove_leftovers(&self) -> Result<(), LicenseError> {
+        private_file::remove_leftovers(&self.path);
+        private_file::remove_leftovers(&self.default_path()?);
+        Ok(())
+    }
+
+    /// Takes the lock both files are changed under.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::Locked`], or [`LicenseError::File`] and
+    /// [`LicenseError::Io`] about the lock file.
+    fn lock(&self, access: &impl Access) -> Result<FileLock, LicenseError> {
+        FileLock::acquire(&self.path, access.lock_wait(), &CONTEXTS)
+            .map_err(|error| self.file_error(error))
+    }
+
+    /// Writes `stored`. The caller holds the lock.
+    ///
+    /// The default goes first: a crash before the licenses are written leaves
+    /// one that names nothing, which is refused, or none. The other way round
+    /// a removed license's name would stay the default. If the licenses cannot
+    /// be written, the old default is put back, as far as possible.
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The name the default's file holds now, if it is usable
+    ///
+    /// # Errors
+    ///
+    /// Those of [`save`](Self::save), about either file.
+    fn save_both(
+        &self,
+        before: Option<&str>,
+        stored: Stored,
+        access: &impl Access,
+    ) -> Result<(), LicenseError> {
+        let default = stored.default.as_deref();
+        if default == before {
+            return self.save(stored.licenses, access);
+        }
+        self.save_default(default, access)?;
+        self.save(stored.licenses, access).inspect_err(|_| {
+            let _ = self.save_default(before, access);
+        })
     }
 
     /// [`check_writable`](Self::check_writable) with replaceable `access`.
@@ -376,18 +460,43 @@ impl LicenseStore {
     fn check_writable_with(&self, access: &impl Access) -> Result<(), LicenseError> {
         private_file::check_target(&self.path, &CONTEXTS)
             .map_err(|error| self.file_error(error))?;
-        if let Some(bytes) = self.read(access, Purpose::Change)? {
+        if let Some(bytes) = self.read(&self.path, access, Purpose::Change)? {
             return self.parsed(&bytes).map(drop);
         }
+        self.refuse_foreign_folder(&self.path, "created", access)
+    }
+
+    /// Refuses to leave a file next to `path` when its folder belongs to
+    /// another user, who could then not use it (`sudo apvm`).
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The license file or the default's
+    /// * `verb` - What would be done to it, for the error (`created`)
+    /// * `access` - Whose the folder may be
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::File`]; [`LicenseError::Io`] when no folder can be
+    /// inspected.
+    fn refuse_foreign_folder(
+        &self,
+        path: &Path,
+        verb: &str,
+        access: &impl Access,
+    ) -> Result<(), LicenseError> {
         let foreign = access
-            .foreign_folder(&self.path)
-            .map_err(|source| self.io_error(CONTEXTS.dir, source))?;
+            .foreign_folder(path)
+            .map_err(|source| io_error(path, CONTEXTS.dir, source))?;
         match foreign {
-            Some(folder) => Err(self.refused(format!(
-                "cannot be created: the folder '{}' belongs to another user; \
-                 run apvm as that user, or point APVM_LICENSES at a file elsewhere",
-                shown(&folder)
-            ))),
+            Some(folder) => Err(refused_file(
+                path,
+                format!(
+                    "cannot be {verb}: the folder '{}' belongs to another user; \
+                     run apvm as that user, or point APVM_LICENSES at a file elsewhere",
+                    shown(&folder)
+                ),
+            )),
             None => Ok(()),
         }
     }
@@ -398,7 +507,7 @@ impl LicenseStore {
     ///
     /// Those of [`list`](Self::list).
     fn load(&self, access: &impl Access, purpose: Purpose) -> Result<Vec<License>, LicenseError> {
-        match self.read(access, purpose)? {
+        match self.read(&self.path, access, purpose)? {
             Some(bytes) => self.parsed(&bytes),
             None => Ok(Vec::new()),
         }
@@ -413,8 +522,8 @@ impl LicenseStore {
         parse(bytes).map_err(|reason| self.refused(reason))
     }
 
-    /// The file's bytes, read only once the open file is known to be private
-    /// and to be apvm's for `purpose`.
+    /// The bytes of the file at `path`, read only once the open file is known
+    /// to be private and to be apvm's for `purpose`.
     ///
     /// # Returns
     ///
@@ -422,30 +531,44 @@ impl LicenseStore {
     ///
     /// # Errors
     ///
-    /// [`LicenseError::File`] when it is a link, no regular file, not private
-    /// or larger than [`MAX_BYTES`]; [`LicenseError::Io`].
+    /// Those of [`open_private`](Self::open_private), then of [`read_all`].
     fn read(
         &self,
+        path: &Path,
         access: &impl Access,
         purpose: Purpose,
     ) -> Result<Option<Vec<u8>>, LicenseError> {
-        let opened = private_file::open(&self.path, &CONTEXTS);
+        self.open_private(path, access, purpose)?
+            .map(|file| read_all(path, file))
+            .transpose()
+    }
+
+    /// The open file at `path` (the license file or the default's), unread,
+    /// once it is known to be private and to be apvm's for `purpose`.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the file is missing.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::File`] when it is a link, no regular file or not
+    /// private; [`LicenseError::Io`].
+    fn open_private(
+        &self,
+        path: &Path,
+        access: &impl Access,
+        purpose: Purpose,
+    ) -> Result<Option<File>, LicenseError> {
+        let opened = private_file::open(path, &CONTEXTS);
         let Some(file) = opened.map_err(|error| self.file_error(error))? else {
             return Ok(None);
         };
-        let failed = |source| self.io_error(CONTEXTS.read, source);
-        if let Some(reason) = access.refusal(&file, purpose).map_err(failed)? {
-            return Err(self.refused(reason));
+        let refusal = access.refusal(&file, purpose);
+        match refusal.map_err(|source| io_error(path, CONTEXTS.read, source))? {
+            Some(reason) => Err(refused_file(path, reason)),
+            None => Ok(Some(file)),
         }
-        let mut bytes = Vec::new();
-        // One byte more than allowed tells a larger file.
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(failed)?;
-        if bytes.len() > MAX_BYTES {
-            return Err(self.refused("is larger than 1 MiB"));
-        }
-        Ok(Some(bytes))
     }
 
     /// Replaces the file with `licenses`, or deletes it when there are none.
@@ -453,19 +576,40 @@ impl LicenseStore {
     ///
     /// # Errors
     ///
-    /// [`LicenseError::File`] when the new file is not private or would be
-    /// too large to read again; [`LicenseError::Io`].
+    /// Those of [`write`](Self::write).
     fn save(&self, licenses: Vec<License>, access: &impl Access) -> Result<(), LicenseError> {
         if licenses.is_empty() {
             return private_file::remove(&self.path, &CONTEXTS)
                 .map_err(|error| self.file_error(error));
         }
-        let text = to_text(licenses).map_err(|source| self.io_error(CONTEXTS.write, source))?;
+        self.write(&self.path, to_text(licenses), access)
+    }
+
+    /// Replaces the file at `path` with a private one that holds `text`. The
+    /// caller holds the lock.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The license file or the default's
+    /// * `text` - The new content, or why there is none ([`to_json`])
+    /// * `access` - Whether the new file is private
+    ///
+    /// # Errors
+    ///
+    /// The file is then as it was: [`LicenseError::File`] when the new one is
+    /// not private or would be too large to read again; [`LicenseError::Io`].
+    fn write(
+        &self,
+        path: &Path,
+        text: io::Result<String>,
+        access: &impl Access,
+    ) -> Result<(), LicenseError> {
+        let text = text.map_err(|source| io_error(path, CONTEXTS.write, source))?;
         if text.len() > MAX_BYTES {
-            return Err(self.refused("would be larger than 1 MiB"));
+            return Err(refused_file(path, "would be larger than 1 MiB"));
         }
         let mut private = true;
-        let written = private_file::replace(&self.path, &CONTEXTS, |file| {
+        let written = private_file::replace(path, &CONTEXTS, |file| {
             // Before the first byte: not every file system has modes and owners.
             private = access.refusal(file, Purpose::Change)?.is_none();
             if !private {
@@ -474,7 +618,8 @@ impl LicenseStore {
             file.write_all(text.as_bytes())
         });
         if !private {
-            return Err(self.refused(
+            return Err(refused_file(
+                path,
                 "cannot be made private on this file system: \
                  point APVM_LICENSES at a file on another one",
             ));
@@ -482,21 +627,9 @@ impl LicenseStore {
         written.map_err(|error| self.file_error(error))
     }
 
-    /// [`LicenseError::File`] about this file.
+    /// [`LicenseError::File`] about the license file.
     fn refused(&self, reason: impl Into<String>) -> LicenseError {
-        LicenseError::File {
-            path: self.path.clone(),
-            reason: reason.into(),
-        }
-    }
-
-    /// [`LicenseError::Io`] about this file.
-    fn io_error(&self, context: &'static str, source: io::Error) -> LicenseError {
-        LicenseError::Io {
-            context,
-            path: self.path.clone(),
-            source,
-        }
+        refused_file(&self.path, reason)
     }
 
     /// The store's error for one of [`private_file`], which knows nothing of
@@ -525,9 +658,82 @@ impl LicenseStore {
                 source,
             },
             // `FileError` may grow.
-            other => self.io_error("cannot use the license file", io::Error::other(other)),
+            other => io_error(
+                &self.path,
+                "cannot use the license file",
+                io::Error::other(other),
+            ),
         }
     }
+}
+
+impl Stored {
+    /// Changes the license at `index`. If it is the default, the default
+    /// follows it to its new name, or is gone with it.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Where the license is
+    /// * `change` - Removes the license at that index, or puts another there
+    ///
+    /// # Returns
+    ///
+    /// What `change` returned.
+    fn change_at<T>(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut Vec<License>, usize) -> T,
+    ) -> T {
+        let count = self.licenses.len();
+        let is_default = self.default.as_deref() == Some(self.licenses[index].name());
+        let value = change(&mut self.licenses, index);
+        if is_default {
+            // After a removal, another license is at the index.
+            let is_there = self.licenses.len() == count;
+            self.default = is_there.then(|| self.licenses[index].name.clone());
+        }
+        value
+    }
+}
+
+/// [`LicenseError::File`] about the file at `path`.
+fn refused_file(path: &Path, reason: impl Into<String>) -> LicenseError {
+    LicenseError::File {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
+/// [`LicenseError::Io`] about the file at `path`.
+fn io_error(path: &Path, context: &'static str, source: io::Error) -> LicenseError {
+    LicenseError::Io {
+        context,
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// What the open `file` at `path` holds.
+///
+/// # Errors
+///
+/// [`LicenseError::File`] when it is larger than [`MAX_BYTES`];
+/// [`LicenseError::Io`].
+fn read_all(path: &Path, file: File) -> Result<Vec<u8>, LicenseError> {
+    let mut bytes = Vec::new();
+    // One byte more than allowed tells a larger file.
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| io_error(path, CONTEXTS.read, source))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(refused_file(path, "is larger than 1 MiB"));
+    }
+    Ok(bytes)
+}
+
+/// Whether one of `licenses` is called `name`.
+fn is_stored(licenses: &[License], name: &str) -> bool {
+    licenses.iter().any(|license| license.name() == name)
 }
 
 /// Where the license called `name` is in `licenses`.
@@ -568,7 +774,7 @@ fn index_to_update(
 ) -> Result<usize, LicenseError> {
     let index = index_of(licenses, |stored| stored == old)?;
     // Names are unique, so only a new one can be another license's.
-    if new_name != old.name && licenses.iter().any(|stored| stored.name == new_name) {
+    if new_name != old.name && is_stored(licenses, new_name) {
         return Err(LicenseError::Exists {
             name: new_name.to_string(),
         });
@@ -614,7 +820,7 @@ struct Entry {
     key: String,
 }
 
-/// The part of the file every version has.
+/// The part of either file every version has.
 #[derive(Deserialize)]
 struct VersionOnly {
     version: u64,
@@ -624,14 +830,23 @@ struct VersionOnly {
 ///
 /// # Errors
 ///
-/// Serializing failed; the error does not say how, as it could quote a value.
+/// Those of [`to_json`].
 fn to_text(mut licenses: Vec<License>) -> io::Result<String> {
     licenses.sort_by(|a, b| a.name.cmp(&b.name));
     let document = Document {
         version: VERSION,
         licenses: licenses.into_iter().map(Entry::from).collect(),
     };
-    serde_json::to_string_pretty(&document)
+    to_json(&document)
+}
+
+/// The text of a file holding `document`.
+///
+/// # Errors
+///
+/// Serializing failed; the error does not say how, as it could quote a value.
+fn to_json(document: &impl Serialize) -> io::Result<String> {
+    serde_json::to_string_pretty(document)
         .map(|text| text + "\n")
         .map_err(|_| io::Error::other("cannot serialize the licenses"))
 }
@@ -654,11 +869,33 @@ impl From<License> for Entry {
 /// Why the content is refused ([`LicenseError::File`]'s reason): where it is
 /// wrong, never what is there.
 fn parse(bytes: &[u8]) -> Result<Vec<License>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid("not UTF-8 text"))?;
+    let document: Document = document(bytes, REMEDY)?;
+    let mut licenses = Vec::with_capacity(document.licenses.len());
+    for (index, entry) in document.licenses.iter().enumerate() {
+        let license = validated(entry, &licenses)
+            .map_err(|field| invalid(&format!("licenses[{index}].{field}"), REMEDY))?;
+        licenses.push(license);
+    }
+    licenses.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(licenses)
+}
+
+/// The document in a file's `bytes`, its values not checked yet.
+///
+/// # Arguments
+///
+/// * `bytes` - The file's content
+/// * `remedy` - What to do about it when it is not valid
+///
+/// # Errors
+///
+/// As [`parse`]; also for a file of a newer apvm.
+fn document<T: DeserializeOwned>(bytes: &[u8], remedy: &str) -> Result<T, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("not UTF-8 text", remedy))?;
     // Some Windows editors write a byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // First, so that a newer file is not refused for its unknown fields.
-    let VersionOnly { version } = from_json(text)?;
+    let VersionOnly { version } = from_json(text, remedy)?;
     if version > VERSION {
         // Larger numbers are no version, but may be a key in the wrong field.
         let version = match version {
@@ -668,28 +905,20 @@ fn parse(bytes: &[u8]) -> Result<Vec<License>, String> {
         return Err(format!("was written by a newer apvm{version}: update apvm"));
     }
     if version < VERSION {
-        return Err(invalid("version"));
+        return Err(invalid("version", remedy));
     }
-    let document: Document = from_json(text)?;
-    let mut licenses = Vec::with_capacity(document.licenses.len());
-    for (index, entry) in document.licenses.iter().enumerate() {
-        let license = validated(entry, &licenses)
-            .map_err(|field| invalid(&format!("licenses[{index}].{field}")))?;
-        licenses.push(license);
-    }
-    licenses.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(licenses)
+    from_json(text, remedy)
 }
 
-/// `text` as a `T`.
+/// `text` as a `T`; `remedy` as for [`document`].
 ///
 /// # Errors
 ///
 /// The reason with the position only: serde's message quotes values.
-fn from_json<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, String> {
+fn from_json<T: DeserializeOwned>(text: &str, remedy: &str) -> Result<T, String> {
     serde_json::from_str(text).map_err(|error| {
         let (line, column) = (error.line(), error.column());
-        invalid(&format!("line {line}, column {column}"))
+        invalid(&format!("line {line}, column {column}"), remedy)
     })
 }
 
@@ -711,7 +940,7 @@ fn validated(entry: &Entry, before: &[License]) -> Result<License, &'static str>
     Ok(license)
 }
 
-/// The reason for content that is wrong at `place`.
-fn invalid(place: &str) -> String {
-    format!("is not valid ({place}): fix it, or delete it and add the licenses again")
+/// The reason for content that is wrong at `place`, and the `remedy`.
+fn invalid(place: &str, remedy: &str) -> String {
+    format!("is not valid ({place}): {remedy}")
 }
