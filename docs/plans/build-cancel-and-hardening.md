@@ -40,17 +40,16 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 
 | Missing | Effect | Suggested |
 |---|---|---|
-| Cancel and custom limits for `installBuild()` and `apvm wp install` | Default limits only; workarounds in the READMEs | Later: needs a rule for a site that is already changing |
+| Cancel for `installBuild()` and `apvm wp install` | `installBuild()` takes no `signal` | Later: needs a rule for a site that is already changing |
 | Killing background processes whose parent exited, on any system | They survive a stop; one that holds a step's output pipe also keeps the step waiting, up to its limit | Process groups or cgroups, own plan |
 | Killing the whole tree on Windows | `npm`/`composer` under `cmd` may go on, and keep the workspace directory in place | Job Objects, own plan |
 | CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Later; design in [3.7.0, §4](3.7.0-build-dedup.md#4-not-in-370) |
 | Interrupting synchronous work (delivery, zip creation, builder hooks) | A stop is noticed only once it returns | No plan |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
-| #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |
 
-Settled by [3.7.0](3.7.0-build-dedup.md): #3, two identical builds at the same time both built in full (P1.5A there), and the missing limit for opening the `--repo` clone of `build` and `wp install`, where a hanging `git` hung apvm (P2.1 there).
+Settled by [3.7.0](3.7.0-build-dedup.md): #3, two identical builds at the same time both built in full (P1.5A there), and the missing limit for opening the `--repo` clone of `build` and `wp install`, where a hanging `git` hung apvm (P2.1 there). By 3.8.0: [custom limits for installs](install-build-limits.md) and #1, the [WP Rocket license in the zip](wp-rocket-license.md).
 
 ## 4. Remaining risks
 

@@ -462,3 +462,17 @@ fn the_help_says_that_the_name_is_ones_own_choice() {
         assert!(help.contains(said), "{help}");
     }
 }
+
+#[test]
+fn the_help_names_both_commands_that_take_a_license() {
+    let out = run(&Sandbox::new(), "license --help", "");
+    assert_exit(&out, 0);
+    let help = stdout(&out);
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "`apvm build wp-rocket <GIT_REF> --license <NAME>` puts one into the zip it delivers",
+        "`apvm wp install … wp-rocket <GIT_REF> --license <NAME>` into the plugin it installs",
+    ] {
+        assert!(help.contains(part), "{help}");
+    }
+}
