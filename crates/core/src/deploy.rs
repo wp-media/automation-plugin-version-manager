@@ -501,6 +501,10 @@ pub struct BuildPackageRequest {
     /// ([`LicenseError::NotSupported`](crate::LicenseError::NotSupported)).
     /// Default `None`.
     pub license: Option<License>,
+    /// Tell when the system's PHP is not the lowest one the plugin supports
+    /// (as [`BuildRequest::check_php`]). Not in [`Self::log_line`]: it changes
+    /// nothing that is built. Default `false`.
+    pub check_php: bool,
 }
 
 impl BuildPackageRequest {
@@ -524,6 +528,7 @@ impl BuildPackageRequest {
             from_repo: None,
             limits: BuildLimits::default(),
             license: None,
+            check_php: false,
         }
     }
 
@@ -587,6 +592,14 @@ impl BuildPackageRequest {
     #[must_use]
     pub fn license(mut self, license: Option<License>) -> Self {
         self.license = license;
+        self
+    }
+
+    /// Tell when the system's PHP is not the plugin's lowest one. See
+    /// [`check_php`](Self::check_php).
+    #[must_use]
+    pub fn check_php(mut self, check_php: bool) -> Self {
+        self.check_php = check_php;
         self
     }
 
@@ -1301,8 +1314,8 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 
 /// The build request of `request` into `dir`: the variants only for a
 /// project with several (a builder with fewer ignores them); the
-/// approval, the local source, the other repository, the time limits and
-/// the license passed on as given.
+/// approval, the local source, the other repository, the time limits, the
+/// license and the question for the PHP passed on as given.
 ///
 /// # Arguments
 ///
@@ -1319,6 +1332,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .from_repo(request.from_repo.clone())
         .limits(request.limits)
         .license(request.license.clone())
+        .check_php(request.check_php)
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4

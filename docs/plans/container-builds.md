@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1.1–P1.3 are being built. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Two follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1.1 and P1.2 are done, P1.3 is in audit. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Two follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md).
 
 ## TL;DR
 
@@ -51,12 +51,13 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1.1�
 | F37 | `docker ps` takes 9 ms, `podman ps` 20 ms; an engine that accepts and never answers is ended by a 1 s limit | lab |
 | F38 | A step over the memory limit exits 137 and the container lives on. `fallocate` of 5 GiB was seen by the disk watch only after 11 s on btrfs, whose free-space number lags | lab |
 | F39 | A local `gulp` (every project with a gulpfile has one, as `gulp-cli` needs it) brings the command: `npx --no-install gulp free …` works without `gulp-cli` | lab, stand-in project |
-| F40 | `composer --version` prints `PHP version 8.3.38 (/usr/bin/php8.3)`, the PHP Composer itself runs with, since Composer 2.7 (#11866). A `composer` whose first line names a fixed PHP uses another one than `php` on `PATH` | this machine; Composer's changelog |
+| F40 | `composer --version` prints `PHP version 8.3.38 (/usr/bin/php8.3)` on **stderr**, the PHP Composer itself runs with, since Composer 2.7 (#11866). A `composer` whose first line names a fixed PHP uses another one than `php` on `PATH` | this machine; Composer's changelog |
 | F41 | All of a build that is not served from the cache goes through `build_checked_out`: registry, `--repo`, `--from-repo`, warm, licensed, `wp install`. It is called only when variants are left after the last cache lookup, and after the approval of untrusted code | `run_clone_build` in `commands/build.rs`, `build_variants` in `commands/local_build.rs` |
 | F42 | **`docker` can be Podman** (package `podman-docker`): `docker --version` then prints `podman version 5.4.2` on stdout; Docker prints `Docker version 29.…`. Taken for Docker, it would miss Podman's options (F36) | lab, a copy of the package's wrapper |
 | F43 | An image removed by another apvm between `pull` and `run` gives `No such image` / `image not known`; pulling and starting once more succeeds. An image in use cannot be removed: the remove fails | lab, `race.sh` with a pause, both engines |
 | F44 | Removing base and PHP image in one command by id left an untagged base (186 MB) on Docker 29 | lab |
 | F45 | Docker Hub limits downloads per network: `429 Too Many Requests` was hit in the lab. `public.ecr.aws/docker/library` serves the same digests (seen for Alpine and all PHP versions but 8.4, whose check was refused for its rate) | lab |
+| F46 | **`config.platform.php` in a `composer.json` is the PHP Composer picks libraries for, whatever runs it.** BackWPup pins `7.4`: its zip does not depend on the system's PHP that way (published plugin: platform check 70400). WP Rocket and Imagify pin none. Composer takes `7` as 7.0 and a number (`7.4` without quotes) as absent | the audit of P1.3, reproduced; Composer 2.11.3 (`show --platform`); their public `composer.json` |
 
 ## 2. What the user gets
 
@@ -92,7 +93,8 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 
 | # | When | Text |
 |---|---|---|
-| T1 | System build, Composer's PHP is newer than the plugin's lowest (notice `php_differs`) | `This system builds with PHP 8.3, and wp-rocket supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one.` |
+| T1 | System build, Composer's PHP is newer than the plugin's lowest, and `composer.json` pins none (F46; notice `php_differs`) | `This system builds with PHP 8.3, and wp-rocket supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one.` |
+| T1b | System build, Composer's PHP is newer than the lowest, and `composer.json` pins one above the lowest (F46; `php_differs`) | `wp-rocket supports PHP 7.4 or later, but its composer.json makes Composer pick libraries for PHP 8.2: the plugin may fail on sites with an older one.` |
 | T2 | The same, older (`php_differs`) | `This system builds with PHP 7.4, but wp-rocket needs PHP 8.0 or later at this commit: the build may fail, or the zip may lack what it needs.` |
 | T3 | After T1 or T2 (notice `container_advice`), naming the PHP the container would use (§3.7) | engine usable: `To build with PHP 7.4, add --container (<engine> is ready).` · does not answer: `To build with PHP 7.4, add --container once <engine> answers (it is installed, but does not answer now).` · none: `To build with PHP 7.4, install Docker or Podman and add --container.` |
 | T4 | System build of untrusted code (`container_advice`): in the question before its `Commit:` line; when nobody can be asked, after the refusal; with `--trust-fork`, before the build commands | usable: `Safer: add --container. ` *tail* · does not answer: `Safer: add --container once <engine> answers (it is installed, but does not answer now). ` *tail* · none: `Safer: install Docker or Podman and add --container. ` *tail* |
@@ -106,8 +108,8 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 | T12 | Core's three refusals of untrusted code, container build: replaces `on this machine with your permissions` | `in a container, where they cannot read your files, keys or token but reach the internet and your network` |
 | T13 | Help of `--trust-fork`: replaces its last sentence (`Building runs that code's own … not a sandbox.`) | `Building runs that code's own npm/composer scripts: on the system with your permissions, only without well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …); with --container away from your files, keys and token, but not from your network.` |
 
-- T1–T4 only for builds that really run commands: never for a cache hit or a release download. T1 and T2 come with P1.3, without advice.
-- **No advice (T3, T4) where it cannot be followed or was declined:** apvm inside a container; `--no-container` typed; the plugin has no container build. No T3 either if the container's PHP would be the system's, or if there is none for the plugin (E10). The PHP warning itself stays in all of these.
+- T1–T4 only for builds that really run commands: never for a cache hit or a release download. T1, T1b and T2 come with P1.3, without advice. A pin that is not above the lowest: no T1. T2 whatever is pinned: the older PHP runs the build's scripts.
+- **No advice (T3, T4) where it cannot be followed or was declined:** apvm inside a container; `--no-container` typed; the plugin has no container build. No T3 after T1b: the pin holds in a container too. No T3 either if the container's PHP would be the system's, or if there is none for the plugin (E10). The PHP warning itself stays in all of these.
 - `--trust-fork` with a container: nothing more than T8.
 - T4 is told once per command: not again after a question that had it. T3 always follows its warning.
 
@@ -301,9 +303,9 @@ The variable `container` is no sign. So GitHub's container jobs, devcontainers a
 
 **Each plugin has its own.** It is the header `Requires PHP:` of the plugin's main file **in the checkout**, never a number in apvm: a branch that raises it is built with the higher PHP without a new apvm. Read with `apvm_sites`' `PluginHeaders::parse` (WordPress's own rules; made `pub`), then only `<digits>.<digits>[.<digits>]` counts, as major.minor. New builder method `main_file() -> Option<&'static str>` (default `None`): `wp-rocket.php`, `imagify.php`, `backwpup.php`.
 
-**The container's PHP** is the first of `Php::ALL` that is not lower (`Php::at_least`; none: E10). Only when the header is missing or unreadable is there nothing to go by: then the constant `PHP_IF_UNKNOWN` (`Php::V7_4`, the oldest one, so that the zip runs on the most sites), and the warning T11.
+**The container's PHP** is the first of `Php::ALL` that is not lower (`Php::at_least`; none: E10). Only when the header is missing or unreadable is there nothing to go by: then the constant `PHP_IF_UNKNOWN` (`Php::V7_4`, the oldest one, so that the zip runs on the most sites), and the warning T11. A pin (F46) plays no part in this choice: it says what Composer picks for, not what the build's scripts run with.
 
-**PHP of a system build:** `composer --version --no-ansi --no-plugins`, line `PHP version X.Y.Z` (F40); without that line `php -r "echo PHP_VERSION;"`. Run as a step runs (same shell and environment), but in the workspace above the clone, at most 10 s. No answer: no warning; the existing tool check decides about a missing tool. Major.minor differs from the header's: §2.2. Header missing: nothing to compare, no warning.
+**PHP of a system build:** `composer --version --no-ansi --no-plugins`, line `PHP version X.Y.Z` on stdout or stderr (F40); without that line `php --version` (no quotes, which `cmd` would change). Run as a step runs (same shell and environment), but in the workspace above the clone, at most 10 s. No answer: no warning; the existing tool check decides about a missing tool. Major.minor differs from the header's: §2.2. Header missing: nothing to compare, no warning. The pin is read as a file, never through Composer in the checkout: `composer.json` where the build commands run (`Builder::build_subdirectory`; the root for all three), 1 MiB at most, no link followed; anything but text with a version counts as absent.
 
 ### 3.8 Builders
 
@@ -340,8 +342,8 @@ What follows from it: a container build is never answered with a system's zip no
 ### 3.10 Advice
 
 - `BuildRequest::advise(Option<Advisor>)`, default `None`: what Node.js and other library users have, so nothing is asked or told. `Advisor` (core) holds one shared `OnceCell<Presence>`: `presence()` runs at most once per command, at most 1 s; hung, broken or without permission is `Silent`.
-- With an `Advisor` and a system build, `build_checked_out` compares the PHP (§3.7) before the first command and, if the code is untrusted (`strip_credentials`) or the PHP differs, reports one event `BuildEvent::SystemBuild { untrusted, php: Option<PhpDiffers { used, lowest, container: Option<Php> }>, presence: Option<Presence> }` (`#[non_exhaustive]` struct). `presence` is `None` when no advice may be given ("No advice" in §2.2; `Advisor::warn_only` for a typed `--no-container`): then no engine is asked.
-- The CLI's `commands/build/container/advice.rs`: pure `advice(plugin, event, already_told) -> Vec<Line { kind, text }>` with T1–T4; used by the question, the refusal without a terminal, the note under `--trust-fork`, the PHP warning, `--json` and the run log (`advice:` lines). `already_told`: the question had T4.
+- With an `Advisor` and a system build, `build_checked_out` compares the PHP (§3.7) before the first command and, if the code is untrusted (`strip_credentials`) or the PHP differs, reports one event `BuildEvent::SystemBuild { untrusted, php: Option<PhpDiffers { used, lowest, pinned, container: Option<Php> }>, presence: Option<Presence> }` (`#[non_exhaustive]` struct). `presence` is `None` when no advice may be given ("No advice" in §2.2; `Advisor::warn_only` for a typed `--no-container`): then no engine is asked.
+- The CLI's `commands/build/advice.rs` (P1.3) grows a pure `advice(plugin, event, already_told) -> Vec<Line { kind, text }>` with T1–T4; used by the question, the refusal without a terminal, the note under `--trust-fork`, the PHP warning, `--json` and the run log (`advice:` lines). `already_told`: the question had T4.
 - `run_approved` gets the `Advisor`: on a refusal it awaits `presence()` before the question. The question, its answers and the default (`N`) stay; the advice says `add --container`, so the approval is always for exactly the run that was asked about.
 
 ### 3.11 Private libraries (BackWPup)
@@ -400,7 +402,7 @@ Order, at most three workers:
 
 | Step | At the same time |
 |---|---|
-| 1 | P1.1, P1.2, P1.3 (running) |
+| 1 | P1.1, P1.2 (done), P1.3 (in audit) |
 | 2 | P2.1, P3.1, P3.2 |
 | 3 | P2.2, P2.3 |
 | 4 | P2.4, P3.3 |
@@ -437,11 +439,8 @@ Order, at most three workers:
 - Tests: each sign of §3.6, alone and with what it needs; the mountinfo lines of an OrbStack machine, Docker, rootless Docker, Podman, BuildKit (F16) and a WSL distribution with `/.dockerenv`; `at_least` of 5.6, 7.2, 7.4, 8.0, 8.5, 8.6.
 - Done: `inside_container()` is false on this machine and on CI runners, true in `docker run`.
 
-### P1.3 — Warning about the system's PHP · S · medium · Depends: – · ∥ P1.1, P1.2
-- Independent of containers; recommends nothing yet. `core/src/build/php.rs` (new): `PhpVersion { major, minor }`, `lowest_php(builder, checkout)`, pure `parse_composer_line`, `parse_header` (§3.7); `BuildRunner::used_php()` (one new method in `runner.rs`; P1.1 changes only `run` there); `Builder::main_file`; `PluginHeaders::parse` made `pub`. `core/src/commands/checked_out.rs`: before `execute_build`, if `CheckedOut.check_php` and they differ, `BuildEvent::SystemBuild(SystemBuild { php })`. `BuildRequest::check_php(bool)`, `WarmRequest` too, default `false`; passed on by `build.rs`, `local_build.rs`.
-- CLI: `commands/build.rs`, `commands/build/json.rs`, `commands/wp/install/{build,json}.rs` set it and show §2.2's warning (in text above the spinner, as `Reference:` is; notice `php_differs`; run log `advice:` line). napi: never sets it; its reporter skips the event (`js_event(event) -> Option<JsBuildEvent>`).
-- Tests: newer, older, equal, other patch only; no header; `Requires PHP: 7`, `>=7.4`, shell text; Composer without the line, `php` fallback, neither, one that hangs (10 s, moved clock); a `composer` script whose PHP differs from `php` on `PATH`; exactly one event for several variants, one for a warm; none for a cache hit, a release, a full reuse after checkout; napi gets no event.
-- Done: with the option off, no extra process starts.
+### P1.3 — Warning about the system's PHP · done, in audit · ∥ P1.1, P1.2
+- What later phases build on: `core/src/build/php.rs` (`PhpVersion`, `PhpDiffers::between(used, lowest, pinned)`, `lowest_php`, `pinned_php`), `BuildRunner::used_php()`, `Builder::main_file`; `tell_system` in `core/src/commands/checked_out.rs` reports `BuildEvent::SystemBuild` if the request has `check_php`; the CLI's sentences are in `commands/build/advice.rs` (text, `php_differs`, run log); napi's `JsBuildEvent::of` drops the event. Test stand-ins for `composer` and `php`: `core/src/build/stand_ins.rs`, `use_other_php` in `cli/tests/cli_json/build.rs`.
 
 ### P2.1 — Finding an engine, holding a container · M · medium · Depends: P1.2 · ∥ P3.1, P3.2
 - `container/src/{engine.rs,error.rs,held.rs}`, `container/{Cargo.toml,src/lib.rs}`, `tests/support/fake-engine`. §3.2; `error.rs` with **all** variants of §2.4, E1–E12, and their exact texts (a plugin is only a name in them), so that no later phase edits it; the one function that makes engine commands; `presence()`; the kind (F42); `Held`, which both the image's making and the build container use. `lib.rs` also declares `pub mod image; pub mod run;`, two files with their module comment only, so that P2.2 and P2.3 do not meet there. All modules are `pub`: nothing is dead code before core uses it.
@@ -498,7 +497,7 @@ Order, at most three workers:
 - `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`: same `ContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `container_possible` before any site is reached; the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
 
 ### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5
-- T3, T4, §3.10. `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/container/advice.rs`, `approval.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.
+- T3, T4, §3.10. `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/{advice,approval}.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.
 - Tests: the function as a table: untrusted × PHP (newer, older, equal) × container's PHP (the system's, another, none) × presence (3) × each reason for no advice × already told; one probe per command over question, retry and build; hanging engine: question after at most 1 s, with the "does not answer" text; `--trust-fork`, none when served from the cache; `--no-container` typed: PHP warning without advice, no engine call; `-y` of `wp install` changes nothing; JSON samples; napi: no event, no engine call.
 
 ### P5.4 — Node.js: builds · M · medium · Depends: P4.2 · ∥ P5.1, P7.1

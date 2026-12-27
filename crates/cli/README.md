@@ -85,6 +85,30 @@ output is captured and their stdin is closed, so a tool that would ask a
 question takes its default or fails instead of waiting for an answer nobody
 could see.
 
+### The system's PHP
+
+Composer picks libraries for the PHP it runs with. When that is not the plugin's
+lowest one, the header `Requires PHP` of its main file at the commit built, the
+build says so once on stderr, right before its commands, and goes on:
+
+```text
+⚠ This system builds with PHP 8.3, and wp-rocket supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one.
+⚠ This system builds with PHP 7.4, but wp-rocket needs PHP 8.0 or later at this commit: the build may fail, or the zip may lack what it needs.
+⚠ wp-rocket supports PHP 7.4 or later, but its composer.json makes Composer pick libraries for PHP 8.2: the plugin may fail on sites with an older one.
+```
+
+A plugin can name the PHP that Composer picks libraries for, whatever runs it:
+`config.platform.php` in its `composer.json`. If that is its lowest one or older, as
+in BackWPup, a newer PHP on the system changes nothing there and is not told; the
+third text is for one that names a newer PHP than its lowest one. An older PHP on the
+system is always told, as it runs the build's scripts.
+
+Only major and minor count (`8.3`). With `--json` it is a notice of kind
+`php_differs`; `apvm wp install` also writes it to its run log (`advice: …`).
+Nothing is said when nothing is built (cache, release download), the plugin names
+no such version, or `composer --version` (then `php --version`) does not tell
+within 10 s.
+
 ### Time limits
 
 A build (or a warm) that takes longer than 1 hour in all, or 30 minutes in one
@@ -949,7 +973,9 @@ unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
 the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;
 `-y` never approves it); declined, no terminal or moved since the yes:
-`not_approved`, nothing changed; a yes logs `build approved: commit <sha7>`;
+`not_approved`, nothing changed; a yes logs `build approved: commit <sha7>`; a
+system whose PHP may matter to the zip is [warned of](#the-systems-php) and logged
+(`advice: …`);
 `--repo <DIR> [--uncommitted]` (needs `<PLUGIN>`) builds from a local clone
 as `apvm build --repo` does, never cached (`--no-cache` redundant): it is
 opened before any site (relative to the CWD, its root used), so a path that

@@ -149,6 +149,10 @@ impl Builder for ImagifyBuilder {
         vec![PLUGIN_FILE]
     }
 
+    fn main_file(&self) -> Option<&'static str> {
+        Some(PLUGIN_FILE)
+    }
+
     /// Rewrite the requested version into `imagify.php` before packaging.
     ///
     /// Overrides both the `Version:` header and the `IMAGIFY_VERSION` runtime

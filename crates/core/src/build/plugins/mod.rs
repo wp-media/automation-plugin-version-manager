@@ -458,6 +458,17 @@ pub trait Builder: Send + Sync {
         self.version_source_files()
     }
 
+    /// The plugin's main file, repo-relative: the one WordPress reads its
+    /// headers from. Its `Requires PHP` is the lowest PHP the plugin supports
+    /// at the commit built.
+    ///
+    /// # Default
+    ///
+    /// `None`: that PHP is not known, so a build is never compared with it.
+    fn main_file(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Rewrite the version embedded in the checked-out source to `version`.
     ///
     /// Called after checkout — and only when the caller pinned an explicit

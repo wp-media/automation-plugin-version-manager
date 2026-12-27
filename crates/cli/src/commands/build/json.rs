@@ -83,6 +83,17 @@ impl BuildNotes {
         }
     }
 
+    /// The messages kept so far with `kind`, in order; they stay kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The notice's stable kind
+    pub fn messages(&self, kind: &str) -> Vec<String> {
+        let list = self.list();
+        let of_kind = list.iter().filter(|note| note.kind == kind);
+        of_kind.map(|note| note.message.clone()).collect()
+    }
+
     /// Take the notices of the document. The reference is one only when no
     /// build finished: else a field has it.
     ///

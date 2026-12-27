@@ -12,10 +12,12 @@
 //! shown only once it is found, as an unknown one may be the key. It is looked
 //! up before anything typed is used or shown, as that may be the key too.
 //! Without the option, a build typed at a terminal uses the default license
-//! ([`default_license`]).
+//! ([`default_license`]). What is to know about building on this system, such as
+//! its PHP, is worded in one place ([`advice`]).
 //! Text and `--json` ([`json`]) share the whole run ([`BuildArgs::run`]);
 //! only where it is shown ([`View`]) and what follows it differ.
 
+pub(crate) mod advice;
 pub(crate) mod approval;
 pub(crate) mod default_license;
 pub(crate) mod from_repo;
@@ -1024,12 +1026,15 @@ impl BuildArgs {
         let shown = move |event: &BuildEvent| shows_event(show_reference, event);
         let suffix = reference_suffix(job.local.as_ref(), job.from_repo.as_ref());
         let view = view.clone();
+        let plugin = self.plugin.clone();
         if view.verbose {
             // Verbose mode: print everything, no spinner
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
                     view.keep(event, &suffix);
                     verbose_event(event, &suffix);
+                    let show = |warning: &BuildEvent| verbose_event(warning, "");
+                    advice::tell(&plugin, event, view.notes.as_ref(), &show);
                 }
             });
             return self.dispatch(apvm, job, approval, &reporter).await;
@@ -1046,6 +1051,8 @@ impl BuildArgs {
                     spinner_event(&sp, event, &|line| {
                         view.say(&spinner_reference(line, &suffix))
                     });
+                    let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
+                    advice::tell(&plugin, event, view.notes.as_ref(), &show);
                 }
             }
         });
@@ -1080,7 +1087,7 @@ impl BuildArgs {
 
     /// The core request of a cache warm: the job's version, variants and time
     /// limits, and `approval`. It has no output directory and no
-    /// `--no-cache`.
+    /// `--no-cache`. The system's PHP is checked.
     ///
     /// # Arguments
     ///
@@ -1092,12 +1099,14 @@ impl BuildArgs {
             .variants(job.variants.clone())
             .fork_approval(approval)
             .limits(job.limits)
+            .check_php(true)
     }
 
     /// The core request of a build: the job's version, variants (the same
     /// resolved set for registry and `--repo` builds), output and time limits, the
     /// per-invocation cache override, `approval`, the local repository for
-    /// `--repo`, the other repository for `--from-repo` and the license.
+    /// `--repo`, the other repository for `--from-repo` and the license. The
+    /// system's PHP is checked.
     ///
     /// # Arguments
     ///
@@ -1117,6 +1126,7 @@ impl BuildArgs {
         .from_repo(job.from_repo.clone())
         .limits(job.limits)
         .license(job.license.clone())
+        .check_php(true)
     }
 
     /// Print the results summary for a normal build ([`build_summary`]).

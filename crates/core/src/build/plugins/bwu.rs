@@ -87,6 +87,10 @@ impl Builder for BackWPupBuilder {
         vec!["backwpup.php"]
     }
 
+    fn main_file(&self) -> Option<&'static str> {
+        Some("backwpup.php")
+    }
+
     // =========================================================================
     // Commands and Setup
     // =========================================================================
