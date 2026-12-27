@@ -544,8 +544,8 @@ const USED: &str = "Note: No --license given: the default license 'reseller' is 
      --no-license leaves it out.";
 
 /// What it says when the default can't be used, before the error.
-const UNUSABLE: &str = "Note: No --license given: the default license is to be used; \
-     --no-license builds without one.";
+const UNUSABLE: &str = "Note: No --license given: a default license, if one is set, can't be \
+     used; --no-license builds without one.";
 
 /// What a build says that does not use it, without `--json`.
 const NO_TERMINAL: &str = "Note: The default license is used only when stdin, stdout and stderr \
@@ -917,6 +917,42 @@ fn without_a_default_a_terminal_changes_nothing() {
     let shown = lab.type_build(&DEVELOP);
     shown.assert_no_license_told();
     assert_plain(&shown, lab.sandbox.cwd());
+}
+
+#[test]
+fn a_license_path_that_tells_nothing_refuses_only_a_build_at_a_terminal() {
+    let Some(lab) = Lab::new() else { return };
+    let scratch = lab.sandbox.scratch();
+    let file = scratch.join("file");
+    fs::write(&file, "").expect("file");
+    let long = "x".repeat(300);
+    for path in [
+        PathBuf::from("/"),
+        scratch.join("folder/"),
+        file.join("licenses.json"),
+        scratch.join(long),
+    ] {
+        let run = |more: &[&str], streams| {
+            let mut command = lab.unlogged(&[&DEVELOP[..], more].concat());
+            command.env("APVM_LICENSES", &path);
+            lab.show(command, streams)
+        };
+        let refused = run(&[], Streams::ALL);
+        refused.assert_exit(1);
+        refused.assert_told(&[UNUSABLE, "Error: "]);
+        assert_eq!(names_in(lab.sandbox.cwd()), [""; 0], "{path:?}");
+
+        // The two ways that go on, as without a default.
+        let no_terminal = Streams {
+            stdin: false,
+            ..Streams::ALL
+        };
+        for (more, streams) in [(&[][..], no_terminal), (&["--no-license"], Streams::ALL)] {
+            let shown = run(more, streams);
+            shown.assert_no_license_told();
+            assert_plain(&shown, lab.sandbox.cwd());
+        }
+    }
 }
 
 #[test]

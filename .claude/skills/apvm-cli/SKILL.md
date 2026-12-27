@@ -319,8 +319,8 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   only when stdin, stdout and stderr are all terminals and never with `--json`: `Note: No
   --license given: the default license 'reseller' is used; --no-license leaves it out.`
   comes first, then all is as with `--license`. One that can't be used stops the build,
-  after `Note: No --license given: the default license is to be used; --no-license builds
-  without one.` Not used (pipe, redirection, no terminal, `--json`): `Note: The default
+  after `Note: No --license given: a default license, if one is set, can't be used;
+  --no-license builds without one.` Not used (pipe, redirection, no terminal, `--json`): `Note: The default
   license is used only when stdin, stdout and stderr are all terminals: …` / `Note: The
   default license is not used with --json: …` (notice `default_license_not_used`).
   **You may have a terminal: for `wp-rocket` pass `--no-license`, unless the user wants the
@@ -1369,7 +1369,8 @@ token never breaks a public build's clone.
 | `<argument> contains a stored license key, which is not repeated here: …` (`--license`, `license edit --name`) | A key was typed in the wrong place: take it out (`--license` and `license edit --name` take a name). If the value really contains it by chance, pass it another way (the commit instead of a branch, a group instead of a site) or rename it. Never ask for the key or read the license file. |
 | `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
 | `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. With nothing missing (`… ./out –license reseller`) the error is `unexpected argument found`. A path that starts so: `./–license`. The same for `–no-license` (`… and 'no-license': the option is '--no-license', …`). |
-| `Note: No --license given: the default license is to be used; …`, then an error about a license or its file | A WP Rocket build at a terminal needs the user's default license, and it can't be used. For a zip without a license: `--no-license`. Else repair what the error names, or pass `--license <NAME>`. Nothing was built. |
+| `error: a value has '--no-license' after white space or an invisible character: …` (exit 2; also `'--license'`) | A no-break or zero-width space was pasted with the option, so it became part of the argument before it. Type the space, and the option as an argument of its own. |
+| `Note: No --license given: a default license, if one is set, can't be used; …`, then an error about a license or its file | A WP Rocket build at a terminal uses the user's default license, but it can't be used, or apvm can't tell whether there is one. For a zip without a license: `--no-license`. Else repair what the error names, or pass `--license <NAME>`. Nothing was built. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |

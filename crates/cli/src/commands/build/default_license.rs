@@ -25,9 +25,10 @@ const NOT_WITH_JSON: &str = "The default license is not used with --json: pass -
 const NO_TERMINAL: &str = "The default license is used only when stdin, stdout and stderr are \
      all terminals: pass --license <NAME> to put one into the zip, or --no-license.";
 
-/// Told before the error when the default license counts but can't be used.
-const UNUSABLE: &str = "Note: No --license given: the default license is to be used; \
-     --no-license builds without one.";
+/// Told before the error when the default license counts but can't be used,
+/// or nobody can tell whether there is one.
+const UNUSABLE: &str = "Note: No --license given: a default license, if one is set, can't be \
+     used; --no-license builds without one.";
 
 /// What a build does with a default license, if one is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
