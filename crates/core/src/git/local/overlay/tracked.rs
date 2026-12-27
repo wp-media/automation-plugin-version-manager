@@ -6,7 +6,8 @@
 //!
 //! 1. `git diff-index --raw -z` lists the changed paths with their modes,
 //!    without reading any content. Submodules (mode `160000` on either
-//!    side) are excluded from the patch with a warning. An uncommitted
+//!    side) are excluded from the patch with a warning, and so are regular
+//!    files whose name says that they hold a license key. An uncommitted
 //!    symlink (new mode `120000`) refuses the snapshot unless it resolves,
 //!    physically in the work tree (every link on the way followed), to an
 //!    existing path inside it, outside `.git` and not the link's own
@@ -18,7 +19,8 @@
 //! 3. The patch is scanned back ([`super::patch_scan`]): its distinct paths
 //!    are the `modified` count (a stat-only change, which the raw pass
 //!    lists, has no section), and every symlink it creates must be one
-//!    step 1 checked (a link made between the passes refuses the snapshot).
+//!    step 1 checked (a link made between the passes refuses the snapshot,
+//!    and so does a licensed zip written between them).
 //!    [`super::Overlay::apply`] scans the patch again and re-checks, in the
 //!    clone, every touched path that is a link there, which also catches a
 //!    link retargeted between the passes.
@@ -35,8 +37,8 @@ use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 
 use super::{
-    OverlayWarning, entry_path, git_failure, git_stdout, nul_separated, patch_scan, safe_relative,
-    shown, source_git,
+    OverlayWarning, entry_path, git_failure, git_stdout, may_hold_license, nul_separated,
+    patch_scan, safe_relative, shown, source_git,
 };
 use crate::git::local::local_error;
 use crate::{Error, Result};
@@ -90,6 +92,12 @@ fn with_base<'a>(opts: &[&'a str], base: &'a str) -> Vec<&'a str> {
 /// git's mode for a symbolic link.
 const SYMLINK_MODE: &str = "120000";
 
+/// git's mode for "not there": the old side of an added path.
+const ABSENT_MODE: &str = "000000";
+
+/// How git's modes for regular files start (`100644`, `100755`).
+const REGULAR_MODE_PREFIX: &str = "100";
+
 /// git's mode for a submodule (gitlink).
 const SUBMODULE_MODE: &str = "160000";
 
@@ -127,7 +135,7 @@ pub(super) struct Tracked {
     pub patch: PatchFile,
     /// Distinct tracked paths the patch changes.
     pub modified: usize,
-    /// Submodules left out of the patch.
+    /// What was left out of the patch: submodules and licensed zips.
     pub warnings: Vec<OverlayWarning>,
 }
 
@@ -153,29 +161,59 @@ pub(super) struct PatchFile {
 ///
 /// # Errors
 /// [`Error::LocalRepo`] for an uncommitted symlink that doesn't resolve
-/// inside the work tree, or one made while reading; [`Error::Git`] when git
+/// inside the work tree, or one (or a licensed zip) made while reading; [`Error::Git`] when git
 /// fails or prints what isn't expected; [`Error::Io`] when the patch file
 /// cannot be written or read.
 pub(super) async fn capture(root: &Path, base: &str) -> Result<Tracked> {
+    let listed = list(root, base).await?;
+    capture_listed(root, base, &listed).await
+}
+
+/// What step 1 found: the changed paths, and the symlinks it accepted.
+#[derive(Debug)]
+pub(super) struct Listed {
+    /// The changed paths.
+    entries: Vec<RawEntry>,
+    /// The new or changed symlinks, all of which resolve safely.
+    checked_links: HashSet<PathBuf>,
+}
+
+/// Step 1 of [`capture`] (same arguments): lists the changed paths and
+/// refuses unsafe symlinks.
+///
+/// # Errors
+/// As [`capture`], but for what the patch adds.
+pub(super) async fn list(root: &Path, base: &str) -> Result<Listed> {
     let raw = git_stdout(root, &raw_args(base)).await?;
     let entries = parse_raw(&raw)
         .ok_or_else(|| Error::Git("unexpected git diff-index --raw output".into()))?;
     let checked_links = refuse_escaping_links(root, &entries).await?;
-    let submodules = submodule_paths(&entries);
-    let excludes = submodules
+    Ok(Listed {
+        entries,
+        checked_links,
+    })
+}
+
+/// Steps 2 and 3 of [`capture`]: writes the patch without what must be left
+/// out and refuses it when it holds what `listed` could not know of, as the
+/// work tree may change in between.
+///
+/// # Errors
+/// As [`capture`].
+pub(super) async fn capture_listed(root: &Path, base: &str, listed: &Listed) -> Result<Tracked> {
+    let left_out = left_out(&listed.entries);
+    let excludes = left_out
         .iter()
-        .map(|p| exclude_pathspec(p))
+        .map(|(path, _)| exclude_pathspec(path))
         .collect::<Vec<_>>();
     let patch = write_patch(root, base, &excludes).await?;
     let scan = patch_scan::scan_file(&patch.path).await?;
-    refuse_unchecked_links(root, &scan.symlinks, &checked_links)?;
+    refuse_unchecked_links(root, &scan.symlinks, &listed.checked_links)?;
+    refuse_licensed_zips(root, &scan.files)?;
     Ok(Tracked {
         patch,
         modified: scan.paths.len(),
-        warnings: submodules
-            .into_iter()
-            .map(OverlayWarning::Submodule)
-            .collect(),
+        warnings: left_out.into_iter().map(|(_, warning)| warning).collect(),
     })
 }
 
@@ -203,13 +241,35 @@ pub(super) fn parse_raw(output: &[u8]) -> Option<Vec<RawEntry>> {
     Some(entries)
 }
 
-/// The paths of submodules changed on either side.
-fn submodule_paths(entries: &[RawEntry]) -> Vec<PathBuf> {
+/// The paths of `entries` the patch must not hold, each with its warning.
+fn left_out(entries: &[RawEntry]) -> Vec<(PathBuf, OverlayWarning)> {
     entries
         .iter()
-        .filter(|e| e.old_mode == SUBMODULE_MODE || e.new_mode == SUBMODULE_MODE)
-        .map(|e| e.path.clone())
+        .filter_map(|entry| Some((entry.path.clone(), left_out_as(entry)?)))
         .collect()
+}
+
+/// Why the patch must not hold `entry`: a submodule changed on either side,
+/// or a regular file whose name says that it holds a license key. A
+/// committed one counts too: its new content may hold a key that the commit
+/// doesn't. Deleting such a file, or making it a link, is a change like any
+/// other.
+///
+/// # Returns
+/// The warning, or `None` for an entry that belongs in the patch.
+fn left_out_as(entry: &RawEntry) -> Option<OverlayWarning> {
+    let path = entry.path.clone();
+    if entry.old_mode == SUBMODULE_MODE || entry.new_mode == SUBMODULE_MODE {
+        return Some(OverlayWarning::Submodule(path));
+    }
+    if !entry.new_mode.starts_with(REGULAR_MODE_PREFIX) || !may_hold_license(&path) {
+        return None;
+    }
+    Some(if entry.old_mode == ABSENT_MODE {
+        OverlayWarning::LicensedZip(path)
+    } else {
+        OverlayWarning::LicensedZipChange(path)
+    })
 }
 
 /// A pathspec excluding exactly `path` (no glob or magic in the path).
@@ -273,16 +333,42 @@ fn refuse_unchecked_links(
     created: &HashSet<PathBuf>,
     checked: &HashSet<PathBuf>,
 ) -> Result<()> {
-    let mut unchecked: Vec<PathBuf> = created.difference(checked).cloned().collect();
-    if unchecked.is_empty() {
+    let unchecked = created.difference(checked).cloned().collect();
+    refuse_late(root, unchecked, "became symlinks")
+}
+
+/// Fails when the patch leaves a regular file whose name says that it holds
+/// a license key. Step 1 left out every one it saw, so this one was written
+/// between the two passes; what it listed for the path (a deletion, a link)
+/// says nothing about that.
+///
+/// # Arguments
+/// * `files` - The regular files the patch leaves ([`patch_scan::PatchScan`])
+///
+/// # Errors
+/// [`Error::LocalRepo`] naming those files.
+fn refuse_licensed_zips(root: &Path, files: &HashSet<PathBuf>) -> Result<()> {
+    let licensed = files.iter().filter(|path| may_hold_license(path));
+    refuse_late(root, licensed.cloned().collect(), "appeared")
+}
+
+/// Fails when `paths`, changed between the two passes, is not empty.
+///
+/// # Arguments
+/// * `happened` - What happened to them, for the message
+///
+/// # Errors
+/// [`Error::LocalRepo`] naming the paths.
+fn refuse_late(root: &Path, mut paths: Vec<PathBuf>, happened: &str) -> Result<()> {
+    if paths.is_empty() {
         return Ok(());
     }
-    unchecked.sort();
+    paths.sort();
     Err(local_error(
         root,
         format!(
-            "changed while it was being read: {} became symlinks; run the build again",
-            names(&unchecked)
+            "changed while it was being read: {} {happened}; run the build again",
+            names(&paths)
         ),
     ))
 }
@@ -484,12 +570,58 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(
-            submodule_paths(&entries),
-            [
-                PathBuf::from("sm"),
-                PathBuf::from("gone"),
-                PathBuf::from("new")
-            ]
+            left_out(&entries),
+            ["sm", "gone", "new"].map(|path| {
+                let path = PathBuf::from(path);
+                (path.clone(), OverlayWarning::Submodule(path))
+            })
+        );
+    }
+
+    #[test]
+    fn licensed_zips_are_left_out_by_what_becomes_of_them() {
+        let zip = "out/a-LICENSED-b.zip";
+        let decided = |old: &str, new: &str, path: &str| {
+            left_out_as(&RawEntry {
+                old_mode: old.into(),
+                new_mode: new.into(),
+                path: PathBuf::from(path),
+            })
+        };
+        let path = PathBuf::from(zip);
+        for mode in ["100644", "100755"] {
+            let new = Some(OverlayWarning::LicensedZip(path.clone()));
+            assert_eq!(decided("000000", mode, zip), new);
+            let changed = Some(OverlayWarning::LicensedZipChange(path.clone()));
+            for old in ["100644", "120000"] {
+                assert_eq!(decided(old, mode, zip), changed, "{old}");
+            }
+            // One warning, the submodule's.
+            let submodule = Some(OverlayWarning::Submodule(path.clone()));
+            assert_eq!(decided("160000", mode, zip), submodule);
+        }
+        for (old, new, path) in [
+            ("100644", "000000", zip),
+            ("000000", "120000", zip),
+            ("100644", "120000", zip),
+            ("000000", "100644", "a.zip"),
+            ("000000", "100644", "a-licensed-b.zip/f"),
+        ] {
+            assert_eq!(decided(old, new, path), None, "{old} {new} {path}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_leaves_a_licensed_zip_is_refused() {
+        let root = Path::new("/r");
+        let mut files = HashSet::from([PathBuf::from("m")]);
+        refuse_licensed_zips(root, &files).expect("no such name");
+        files.insert(PathBuf::from("a-licensed-b.zip"));
+        let err = refuse_licensed_zips(root, &files).expect_err("a licensed zip");
+        assert_eq!(
+            err.to_string(),
+            "Local repository '/r' changed while it was being read: 'a-licensed-b.zip' \
+             appeared; run the build again"
         );
     }
 

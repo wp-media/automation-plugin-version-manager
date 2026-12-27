@@ -70,7 +70,7 @@ Status: **planned** for **3.8.0** ([issue #1](https://github.com/wp-media/automa
 | D12 | **What results show:** the license's name. `apvm build` also warns not to share the zip. Email only in `apvm license` output | |
 | D13 | **`apvm uninstall`** keeps `~/.apvm`, licenses included, as it keeps the token. Its text does not change | Removing the last license deletes `licenses.json` |
 | D14 | **Library:** the caller gives a `License` value; the core reads no default path. **napi takes a stored name only** | Same rule as config and inventory. One way in means one place where a key can come from |
-| D15 | **`--uncommitted` leaves out licensed zips:** untracked files, and files newly added to the index, whose name matches `*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder). One warning per file. The rule is wider than apvm's own names, so a copy such as `… (1).zip` is caught too | §1, first trap. A name is all there is to go by; a file left out by mistake is told |
+| D15 | **`--uncommitted` leaves out licensed zips:** untracked files, and files newly added to the index, whose name matches `*-licensed-*.zip` or `.apvm-licensed-*.tmp` (any case, any folder). A committed one is built as committed, with a warning if it changed. One that appears while the changes are read refuses the build. One warning per file. The rule is wider than apvm's own names, so a copy such as `… (1).zip` is caught too | §1, first trap. A name is all there is to go by; a file left out by mistake is told |
 | D16 | **An unknown license name is never repeated**, and refused arguments of `apvm license` are not quoted, on stderr either | It may be the key, typed in the wrong place |
 
 ## 3. Security: what this protects, and what not
@@ -312,7 +312,7 @@ A `tempfile` in the target's folder (`TEMP_PREFIX`, `TEMP_SUFFIX`; mode `0600`, 
 - New `OverlayWarning::LicensedZip(PathBuf)`: `Skipped '{path}' (its name says that it holds a license key, which must not end up in a build)`.
 - `classify_untracked`: a **regular file** whose last component is `names::may_hold_license` → `Skipped(LicensedZip)`. Links, folders and special files keep their own warnings. `git ls-files --others` lists every file, so an output directory inside the clone is covered.
 
-**`core/src/git/local/overlay/tracked.rs`, `capture`:** the same for files newly added to the index (`git add .`): entries with old mode `000000` and such a name join `submodules` in the excluded pathspecs, and give the new warning. A file that is in the base commit stays: the clone holds it anyway, and so does everyone who can read the repository (§3).
+**`core/src/git/local/overlay/tracked.rs`, `capture`:** the same for files newly added to the index (`git add .`): entries with old mode `000000` and such a name join `submodules` in the excluded pathspecs, and give the new warning. A committed one is built as committed, with a warning (`LicensedZipChange`) if it changed: its new content, and a key in it, is in no commit. If the patch still leaves a regular file with such a name (written after the changed paths were listed), the build is refused.
 
 **Nothing else to do:** the build reports each `OverlayWarning` as `BuildEvent::Warning`, which already reaches the text output (`⚠ …`), `--json` (a `build` notice; `apvm wp install` too) and napi's progress events (`warning`). There is no "dirty clone" check in apvm that such a file could trip.
 

@@ -46,6 +46,10 @@ struct PwdBuilder;
 /// removed).
 struct EnvBuilder;
 
+/// Packages the names of all files in the checkout but `plugin.zip`, which
+/// `find` may or may not see being made.
+struct TreeBuilder;
+
 /// Declares no identity files (as a builder without version files would).
 struct AnonymousBuilder;
 
@@ -91,6 +95,11 @@ test_builder!(PwdBuilder, "basename \"$PWD\" > plugin.zip", vec!["f"]);
 test_builder!(
     EnvBuilder,
     "printf '%s|%s|%s' \"${GITHUB_TOKEN-unset}\" \"${NPM_TOKEN-unset}\" \"${SSH_AUTH_SOCK-unset}\" > plugin.zip",
+    vec!["f"]
+);
+test_builder!(
+    TreeBuilder,
+    "find . -path ./.git -prune -o -type f ! -name plugin.zip -print | sort > plugin.zip",
     vec!["f"]
 );
 test_builder!(AnonymousBuilder, "cat f > plugin.zip", vec![]);
@@ -502,6 +511,35 @@ async fn uncommitted_changes_include_edits_and_untracked_files_on_head() {
         before,
         "the source repository changed"
     );
+}
+
+/// A zip with a license key, lying in the clone (`apvm build` delivers to
+/// the current directory), must not be packed by the next build.
+#[tokio::test]
+async fn licensed_zips_in_the_repository_never_reach_the_build() {
+    let fx = fixture("repo", true);
+    let zips = ["staged-licensed-qa.zip", "out/untracked-licensed-qa.zip"];
+    std::fs::create_dir(fx.repo.join("out")).unwrap();
+    for zip in zips {
+        std::fs::write(fx.repo.join(zip), "fakekey1").unwrap();
+    }
+    std::fs::write(fx.repo.join("out/u.zip"), "plain").unwrap();
+    git(&fx.repo, &["add", zips[0]]);
+    let rec = Recorder::default();
+
+    let builder = Box::new(TreeBuilder);
+    let output = build(&fx, builder, request(&fx, "HEAD", true), &rec)
+        .await
+        .unwrap();
+
+    assert_eq!(delivered(&output), "./f\n./out/u.zip\n");
+    let expected = zips.map(|zip| {
+        format!(
+            "Skipped '{zip}' (its name says that it holds a license key, which must not end \
+             up in a build)"
+        )
+    });
+    assert_eq!(rec.warnings()[..2], expected);
 }
 
 #[tokio::test]
