@@ -7,7 +7,7 @@
 //!
 //! clap quotes what it refuses. Of what is typed to `license`, or next to the
 //! option `--license`, which may be the key, nothing is quoted, in text or
-//! document ([`without_values`]).
+//! document ([`without_typed`]).
 
 use std::ffi::{OsStr, OsString};
 
@@ -23,6 +23,12 @@ use crate::commands::{
 
 /// The exit status of refused arguments, clap's own.
 const REFUSED: u8 = 2;
+
+/// What starts an option, and what text editors turn `--` into.
+const DASHES: [&str; 3] = ["-", "–", "—"];
+
+/// What stands for a refused value that is not repeated.
+const LEFT_OUT: &str = "…";
 
 /// What clap's text of an error starts with.
 const ERROR_LABEL: &str = "error: ";
@@ -110,11 +116,11 @@ pub fn end(
     REFUSED
 }
 
-/// `error` without what was typed ([`without_values`]) when that may be a
+/// `error` without what was typed ([`without_typed`]) when that may be a
 /// license key: `args` [may be for the `license` command](may_hold_a_key),
-/// whose errors then have a tip that says so ([`NOT_REPEATED`]), or one of
-/// them is the option `--license` and `error` quotes a value
-/// ([`quotes_no_value`]).
+/// whose errors then have a tip that says so ([`NOT_REPEATED`]), or they
+/// [have the option `--license`](has_license_option) and `error` quotes a
+/// value ([`quotes_no_value`]).
 ///
 /// # Arguments
 ///
@@ -133,13 +139,13 @@ fn redacted(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Option<cl
         return None;
     }
     if may_hold_a_key(apvm, args) {
-        let mut bare = without_values(error, apvm);
+        let mut bare = without_typed(error, apvm);
         let tips = ContextValue::StyledStrs(vec![NOT_REPEATED.into()]);
         bare.insert(ContextKind::Suggested, tips);
         return Some(bare);
     }
-    let beside_option = args.iter().skip(1).any(|arg| names_license_option(arg));
-    (beside_option && !quotes_no_value(error)).then(|| without_values(error, apvm))
+    let hides = has_license_option(apvm, args) && !quotes_no_value(error);
+    hides.then(|| without_typed(error, apvm))
 }
 
 /// Whether `error` surely names nothing typed but options that apvm defines,
@@ -154,10 +160,32 @@ fn quotes_no_value(error: &clap::Error) -> bool {
     match error.kind() {
         ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict => true,
         ErrorKind::UnknownArgument => is(ContextKind::InvalidArg, "--license"),
-        // An option without its value.
-        ErrorKind::InvalidValue => is(ContextKind::InvalidValue, ""),
         _ => false,
     }
+}
+
+/// Whether one of `args` is the option `--license`, or [almost
+/// is](names_license_option); for a command that has the option, also without
+/// any dash (`build … license KEY`).
+///
+/// What follows `--` counts, as clap quotes it too, but not for a command
+/// that passes it on whole (`wp run … -- plugin install x --license=1`): that
+/// is another program's, and clap refuses none of it.
+///
+/// # Arguments
+///
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+fn has_license_option(apvm: &Command, args: &[OsString]) -> bool {
+    let (_, command) = command_at(apvm, args);
+    let takes_license = command
+        .get_arguments()
+        .any(|known| known.get_long() == Some("license"));
+    let is_one = |arg: &OsStr| names_license_option(arg) || takes_license && names_license(arg);
+    if command.get_positionals().any(Arg::is_last_set) {
+        return options(args).any(is_one);
+    }
+    args.iter().skip(1).any(|arg| is_one(arg))
 }
 
 /// Whether `args` may be for the `license` command, whose arguments may be the
@@ -206,6 +234,40 @@ fn without_values(error: &clap::Error, apvm: &Command) -> clap::Error {
     let mut bare = clap::Error::new(error.kind()).with_cmd(apvm);
     for (kind, value) in error.context().filter(|(kind, _)| is_own_text(*kind)) {
         bare.insert(kind, value.clone());
+    }
+    bare
+}
+
+/// [`without_values`], but a refused value's argument is still named, as that
+/// is apvm's own text: `invalid value '…' for '--timeout <SECS>'`. Why it was
+/// refused is left out, as that may quote the value.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+fn without_typed(error: &clap::Error, apvm: &Command) -> clap::Error {
+    let mut bare = without_values(error, apvm);
+    // The other kinds name what was typed as the argument.
+    let names_own = matches!(
+        error.kind(),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::TooManyValues
+    );
+    if !names_own {
+        return bare;
+    }
+    for (kind, value) in error.context() {
+        let value = match (kind, value) {
+            // An option without its value: there is nothing to leave out.
+            (ContextKind::InvalidValue, ContextValue::String(typed)) if !typed.is_empty() => {
+                ContextValue::String(LEFT_OUT.into())
+            }
+            (ContextKind::InvalidValue | ContextKind::InvalidArg | ContextKind::ValidValue, _) => {
+                value.clone()
+            }
+            _ => continue,
+        };
+        bare.insert(kind, value);
     }
     bare
 }
@@ -385,7 +447,7 @@ fn guidance(error: &clap::Error, apvm: &Command, tip: fn(&str) -> String) -> Str
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_config(arg: &OsStr) -> bool {
-    has_word_starting_with(arg, b"config")
+    words_of(arg).any(|word| starts_with(word, b"config"))
 }
 
 /// [`names_config`] for the command `license`, also in British spelling.
@@ -395,32 +457,53 @@ fn names_config(arg: &OsStr) -> bool {
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_license(arg: &OsStr) -> bool {
-    has_word_starting_with(arg, b"license") || has_word_starting_with(arg, b"licence")
+    words_of(arg).any(starts_with_license)
 }
 
 /// [`names_license`] for the option `--license`, whose value may be a key, and
-/// whatever starts like it (`--license=…`, `--license-key`).
+/// whatever starts like it (`--license=…`, `--license-key`), with any number
+/// and kind of [`DASHES`]: a pasted `–license` is no option to clap.
 ///
 /// # Arguments
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_license_option(arg: &OsStr) -> bool {
-    has_word_starting_with(arg, b"--license") || has_word_starting_with(arg, b"--licence")
+    words_of(arg).any(|word| {
+        let name = without_dashes(word);
+        name.len() < word.len() && starts_with_license(name)
+    })
 }
 
-/// Whether a word of `arg` starts with `start`, in any case.
+/// Whether `word` starts with `license`, in any case, or `licence`.
+fn starts_with_license(word: &[u8]) -> bool {
+    starts_with(word, b"license") || starts_with(word, b"licence")
+}
+
+/// `word` without the [`DASHES`] it starts with.
+fn without_dashes(mut word: &[u8]) -> &[u8] {
+    while let Some(rest) = DASHES
+        .iter()
+        .find_map(|dash| word.strip_prefix(dash.as_bytes()))
+    {
+        word = rest;
+    }
+    word
+}
+
+/// The words of `arg`: what white space separates.
 ///
 /// # Arguments
 ///
-/// * `arg` - One raw argument, compared as bytes: it may not be text
-/// * `start` - What to look for
-fn has_word_starting_with(arg: &OsStr, start: &[u8]) -> bool {
-    arg.as_encoded_bytes()
-        .split(u8::is_ascii_whitespace)
-        .filter_map(|word| word.get(..start.len()))
-        .any(|word| word.eq_ignore_ascii_case(start))
+/// * `arg` - One raw argument, as bytes: it may not be text
+fn words_of(arg: &OsStr) -> impl Iterator<Item = &[u8]> {
+    arg.as_encoded_bytes().split(u8::is_ascii_whitespace)
 }
 
+/// Whether `word` starts with `start`, in any case.
+fn starts_with(word: &[u8], start: &[u8]) -> bool {
+    word.get(..start.len())
+        .is_some_and(|word| word.eq_ignore_ascii_case(start))
+}
 /// What is wrong: clap's text without its `error: ` label and the
 /// [`guidance`] at its end.
 ///
@@ -997,8 +1080,17 @@ mod tests {
             "build a b --licenseSECRETx",
             "build a b --LICENSE=SECRETx",
             "build a b c -- --license=SECRETx",
+            // Pasted from a text editor, which made one dash of two.
+            "build a b –license SECRETx",
+            "build a b —license SECRETx",
+            "build a b –license=SECRETx SECRETx",
+            "build a b -–license SECRETx",
+            "build a b c -licence SECRETx",
+            "build a b c SECRETx —LICENSE reseller",
+            "build a b license SECRETx",
             "wp install a b --license=SECRETx",
             "wp install a b --license SECRETx",
+            "wp run -s SECRETx plugin install x --license=SECRETx",
         ] {
             let (text, document) = everything_told(&words(line));
             for told in [&text, &document] {
@@ -1042,11 +1134,86 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_value_next_to_the_license_option_still_names_its_argument() {
+        let build = "build a b --license reseller";
+        for (line, message, location) in [
+            (
+                "--timeout SECRETx",
+                "invalid value '…' for '--timeout <SECS>'",
+                "--timeout <SECS>",
+            ),
+            (
+                "--from-repo SECRETx",
+                "invalid value '…' for '--from-repo <OWNER/REPO>'",
+                "--from-repo <OWNER/REPO>",
+            ),
+            (
+                "--trust-fork=SECRETx",
+                "unexpected value '…' for '--trust-fork' found; no more were expected",
+                "--trust-fork",
+            ),
+            (
+                "--timeout",
+                "a value is required for '--timeout <SECS>' but none was supplied",
+                "--timeout <SECS>",
+            ),
+        ] {
+            let args = words(&format!("{build} {line}"));
+            let (text, document) = everything_told(&args);
+            assert!(text.starts_with(&format!("error: {message}\n")), "{text}");
+            assert!(!format!("{text}{document}").contains("SECRETx"), "{line}");
+            let document: Value = serde_json::from_str(&document).expect("one document");
+            let error = &document["error"];
+            assert_eq!(error["message"], message, "{line}");
+            assert_eq!(error["problems"][0]["location"], location, "{line}");
+        }
+        // The values there are, but not the one typed.
+        let (text, _) = everything_told(&words("skill install --target SECRETx --json --license"));
+        assert!(
+            text.contains("possible values: all, claude, agents"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRETx"), "{text}");
+        // To the command `license` too, which also says why.
+        let (text, _) = everything_told(&words("license add a --key-stdin=SECRETx"));
+        assert!(text.contains("'…' for '--key-stdin'"), "{text}");
+        assert!(text.contains("What you typed is not repeated"), "{text}");
+    }
+
+    #[test]
+    fn what_wp_run_passes_on_is_not_the_license_option() {
+        let passed_on = "-- plugin install x --license=1";
+        let (text, _) = everything_told(&words(&format!("wp run -s q --timeout 0 {passed_on}")));
+        assert!(text.contains("invalid value '0' for '--timeout "), "{text}");
+        // Before the two dashes it is one, of apvm's.
+        let line = format!("wp run -s q --license=SECRETx --timeout 0 {passed_on}");
+        let (text, document) = everything_told(&words(&line));
+        assert!(!format!("{text}{document}").contains("SECRETx"), "{text}");
+    }
+
+    #[test]
     fn only_the_license_option_and_what_starts_like_it_is_one() {
-        for arg in ["--license", "--LICENCE=x", "--license-key", "a --license x"] {
+        for arg in [
+            "--license",
+            "--LICENCE=x",
+            "--license-key",
+            "a --license x",
+            "-license",
+            "–license",
+            "—licence=x",
+            "–-—license",
+        ] {
             assert!(names_license_option(OsStr::new(arg)), "{arg}");
         }
-        for arg in ["", "--", "--licens", "license", "-license", "x--license"] {
+        for arg in [
+            "",
+            "--",
+            "–",
+            "--licens",
+            "license",
+            "x--license",
+            "x–license",
+        ] {
             assert!(!names_license_option(OsStr::new(arg)), "{arg}");
         }
     }

@@ -54,7 +54,8 @@ of the inventory's reads.
   except for the code of a build, and `cache clear` and `uninstall` read a piped
   answer.
 - A license key is in no document and on no stderr, not even masked. What is
-  typed to `license`, or next to `--license`, is not repeated when it is refused.
+  typed to `license`, or next to `--license`, is not repeated when it is refused:
+  a bad value is `…` (`invalid value '…' for '--timeout <SECS>'`).
 - A stored token is always masked, and the documents of a failed `config`
   command never repeat what was typed. In what a build's command printed,
   `[REDACTED]` replaces apvm's GitHub token and the values of the credential

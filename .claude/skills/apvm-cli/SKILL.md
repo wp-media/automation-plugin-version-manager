@@ -309,7 +309,8 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   build without the license, so any license, or none, reuses it. An `[OUTPUT]`
   inside the cache directory is refused.
 - An unknown name is refused before anything is built and not repeated (it may be the
-  key); nor is what stands next to `--license` when arguments are refused.
+  key); nor is what stands next to `--license` when arguments are refused
+  (`invalid value '…' for '--timeout <SECS>'`).
 - **In a clone:** the zip is left out of later `--repo … --uncommitted` builds by its
   name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
 - **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
