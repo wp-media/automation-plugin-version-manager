@@ -362,16 +362,20 @@ themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
 `deploy::unapplied(&plan, reporter)` instead. `BuildPackageRequest`
 (`new(project, git_ref)` + `variants`, `version`, `no_cache`,
-`fork_approval`, `local`, `from_repo` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
+`fork_approval`, `local`, `from_repo`, `limits` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
 (default `Deny`), an optional `LocalSource` and an optional `GitHubRepo`
 (default `None`: the registry repository) to the build: a local install build is a [local repository build](#local-repository-builds)
 (same trust check, never cached; the repository is opened when the build
 starts), a `from_repo` one a [build from another repository](#builds-from-another-github-repository).
+Its `limits` are the build's [time limits](#time-limits-and-cancelling); the
+plan and the apply are not covered.
 Its `log_line()` is the run log's `build: …` line, ending
 ` approval any` / ` approval commit <sha7>` only when approved, then
 ` local '<dir>'[ +uncommitted]` only for a local build (the directory as
 given, cut at 256 characters, quoted and escaped), then ` repo '<owner/repo>'`
-only for another repository (as typed, quoted).
+only for another repository (as typed, quoted), then ` build-timeout <T>`
+and/or ` build-step-timeout <T>` only for a limit other than its default
+(`2 h`, `1500 ms`; `none` for no limit).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
@@ -506,7 +510,7 @@ Neither waiting nor making others wait: `no_cache`, builds that are never stored
 
 ### Time limits and cancelling
 
-Every build and warm has two limits: 1 h in all, 30 min per step (`BuildLimits::default()`). `.limits(BuildLimits { build, step })` on `BuildRequest` and `WarmRequest` changes them: each an `Option<Duration>`, `None` for no limit. Zero is `Error::Config` before any work. The build of an install (`Apvm::build_package`, `Apvm::install_build`) always has the default ones. What reaches a limit is stopped and ends with `Error::BuildTimedOut { limit, step }`; whichever limit comes first gives the error. An install stopped this way has changed no site.
+Every build and warm has two limits: 1 h in all, 30 min per step (`BuildLimits::default()`). `.limits(BuildLimits { build, step })` on `BuildRequest`, `WarmRequest` and, for the build of an install (`Apvm::build_package`, `Apvm::install_build`), `BuildPackageRequest` changes them: each an `Option<Duration>`, `None` for no limit. Zero is `Error::Config` before any work (`install_build`: before any site is contacted). What reaches a limit is stopped and ends with `Error::BuildTimedOut { limit, step }`; whichever limit comes first gives the error. An install stopped this way has changed no site.
 
 Builds, warms and installs need a Tokio runtime with time enabled (`enable_all`): on one without, they panic. With both limits `None` that is still so whenever the cache is on: closing it has a wait of its own.
 

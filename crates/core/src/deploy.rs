@@ -45,8 +45,8 @@ use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
-use crate::commands::{BuildOutput, BuildRequest, ForkApproval, LocalSource};
-use crate::error::{Error, Result};
+use crate::commands::{BuildLimits, BuildOutput, BuildRequest, ForkApproval, LocalSource};
+use crate::error::{Error, Result, limit_text};
 use crate::git::GitHubRepo;
 use crate::projects::ProjectRegistry;
 
@@ -487,11 +487,16 @@ pub struct BuildPackageRequest {
     /// checkouts, never cached; another owner's repository is gated by
     /// [`Self::fork_approval`]). Default `None`.
     pub from_repo: Option<GitHubRepo>,
+    /// How long the build may take (as [`BuildRequest::limits`]; see
+    /// [`BuildLimits`]). Covers the build only, not the plan or the apply;
+    /// zero is refused. Default: 1 h, and 30 min for each step.
+    pub limits: BuildLimits,
 }
 
 impl BuildPackageRequest {
     /// A request for `project` at `git_ref`: no variant, no version pin,
-    /// cache on, no approval, from the registry repository.
+    /// cache on, no approval, from the registry repository, with the
+    /// default time limits.
     ///
     /// # Arguments
     ///
@@ -507,6 +512,7 @@ impl BuildPackageRequest {
             fork_approval: ForkApproval::Deny,
             local: None,
             from_repo: None,
+            limits: BuildLimits::default(),
         }
     }
 
@@ -557,6 +563,14 @@ impl BuildPackageRequest {
         self
     }
 
+    /// Limit how long the build may take (see [`BuildLimits`]): the build
+    /// only, not the plan or the apply. Zero is refused.
+    #[must_use]
+    pub fn limits(mut self, limits: BuildLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// The run log's line for this build: `build: project <p> ref '<ref>'
     /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`, then
     /// ` approval any` or ` approval commit <sha7>` when approved (a value
@@ -564,10 +578,13 @@ impl BuildPackageRequest {
     /// line is unchanged, S15), then ` local '<dir>'[ +uncommitted]` for a
     /// local build (the directory as given, cut at 256 characters: front
     /// ends pass its absolute root), then ` repo '<owner/repo>'` for a
-    /// build from another repository (as typed). Typed text is escaped,
-    /// and the reference, version, directory and repository are quoted
-    /// ([`log_quoted`]): they may hold spaces or words such as
-    /// ` no-cache yes`, which must not pass for another field.
+    /// build from another repository (as typed), then
+    /// ` build-timeout <T>` and ` build-step-timeout <T>`, each only when
+    /// it differs from its default (`2 h`, `1500 ms`; `none` for no
+    /// limit). Typed text is escaped, and the reference, version,
+    /// directory and repository are quoted ([`log_quoted`]): they may hold
+    /// spaces or words such as ` no-cache yes`, which must not pass for
+    /// another field.
     pub fn log_line(&self) -> String {
         let variants = if self.variants.is_empty() {
             "-".to_string()
@@ -583,8 +600,9 @@ impl BuildPackageRequest {
             .as_ref()
             .map(|repo| format!(" repo {}", log_quoted(&repo.full_name())))
             .unwrap_or_default();
+        let limits = limits_log(&self.limits);
         format!(
-            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}",
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}{limits}",
             printable(&self.project),
             log_quoted(&self.git_ref),
         )
@@ -649,6 +667,26 @@ fn local_log(local: &LocalSource) -> String {
         ""
     };
     format!(" local {dir}{uncommitted}")
+}
+
+/// The run log's time limit suffixes: ` build-timeout <T>`, then
+/// ` build-step-timeout <T>`, each only when it differs from its default.
+/// `<T>` is as in the error of a build stopped at it ([`limit_text`]);
+/// `none` is no limit.
+///
+/// # Arguments
+///
+/// * `limits` - The request's limits
+fn limits_log(limits: &BuildLimits) -> String {
+    let default = BuildLimits::default();
+    [
+        ("build-timeout", limits.build, default.build),
+        ("build-step-timeout", limits.step, default.step),
+    ]
+    .into_iter()
+    .filter(|(_, limit, default)| limit != default)
+    .map(|(name, limit, _)| format!(" {name} {}", limit.map_or("none".into(), limit_text)))
+    .collect()
 }
 
 /// What [`Apvm::install_build`] does.
@@ -1213,7 +1251,8 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 
 /// The build request of `request` into `dir`: the variants only for a
 /// project with several (a builder with fewer ignores them); the
-/// approval, the local source and the other repository passed on as given.
+/// approval, the local source, the other repository and the time limits
+/// passed on as given.
 ///
 /// # Arguments
 ///
@@ -1228,6 +1267,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .fork_approval(request.fork_approval.clone())
         .local(request.local.clone())
         .from_repo(request.from_repo.clone())
+        .limits(request.limits)
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4
@@ -1565,9 +1605,11 @@ impl Apvm {
     ///
     /// # Errors
     ///
-    /// The variant rules before any site is contacted; the planner's
-    /// refusal; the build's errors; `bind`'s refusal;
-    /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
+    /// [`Error::Config`] for a time limit of zero
+    /// ([`BuildPackageRequest::limits`]) and the variant rules, both
+    /// before any site is contacted; the planner's refusal; the build's
+    /// errors; `bind`'s refusal; [`DeployError::ConfirmationRequired`]. No
+    /// site changed in any case.
     ///
     /// # Panics
     ///
@@ -1579,6 +1621,8 @@ impl Apvm {
         build_reporter: &dyn ProgressReporter,
         site_reporter: &dyn SiteReporter,
     ) -> Result<InstallBuildOutcome> {
+        // The build checks them too, but only after every site was planned.
+        request.build.limits.check()?;
         let hints = self.plugin_hints()?;
         let build = &request.build;
         let selection = self.selection(&build.project, &build.variants, &hints)?;
