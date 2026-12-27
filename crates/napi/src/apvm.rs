@@ -27,7 +27,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, check_token_option, resolve_config};
-use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option};
+use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option, longer_hint};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn_until};
@@ -307,7 +307,8 @@ impl Apvm {
     /// when some site runs a step, bind, apply, and remove the directory.
     /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
     /// `variants`, `version`, `noCache`, `allowBindConfirmations`,
-    /// `approvedForkCommit` and `trustFork`.
+    /// `approvedForkCommit`, `trustFork`, `repoPath`, `includeUncommitted`,
+    /// `fromRepo`, `buildTimeoutMs` and `buildStepTimeoutMs`.
     ///
     /// A fork PR not owned by the project repository's owner builds only
     /// when approved (its scripts run on this machine), as in `build()`:
@@ -337,8 +338,10 @@ impl Apvm {
     /// connection, both fork approvals included; `VariantConflict` for two
     /// variants installing to one slug; `ConfirmationRequired` as above;
     /// the build's errors (`GenericFailure` for git/build failures,
-    /// `BuildTimedOut` at `build()`'s default time limits, which no option
-    /// of this call changes: the message says what to do,
+    /// `BuildTimedOut` for a build stopped at a time limit
+    /// (`buildTimeoutMs`, default 1 hour; `buildStepTimeoutMs`, default 30
+    /// minutes; they limit the build only, not the work on the sites), with
+    /// `build()`'s properties and a message naming the option to raise,
     /// `InvalidArg` for a missing token or release, `ForkNotApproved` for
     /// an unapproved fork PR not owned by the project repository's owner
     /// and `ForkApprovalStale` for an `approvedForkCommit` that is not its
@@ -1195,12 +1198,7 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 /// The text the message ends with; `None` for any other error.
 fn retry_hint(err: &apvm_core::Error) -> Option<String> {
     approval_hint(err, "build()").or_else(|| {
-        limit_option(err).map(|option| {
-            format!(
-                ". To give it longer, raise the option `{option}` (milliseconds) of `build()` or \
-                 `warmCache()`"
-            )
-        })
+        limit_option(err).map(|option| longer_hint(option, "`build()` or `warmCache()`"))
     })
 }
 

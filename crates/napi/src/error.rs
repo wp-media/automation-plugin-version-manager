@@ -11,7 +11,7 @@
 use napi::bindgen_prelude::{JsObjectValue, JsValue, Null, Unknown};
 use napi::{Env, Property, Status, ValueType};
 
-use crate::types::MAX_LIMIT_MS;
+use crate::types::{BUILD_LIMITS, LimitNames, MAX_LIMIT_MS};
 
 /// Whether a JS exception is pending in `env`.
 ///
@@ -702,7 +702,7 @@ pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String
 }
 
 /// The option of `build()` and `warmCache()` that raises the time limit `err`
-/// reached (pure).
+/// reached (pure): [`named_limit_option`] with [`BUILD_LIMITS`].
 ///
 /// # Arguments
 ///
@@ -713,6 +713,24 @@ pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String
 /// `stepTimeoutMs` for a step's limit, `timeoutMs` for the whole build's;
 /// `None` for any other error, and for a limit that cannot be raised.
 pub(crate) fn limit_option(err: &apvm_core::Error) -> Option<&'static str> {
+    named_limit_option(err, &BUILD_LIMITS)
+}
+
+/// The option that raises the time limit `err` reached (pure).
+///
+/// # Arguments
+///
+/// * `err` - The core error
+/// * `names` - What the method that built calls its limit options
+///
+/// # Returns
+///
+/// `names.step` for a step's limit, `names.build` for the whole build's;
+/// `None` for any other error, and for a limit that cannot be raised.
+pub(crate) fn named_limit_option(
+    err: &apvm_core::Error,
+    names: &LimitNames,
+) -> Option<&'static str> {
     let apvm_core::Error::BuildTimedOut { limit, step } = err else {
         return None;
     };
@@ -720,9 +738,20 @@ pub(crate) fn limit_option(err: &apvm_core::Error) -> Option<&'static str> {
         return None;
     }
     Some(match step {
-        Some(_) => "stepTimeoutMs",
-        None => "timeoutMs",
+        Some(_) => names.step,
+        None => names.build,
     })
+}
+
+/// What ends the message of a build stopped at a time limit that an option
+/// can raise (pure).
+///
+/// # Arguments
+///
+/// * `option` - That option ([`named_limit_option`])
+/// * `calls` - The methods that have it, in backticks
+pub(crate) fn longer_hint(option: &str, calls: &str) -> String {
+    format!(". To give it longer, raise the option `{option}` (milliseconds) of {calls}")
 }
 
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
@@ -746,6 +775,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::types::INSTALL_LIMITS;
 
     #[test]
     fn sites_codes_map_to_pascal_case_js_codes() {
@@ -1392,6 +1422,19 @@ mod tests {
         assert_eq!(limit_option(&timed_out(maximum, None)), None);
         assert_eq!(limit_option(&timed_out(maximum, step)), None);
         assert_eq!(limit_option(&apvm_core::Error::Build("x".into())), None);
+    }
+
+    #[test]
+    fn an_installs_limit_is_raised_by_the_options_of_installs() {
+        let maximum = Duration::from_millis(MAX_LIMIT_MS.into());
+        let below = maximum - Duration::from_millis(1);
+        let option = |err: &apvm_core::Error| named_limit_option(err, &INSTALL_LIMITS);
+        assert_eq!(option(&timed_out(below, None)), Some("buildTimeoutMs"));
+        let step = Some("clone");
+        assert_eq!(option(&timed_out(below, step)), Some("buildStepTimeoutMs"));
+        assert_eq!(option(&timed_out(maximum, None)), None);
+        assert_eq!(option(&timed_out(maximum, step)), None);
+        assert_eq!(option(&apvm_core::Error::Build("x".into())), None);
     }
 
     #[test]

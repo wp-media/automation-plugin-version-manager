@@ -1105,16 +1105,35 @@ pub(crate) fn given<T>(value: Option<Either<T, Null>>) -> Option<T> {
     }
 }
 
-/// The longest time limit `timeoutMs` and `stepTimeoutMs` take, in
-/// milliseconds: 24 h, as good as none (the CLI's `--timeout`, which counts
-/// seconds, takes the same).
+/// The longest time a limit option ([`LimitNames`]) takes, in milliseconds:
+/// 24 h, as good as none (the CLI's `--timeout`, which counts seconds, takes
+/// the same).
 pub(crate) const MAX_LIMIT_MS: u32 = 24 * 60 * 60 * 1000;
 
-/// The time limits a call's `timeoutMs` and `stepTimeoutMs` ask for, each the
-/// default when absent or `null`.
-///
-/// They are read as `f64`, not as an integer type, whose conversion from a JS
-/// number silently wraps or cuts what it cannot hold.
+/// What a method calls its two time limit options, for messages.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LimitNames {
+    /// The limit of the whole build.
+    pub build: &'static str,
+    /// The limit of each step.
+    pub step: &'static str,
+}
+
+/// The limit options of `build()` and `warmCache()`.
+pub(crate) const BUILD_LIMITS: LimitNames = LimitNames {
+    build: "timeoutMs",
+    step: "stepTimeoutMs",
+};
+
+/// The limit options of `installBuild()`: they limit its build only, so
+/// their names say so.
+pub(crate) const INSTALL_LIMITS: LimitNames = LimitNames {
+    build: "buildTimeoutMs",
+    step: "buildStepTimeoutMs",
+};
+
+/// The time limits a call's `timeoutMs` and `stepTimeoutMs` ask for
+/// ([`named_limits`] with [`BUILD_LIMITS`]).
 ///
 /// # Arguments
 ///
@@ -1129,10 +1148,34 @@ pub(crate) fn build_limits(
     timeout_ms: Option<Either<f64, Null>>,
     step_timeout_ms: Option<Either<f64, Null>>,
 ) -> Result<apvm_core::BuildLimits, String> {
+    named_limits(&BUILD_LIMITS, timeout_ms, step_timeout_ms)
+}
+
+/// The time limits a call's two options ask for, each the default when absent
+/// or `null`.
+///
+/// They are read as `f64`, not as an integer type, whose conversion from a JS
+/// number silently wraps or cuts what it cannot hold.
+///
+/// # Arguments
+///
+/// * `names` - The options' names, for the message
+/// * `build` - The limit of the whole build, in milliseconds
+/// * `step` - The limit of each step, in milliseconds
+///
+/// # Errors
+///
+/// A message naming the first option that is not a whole number from 1 to
+/// [`MAX_LIMIT_MS`].
+pub(crate) fn named_limits(
+    names: &LimitNames,
+    build: Option<Either<f64, Null>>,
+    step: Option<Either<f64, Null>>,
+) -> Result<apvm_core::BuildLimits, String> {
     let defaults = apvm_core::BuildLimits::default();
     Ok(apvm_core::BuildLimits {
-        build: limit(timeout_ms, "timeoutMs")?.or(defaults.build),
-        step: limit(step_timeout_ms, "stepTimeoutMs")?.or(defaults.step),
+        build: limit(build, names.build)?.or(defaults.build),
+        step: limit(step, names.step)?.or(defaults.step),
     })
 }
 
