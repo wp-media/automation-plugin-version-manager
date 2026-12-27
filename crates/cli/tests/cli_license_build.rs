@@ -445,6 +445,18 @@ fn a_key_typed_anywhere_beside_the_license_is_refused() {
 }
 
 #[test]
+fn a_pasted_license_option_is_refused_unrepeated() {
+    let Some(lab) = Lab::new() else { return };
+    // The reference is forgotten: clap takes both for values.
+    for more in [&[][..], &["--json"]] {
+        let out = lab.build(&[&["wp-rocket", "–license", KEY], more].concat());
+        assert_exit(&out, 2);
+        let told = stderr(&out);
+        assert!(told.contains("the option is '--license <NAME>'"), "{told}");
+    }
+}
+
+#[test]
 fn a_working_directory_named_like_a_key_refuses_nothing() {
     let Some(lab) = Lab::new() else { return };
     let dir = lab.sandbox.scratch().join(KEY);

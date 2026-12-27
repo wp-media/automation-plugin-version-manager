@@ -23,7 +23,7 @@ mod usage;
 #[cfg(feature = "vendored-openssl")]
 use openssl as _;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -269,15 +269,35 @@ async fn run(args: &[OsString]) -> ExitCode {
 ///
 /// # Errors
 ///
-/// What clap refuses, `--help` and `--version` (errors to clap too), and
+/// What clap refuses, `--help` and `--version` (errors to clap too),
 /// `--json` with a command that prints nothing
-/// ([`usage::json_with_quiet`]).
+/// ([`usage::json_with_quiet`]), and a value that was meant to be the option
+/// `--license` ([`usage::license_as_a_value`]).
 fn parse(args: &[OsString]) -> std::result::Result<Cli, clap::Error> {
     let cli = Cli::try_parse_from(args)?;
     if cli.json && is_quiet(&cli.command) {
         return Err(usage::json_with_quiet(Cli::command(), args));
     }
+    if positionals(&cli.command).any(usage::is_license_option) {
+        return Err(usage::license_as_a_value(Cli::command(), args));
+    }
     Ok(cli)
+}
+
+/// The values without an option's name of a `command` that has the option
+/// `--license`: `build`'s and `wp install`'s.
+///
+/// # Arguments
+///
+/// * `command` - The command parsed
+fn positionals(command: &Commands) -> impl Iterator<Item = &OsStr> {
+    let (source, output) = match command {
+        Commands::Build(args) => (Some(&args.source), Some(args.output.as_os_str())),
+        Commands::Wp(args) => (args.build_source(), None),
+        _ => (None, None),
+    };
+    let source = source.map(|it| [&it.plugin, &it.git_ref].map(OsStr::new));
+    source.into_iter().flatten().chain(output)
 }
 
 /// Whether `command` prints nothing at all (`apvm wp is-active --quiet`).

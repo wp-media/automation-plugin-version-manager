@@ -40,6 +40,7 @@ use std::path::Path;
 
 use clap::{Args, Subcommand};
 
+use super::build::SourceArgs;
 use super::inventory::Failure;
 pub use install::build::{BuildContext, CacheDir, Connect};
 pub use list::Context;
@@ -130,6 +131,15 @@ impl WpArgs {
     /// instance (`wp install <PLUGIN> <GIT_REF>`).
     pub fn builds(&self) -> bool {
         matches!(&self.action, WpAction::Install(args) if args.builds())
+    }
+
+    /// What an apvm build to install is made from (`wp install <PLUGIN>
+    /// <GIT_REF>`).
+    pub fn build_source(&self) -> Option<&SourceArgs> {
+        match &self.action {
+            WpAction::Install(args) => args.build_source(),
+            _ => None,
+        }
     }
 
     /// `failure`, which stopped the command before it started, as the

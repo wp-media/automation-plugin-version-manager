@@ -304,3 +304,14 @@ fn an_unusable_license_and_a_key_typed_anywhere_are_refused_before_any_site() {
     // Without a license, a plan still needs no config.
     shop.install(&[ROCKET, &["--dry-run"]]);
 }
+
+#[test]
+fn a_pasted_license_option_is_refused_unrepeated() {
+    let Some(shop) = Shop::new() else { return };
+    // The reference is forgotten: clap takes both for values.
+    let args = ["-s", "lab", "wp-rocket", "–license=fakekey1"];
+    let out = shop.output_of(shop.command(&args), 2);
+    let told = stderr(&out);
+    assert!(told.contains("the option is '--license <NAME>'"), "{told}");
+    assert_eq!(shop.lab.wp_calls(), [""; 0]);
+}

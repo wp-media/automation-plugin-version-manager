@@ -306,6 +306,11 @@ impl InstallArgs {
         self.build.is_some()
     }
 
+    /// The build's arguments, when [`Self::builds`].
+    pub fn build_source(&self) -> Option<&SourceArgs> {
+        self.build.as_ref()
+    }
+
     /// Run `apvm wp install` on the real terminal: inspect the zips and
     /// declare the build, list them (text only), then plan, confirm, build
     /// (only when some site runs a step) and apply.
