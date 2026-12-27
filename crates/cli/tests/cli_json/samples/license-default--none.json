@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "default": null,
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "No default license. Set one: apvm license default <NAME>"
+    }
+  ]
+}

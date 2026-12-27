@@ -229,12 +229,12 @@ const LICENSE_LONG_HELP: &str = "With <PLUGIN>: put this stored WP Rocket licens
      version WP Rocket does not check the key: a site without a license stays unlicensed until \
      WP Rocket's settings are saved. A site that already has a license may keep it. To avoid \
      both, install with --if-installed reinstall, which deletes WP Rocket's data.\n\n\
-     A default license is never used here.";
+     A default license (see `apvm license default`) is never used here.";
 
 /// `--no-license`'s help in `wp install` (`apvm build`'s is about the zip it
 /// delivers).
-const NO_LICENSE_HELP: &str = "With <PLUGIN>: say nothing about the default license, which \
-     installs never use";
+const NO_LICENSE_HELP: &str = "With <PLUGIN>: say nothing about the default license (see `apvm \
+     license default`), which installs never use";
 
 /// `--trust-fork`'s help in `wp install` (`apvm build`'s does not say
 /// that `-y` never approves; "local clone" is `--repo`'s, "another

@@ -594,13 +594,6 @@ impl Shown {
 }
 
 impl Lab {
-    /// The default's file.
-    fn default_file(&self) -> PathBuf {
-        let mut path = self.sandbox.licenses_file().into_os_string();
-        path.push(".default");
-        path.into()
-    }
-
     /// `apvm --verbose build <args>` without log lines, which name the
     /// license files.
     fn unlogged(&self, args: &[&str]) -> Command {
@@ -669,6 +662,35 @@ fn a_build_typed_at_a_terminal_uses_the_default_license() {
     let file = license_file(&files_of(&zip));
     assert!(file.contains("'WP_ROCKET_KEY', 'fakekey1'"), "{file}");
     assert_eq!(lab.holding_the_key(), [zip]);
+}
+
+#[test]
+fn license_default_decides_what_a_build_at_a_terminal_delivers() {
+    let Some(lab) = Lab::new() else { return };
+    let (dir, out) = lab.out("out");
+    let license = |args: &[&str]| {
+        let mut command = lab.quiet(&[&["license", "default"], args].concat());
+        command.env_remove("RUST_LOG");
+        let shown = lab.show(command, Streams::ALL);
+        shown.assert_exit(0);
+        shown
+    };
+    let set = license(&["reseller"]);
+    set.assert_told(&[
+        "'reseller' (qa@example.test) is now the default license.",
+        "On a terminal, apvm build wp-rocket now puts it into the zip",
+    ]);
+    let build = || lab.type_build(&[&DEVELOP[..], &[&*out]].concat());
+    let licensed = build();
+    licensed.assert_exit(0);
+    licensed.assert_told(&[USED, WARNING]);
+    assert_eq!(names_in(&dir), [LICENSED]);
+    fs::remove_dir_all(&dir).expect("removed");
+
+    license(&["--unset"]).assert_told(&["There is no default license now."]);
+    let plain = build();
+    plain.assert_no_license_told();
+    assert_plain(&plain, &dir);
 }
 
 #[test]
@@ -741,7 +763,7 @@ fn a_build_with_any_stream_redirected_does_not_use_the_default() {
     for broken in [false, true] {
         if broken {
             fs::write(lab.sandbox.licenses_file(), KEY).expect("file");
-            fs::write(lab.default_file(), "broken").expect("file");
+            fs::write(key::default_file(&lab.sandbox), "broken").expect("file");
         }
         for streams in Streams::redirected() {
             let shown = lab.show(lab.unlogged(&args), streams);
@@ -837,7 +859,7 @@ fn a_build_with_json_does_not_use_the_default() {
 fn a_default_that_can_not_be_used_is_refused_before_anything_is_built() {
     let Some(lab) = Lab::new() else { return };
     key::set_default(&lab.sandbox);
-    let (licenses, default) = (lab.sandbox.licenses_file(), lab.default_file());
+    let (licenses, default) = (lab.sandbox.licenses_file(), key::default_file(&lab.sandbox));
     let refused = |command: Command, note: &str, message: &str| {
         let shown = lab.show(command, Streams::ALL);
         shown.assert_exit(1);

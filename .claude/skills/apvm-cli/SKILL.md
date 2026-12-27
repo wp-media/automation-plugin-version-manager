@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
-description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm license` (WP Rocket), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a stuck lock), `apvm wp` (list, check, install, activate, remove plugins there; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, runs any apvm subcommand, or hits an apvm error (token, cache, build, SSH, site).
-when_to_use: Trigger on requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "build WP Rocket with my license", "add a server, WP site or group to apvm", "which plugins are on the qa sites", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifact paths under `~/.apvm/` or the WP Media plugin version manager.
+description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm license` (WP Rocket, a default), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a lock), `apvm wp` (list, check, install, activate, remove plugins; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, runs any apvm subcommand, or hits an apvm error (token, cache, build, SSH, site).
+when_to_use: Requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "build WP Rocket with my license", "set my default license", "add a server, WP site or group to apvm", "which plugins are on qa", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifacts under `~/.apvm/` or the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -112,6 +112,7 @@ Every document, code and exit status, with `jq` examples:
 | `~/.apvm/cache/`           | Default artifact cache store (SQLite)       |
 | `~/.apvm/inventory.json`   | Site inventory: servers, sites, groups (`0600`; `APVM_INVENTORY` overrides) |
 | `~/.apvm/licenses.json`    | WP Rocket licenses, keys included (`0600`; `APVM_LICENSES` overrides). Never read or print it |
+| `~/.apvm/licenses.json.default` | The name of the default license (`0600`; follows `APVM_LICENSES`) |
 | `~/.apvm/ssh-mux/`         | Shared SSH connections' sockets (`0700`)    |
 | `~/.apvm/logs/sites/`      | Run logs of `apvm wp` commands (`<UTC time>-<command>.log`; a later run of the same command in the same second gets `-2`, `-3`, … up to `-100`; `0600`, newest 50 kept) |
 
@@ -315,8 +316,8 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   would end up in output, file names and the cache. When arguments are refused, what
   stands next to `--license` or `--no-license` is not repeated either (`invalid value '…'
   for '--timeout <SECS>'`). Without a license, apvm can't know a key and shows it like any text.
-- **The default license**, if the user has one, goes into the zip **without `--license`**,
-  only when stdin, stdout and stderr are all terminals and never with `--json`: `Note: No
+- **The default license** ([`apvm license default`](#apvm-license-subcmd)), if the user has
+  one, goes into the zip **without `--license`**, only when stdin, stdout and stderr are all terminals and never with `--json`: `Note: No
   --license given: the default license 'reseller' is used; --no-license leaves it out.`
   comes first, then all is as with `--license`. One that can't be used stops the build,
   after `Note: No --license given: a default license, if one is set, can't be used;
@@ -324,7 +325,8 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   license is used only when stdin, stdout and stderr are all terminals: …` / `Note: The
   default license is not used with --json: …` (notice `default_license_not_used`).
   **You may have a terminal: for `wp-rocket` pass `--no-license`, unless the user wants the
-  key in the zip, then `--license <NAME>`.** The same for scripts you write.
+  key in the zip, then `--license <NAME>`; never set a default unasked.** The same for
+  scripts you write: one started by hand in a terminal may use the default.
 - **In a clone:** the zip is left out of later `--repo … --uncommitted` builds by its
   name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
 - **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
@@ -389,14 +391,14 @@ apvm build backwpup 123 -v 5.1.0 ./dist
 apvm build backwpup 123 --warm-cache -v 5.1.0
 
 # Local clone (never cached); with uncommitted changes (ref must be HEAD)
-apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
+apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket --no-license
 apvm build backwpup HEAD --repo . --uncommitted
 
 # A slow build: 2 h for a step, 3 h in all (seconds)
 apvm build backwpup 123 --step-timeout 7200 --timeout 10800
 
 # Another GitHub repository (never cached; another owner's asks first)
-apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
+apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo> --no-license
 
 # Verbose
 apvm --verbose build backwpup 123 -v 5.1.0
@@ -610,9 +612,10 @@ no option that takes it.
 |---|---|
 | `add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]` | Store a license. Asks for what is missing; the key is not shown while typed |
 | `edit <NAME> [--email <EMAIL>] [--name <NEW_NAME>] [--new-key] [--key-stdin]` | Change what is given (at least one, else exit 2), keep the rest. `--new-key` asks for a new key without showing it |
-| `list` | Names and emails, then `File: <path>` |
-| `show <NAME>` | Email and file of one, and `key  stored, never shown`; exit 1 when it is not stored |
+| `list` | Names and emails, `Default: <name>` if one is the default, then `File: <path>` |
+| `show <NAME>` | Email and file of one, `key  stored, never shown`, `default  yes`/`no`/`unknown`; exit 1 when it is not stored |
 | `remove <NAME> [-y\|--yes]` | Remove one (asks first; the last one also deletes the file) |
+| `default [<NAME>\|--unset]` | The license `apvm build wp-rocket` uses without `--license`, on a terminal only: show it (exit 0 also for none), set it to a stored one, clear it |
 
 - `<NAME>` is the user's **own label**, to tell licenses apart (`reseller`); it is
   not a type of license. 1 to 64 of `a-z 0-9 . _ -`, starting with a letter or
@@ -625,6 +628,20 @@ no option that takes it.
   license 'agency' (was 'reseller'): name.`, or `License 'reseller' is unchanged.` (exit 0,
   nothing written). It never replaces another license: a taken `--name` is refused, and so
   is one that contains a stored key.
+- **The default** counts only [for builds at a terminal](#wp-rocket-with-its-license---license),
+  never for `wp install` or Node.js. **Set one only when the user asks for it**, and tell
+  them what the command says: that zip holds the key, and scripts they start by hand need
+  `--no-license`. `'reseller' (qa@example.test) is now the default license.` (or `… is the
+  default license already.`), `Default license: 'reseller' (…)`, `No default license. Set
+  one: apvm license default <NAME>`; `--unset`: `There is no default license now.` / `There
+  was no default license.`
+- The default follows a rename (`It stays the default license.`) and `add --replace`.
+  Removing it clears it: `Remove license 'reseller' (…), the default license?`, `Removed
+  license 'reseller'. It was the default license; there is none now.` No other command sets one.
+- **A default that can't be used** is an error of `default`; the others go on, with `warn  the
+  default license cannot be used: …`, or, when their change dropped one whose license is
+  gone, `warn  the default license was not stored any more, so there is none now` (`--json`:
+  notice `default_license_unusable`).
 - **Never ask the user for the key, nor put one in a command:** let them run
   `apvm license add <NAME>`, or `apvm license edit <NAME> --new-key`, in their own terminal.
 - The file must be a regular file only its owner can use: a symbolic link, one that
@@ -647,6 +664,9 @@ apvm license edit reseller --name agency
 apvm license list
 apvm license show agency
 apvm license remove agency
+apvm license default reseller                                 # when the user asks for it
+apvm license default                                          # which one is it?
+apvm license default --unset
 ```
 
 ---
@@ -1257,7 +1277,7 @@ non-fatal: a refusal (symlink, stray file, no `SKILL.md`) prints
 copy and the binary are still removed, exit 0. If `~/.agents/skills` is a
 symlink to `~/.claude/skills`, both rows name one directory (the second marked
 `same directory as above`), removed once. Does **not** remove
-`config.json`, `licenses.json`, the cache, or **project-local** skills
+`config.json`, `licenses.json` and its `.default`, the cache, or **project-local** skills
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repos) — remove those per project
 with `apvm skill uninstall` (both targets by default) *before* uninstalling
 the binary.
@@ -1370,6 +1390,8 @@ token never breaks a public build's clone.
 | `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
 | `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. With nothing missing (`… ./out –license reseller`) the error is `unexpected argument found`. A path that starts so: `./–license`. The same for `–no-license` (`… and 'no-license': the option is '--no-license', …`). |
 | `error: a value has '--no-license' after white space or an invisible character: …` (exit 2; also `'--license'`) | A no-break or zero-width space was pasted with the option, so it became part of the argument before it. Type the space, and the option as an argument of its own. |
+| `the default license is not stored any more (…): set one with …, or clear it with …` | The default names a license that is gone (removed by apvm 3.8.0). Ask the user which: `apvm license default <NAME>`, or `apvm license default --unset`. |
+| `license file '….default' …`, `warn  the default license cannot be used: …` | The default's file is broken or not private. `chmod 600` it if others can read it; else `apvm license default --unset`, then set it again if the user wants one. Licenses are not affected. |
 | `Note: No --license given: a default license, if one is set, can't be used; …`, then an error about a license or its file | A WP Rocket build at a terminal uses the user's default license, but it can't be used, or apvm can't tell whether there is one. For a zip without a license: `--no-license`. Else repair what the error names, or pass `--license <NAME>`. Nothing was built. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |

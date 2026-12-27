@@ -51,14 +51,21 @@ pub struct Edited<'a> {
     license: Entry<'a>,
     /// What changed (`name`, `email`, `key`), empty for nothing.
     changed: &'a [&'static str],
+    /// Whether it is the default; `null`: not known.
+    default: Option<bool>,
 }
 
 impl<'a> Edited<'a> {
     /// The document for `license`, of which `changed` is new.
-    pub fn new(license: &'a License, changed: &'a [&'static str]) -> Self {
+    pub fn new(
+        license: &'a License,
+        changed: &'a [&'static str],
+        is_default: Option<bool>,
+    ) -> Self {
         Self {
             license: license.into(),
             changed,
+            default: is_default,
         }
     }
 }
@@ -70,14 +77,19 @@ pub struct Listed<'a> {
     file: String,
     /// Every license, sorted by name.
     licenses: Vec<Entry<'a>>,
+    /// The default license's name; `null`: there is none, or a notice says
+    /// that it can't be used.
+    default: Option<&'a str>,
 }
 
 impl<'a> Listed<'a> {
-    /// The document for the `licenses` in `file`.
-    pub fn new(licenses: &'a [License], file: &Path) -> Self {
+    /// The document for the `licenses` in `file`, of which the one called
+    /// `default` is the default.
+    pub fn new(licenses: &'a [License], default: Option<&'a str>, file: &Path) -> Self {
         Self {
             file: file.display().to_string(),
             licenses: licenses.iter().map(Entry::from).collect(),
+            default,
         }
     }
 }
@@ -89,14 +101,17 @@ pub struct Shown<'a> {
     file: String,
     /// The license.
     license: Entry<'a>,
+    /// Whether it is the default; `null`: not known.
+    default: Option<bool>,
 }
 
 impl<'a> Shown<'a> {
     /// The document for `license`, stored in `file`.
-    pub fn new(license: &'a License, file: &Path) -> Self {
+    pub fn new(license: &'a License, is_default: Option<bool>, file: &Path) -> Self {
         Self {
             file: file.display().to_string(),
             license: license.into(),
+            default: is_default,
         }
     }
 }
@@ -106,13 +121,52 @@ impl<'a> Shown<'a> {
 pub struct Removed<'a> {
     /// The license that is gone.
     removed: Entry<'a>,
+    /// Whether it was the default; `null`: not known.
+    was_default: Option<bool>,
 }
 
 impl<'a> Removed<'a> {
     /// The document for the removed `license`.
-    pub fn new(license: &'a License) -> Self {
+    pub fn new(license: &'a License, was_default: Option<bool>) -> Self {
         Self {
             removed: license.into(),
+            was_default,
+        }
+    }
+}
+
+/// The document of `license default`.
+#[derive(Serialize)]
+pub struct Default<'a> {
+    /// The default license; `null`: there is none.
+    default: Option<Entry<'a>>,
+}
+
+impl<'a> Default<'a> {
+    /// The document for the default `license`, or for none.
+    pub fn new(license: Option<&'a License>) -> Self {
+        Self {
+            default: license.map(Entry::from),
+        }
+    }
+}
+
+/// The document of `license default <NAME>` and `--unset`.
+#[derive(Serialize)]
+pub struct DefaultChange<'a> {
+    /// The default license now; `null`: there is none.
+    default: Option<Entry<'a>>,
+    /// Whether that is new.
+    changed: bool,
+}
+
+impl<'a> DefaultChange<'a> {
+    /// The document for the default `license`, or for none, which `changed`
+    /// something or not.
+    pub fn new(license: Option<&'a License>, changed: bool) -> Self {
+        Self {
+            default: license.map(Entry::from),
+            changed,
         }
     }
 }

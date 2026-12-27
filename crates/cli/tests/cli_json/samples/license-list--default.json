@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "file": "<SCRATCH>/licenses.json",
+  "licenses": [
+    {
+      "name": "agency",
+      "email": "agency@example.test"
+    },
+    {
+      "name": "reseller",
+      "email": "qa@example.test"
+    }
+  ],
+  "default": "reseller"
+}

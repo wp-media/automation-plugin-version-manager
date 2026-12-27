@@ -502,13 +502,13 @@ pub struct SourceArgs {
     ///
     /// Only for wp-rocket. The zip is named `…-licensed-<NAME>.zip` and holds
     /// your key: do not share it. The build is cached without the license.
-    /// Without it, a default license is used when stdin, stdout and stderr are
-    /// all terminals.
+    /// Without it, a default license (see `apvm license default`) is used when
+    /// stdin, stdout and stderr are all terminals, and never with --json.
     // No value parser: clap would quote a refused value, which may be the key.
     #[arg(long, value_name = "NAME")]
     pub license: Option<String>,
 
-    /// Leave the default license out of the zip
+    /// Leave the default license out of the zip (see `apvm license default`)
     #[arg(long, conflicts_with = "license")]
     pub no_license: bool,
 }

@@ -185,7 +185,7 @@ Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2,
 | P2 store: the default (done) | P1 | P3 | M | medium |
 | P3 `license edit`, `show` (done) | P1 | P2, P4, P6 | S | easy |
 | P4 `apvm build` uses the default, `--no-license`, `wp install` tells (done) | P2 | P3, P6 | M | medium |
-| P5 `license default`, and the default in the other `license` commands | P2–P4 | P6 | S | easy |
+| P5 `license default`, and the default in the other `license` commands (done) | P2–P4 | P6 | S | easy |
 | P6 Node.js: proof and docs (done) | P2 | P3–P5 | XS | easy |
 | P7 release 3.9.0 | all, and replace-chrono | – | S | medium |
 
@@ -232,28 +232,22 @@ The table of §2, in `cli/src/commands/build/default_license.rs` (`use_of`: the 
 - `View::all_terminals` is the terminal check, made once per run; `--json` is decided before it.
 - `usage::license_option` is the one rule for both options (D11); `pasted_option` finds one in a value.
 - Notes about a default that is **not** used are best effort (`View::try_tell`): a stderr that cannot be written must not stop a program (D8). T1 and T1b are not: without them, no licensed zip.
-- **Help and docs do not name `apvm license default` yet:** the help of `--license` and `--no-license` (`build.rs`, and `LICENSE_LONG_HELP`, `NO_LICENSE_HELP` in `wp/install.rs`), `cli/README.md` ("License in the zip" has when the default counts and `--no-license` in scripts), `SKILL.md` (`--license` section, with the rule for agents; error table).
 - Tests: `common::key::set_default` makes `reseller` the default; `common::terminal::Terminal::run_on` with `Streams` says which streams are the terminal, `then_at` answers a question that drops what was typed before it (the one about untrusted code). `cli_license_build.rs`, `cli_license_install.rs`; samples `build--default-license-not-used`, `wp-install--default-license-not-used`.
 
-### P5. `apvm license default`
+### P5. `apvm license default` (done)
 
-**Goal:** the default can be set, seen and cleared, every `license` command tells it, and the docs explain it. **Files:** `cli/src/commands/license.rs`, `license/{edit,json,tests}.rs`, `cli/tests/cli_license.rs`, `cli/tests/cli_json/license.rs` + samples, `cli/src/usage.rs` (tests only), `cli/src/main.rs` (long help of `license`), `cli/src/commands/build.rs` (help), `cli/src/paths.rs` (layout comment).
+The rows of §3 "Results", in `cli/src/commands/license/default.rs`: the command, `Known` (what the other `license` commands know and tell about the default) and `WHERE_IT_COUNTS` (paragraph E; a test holds the help of `license default` to the same words). For later changes:
 
-- `DefaultArgs { name: Option<String>, unset: bool }`, `--unset` conflicts with the name. Help: `Show, set or clear the license apvm build uses without --license`; long help: paragraph E.
-- The help of `build`'s `--no-license` and `--license` gets `(see `apvm license default`)`.
-- Texts and documents of §3 "Results". `list` and `show`: an error of `default_license()` is T3 (`console.notice`). `default` alone reports that error as its own (exit 1).
-- `add`, `edit`, `remove` read `default_license()` before their change (`remove`: before the question; the store does the clearing). `DefaultNotStored`: T3b once something is written, T3 if `edit` changes nothing, `false` in the document. Any other error → T3 in all three, and `default`/`was_default` of `edit` and `remove` is `null`, never `false`: apvm does not know. `add` tells it too: the name in that file may be the one just added, and would count once the file is repaired (D7).
-- `edit`: the second line of the text when renamed.
-
-**Tests:** every row of "Results", text and JSON; `list` without a default is byte for byte the 3.8.0 text; set to an unknown name / to a key (unrepeated); set over a broken file; `--unset` twice, and with a broken `licenses.json`; rename and remove of the default; `add --replace` keeps it; `list`, `show`, `add`, `edit`, `remove` with a default file that is broken or `0644`: T3, `null` (`add` has no such field), the change is made, the file stays; `add`, `edit`, `remove` with a leftover name: T3b; a license called `default`: set, shown, removed; `APVM_LICENSES` moves the default too; on the terminal, `license default reseller`, then a build uses it. Samples: `license-default` (set), `--shown`, `--none`, `--unset`, `--unknown`; `license-list` (with a default), `license-list--default-unusable`, and the additive fields in `license-list--empty`, `license-remove`, `license-edit*`, `license-show` (these existing samples change by one field each: say so in the commit).
-
-**Docs:** `cli/README.md` (License Command; "License in the zip": when the default counts, `--no-license` in scripts; path table; uninstall sentence: kept, as the licenses), root README's license bullet, `SKILL.md` (table and text of `apvm license`, `--license` section, path table, error table), `references/json.md` (license), AGENTS.md (sub-command `default`, `license`'s `--unset`, the throwaway rule: `APVM_LICENSES` covers it), WL (see "Changes to WL"). The skill tells agents: **you may have a terminal, so for `wp-rocket` always pass `--no-license`, unless the user wants the key in the zip, then `--license <NAME>`; never set a default unasked.** Its examples of `apvm build wp-rocket` follow that.
-
-**Done:** suite green; README, skill, help and paragraph E say the same about when the default counts.
+- `Known::read` comes right before a change (`remove`: once more for its question). `is()` gives the three-valued `default`/`was_default`; `tell()` is T3, `tell_after_change()` T3b, or T3 for a file that was left alone. A command that fails or is declined tells neither.
+- T3b is left out when a default exists after the change: another apvm was in the middle of renaming it.
+- A new `license` command that changes something calls both; one that only looks calls `tell()`.
+- E stands after an empty line in the text.
+- Tests: `license/tests/default.rs` (`COMMANDS`: every command, over a default file that can't be used and one left over); on the terminal `license_default_decides_what_a_build_at_a_terminal_delivers` in `cli_license_build.rs`. Samples `license-default*`, `license-list--default`, `--default-unusable`.
+- Docs: when the default counts is told in `cli/README.md` ("License in the zip") and `SKILL.md` (`--license` section, with the rule for agents); the command in "License Command" and `apvm license`. The skill's `apvm build wp-rocket` examples have `--no-license` or `--license`.
 
 ### P6. Node.js: proof and docs (done)
 
-No code of apvm changed. Tests: `a default license of the CLI` and the last `installBuild` one in `__tests__/license.test.ts` (the terminal one on Linux only), `the_default_license_never_stands_in_for_the_name` in `napi/src/license.rs`. The bullet in `napi/README.md` (Licenses) does not name `apvm license default`: P5 may add it.
+No code of apvm changed. Tests: `a default license of the CLI` and the last `installBuild` one in `__tests__/license.test.ts` (the terminal one on Linux only), `the_default_license_never_stands_in_for_the_name` in `napi/src/license.rs`.
 
 ### P7. Release 3.9.0
 

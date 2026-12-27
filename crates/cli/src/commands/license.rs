@@ -7,6 +7,7 @@
 //! apvm license list
 //! apvm license show <NAME>
 //! apvm license remove <NAME> [-y]
+//! apvm license default [<NAME> | --unset]
 //! ```
 //!
 //! The key is never printed, in no form, and is not accepted as an argument:
@@ -24,9 +25,11 @@ use super::inventory::{
     ABORTED, Console, Failure, HINT, confirm_change, field_table, show_aborted, table,
 };
 use super::json::Reply;
+use default::{DefaultArgs, Known, WHERE_IT_COUNTS};
 use edit::EditArgs;
 use input::{Input, TerminalInput};
 
+mod default;
 mod edit;
 mod input;
 mod json;
@@ -38,6 +41,9 @@ const LICENSE_FAILED: &str = "license_failed";
 
 /// What `list` says when nothing is stored.
 const NO_LICENSES: &str = "No licenses stored. Add one: apvm license add <NAME>";
+
+/// What `default` says when there is none.
+const NO_DEFAULT: &str = "No default license. Set one: apvm license default <NAME>";
 
 /// Arguments for `apvm license`.
 #[derive(Args, Debug)]
@@ -60,6 +66,14 @@ enum LicenseAction {
     Show(ShowArgs),
     /// Remove a stored license
     Remove(RemoveArgs),
+    /// Show, set or clear the license apvm build uses without --license
+    ///
+    /// On a terminal, apvm build wp-rocket puts it into the zip unless you pass
+    /// --license or --no-license. That zip holds the key: do not share it. A
+    /// script you start by hand in a terminal may use it too: put --no-license
+    /// in it. Without a terminal, with --json, in apvm wp install and in
+    /// Node.js it is never used.
+    Default(DefaultArgs),
 }
 
 /// Arguments for `apvm license add`. No value parser on the name or the
@@ -115,15 +129,46 @@ enum Outcome {
         /// What changed: of `name`, `email` and `key`, in this order. Empty
         /// when all was so already, and nothing was written.
         changed: Vec<&'static str>,
+        /// Whether it is the default. `None`: not known.
+        is_default: Option<bool>,
     },
-    /// `list` read these, sorted by name.
-    Listed(Vec<License>),
-    /// `show` read this one.
-    Shown(License),
-    /// `remove` removed this one.
-    Removed(License),
+    /// `list` read these.
+    Listed {
+        /// Every license, sorted by name.
+        licenses: Vec<License>,
+        /// The default license's name; `None` also when it can't be used.
+        default: Option<String>,
+    },
+    /// `show` read `license`.
+    Shown {
+        /// The license.
+        license: License,
+        /// Whether it is the default. `None`: not known.
+        is_default: Option<bool>,
+    },
+    /// `remove` removed `license`.
+    Removed {
+        /// The license that is gone.
+        license: License,
+        /// Whether it was the default. `None`: not known.
+        was_default: Option<bool>,
+    },
     /// `remove` was declined at its question.
     Declined,
+    /// `default` read this one, or that there is none.
+    DefaultShown(Option<License>),
+    /// `default <NAME>` was given `license`.
+    DefaultSet {
+        /// The default license now.
+        license: License,
+        /// Whether it was not already.
+        changed: bool,
+    },
+    /// `default --unset` left no default.
+    DefaultCleared {
+        /// Whether there was one.
+        changed: bool,
+    },
 }
 
 impl LicenseArgs {
@@ -165,12 +210,14 @@ impl LicenseArgs {
     ///
     /// * `file` - The license file
     /// * `input` - Where the email and the key come from
-    /// * `console` - Where a removal is confirmed
+    /// * `console` - Where a removal is confirmed, and a default license that
+    ///   can't be used is told
     ///
     /// # Errors
     ///
-    /// Those of [`add`], [`edit::edit`], [`remove`], [`LicenseStore::list`]
-    /// and [`LicenseStore::get`]. None repeats a value that was refused.
+    /// Those of [`add`], [`edit::edit`], [`remove`], [`default::default`],
+    /// [`LicenseStore::list`] and [`LicenseStore::get`]. None repeats a value
+    /// that was refused.
     fn run(
         &self,
         file: &Path,
@@ -179,14 +226,12 @@ impl LicenseArgs {
     ) -> Result<Outcome, Failure> {
         let store = LicenseStore::new(file);
         match &self.action {
-            LicenseAction::Add(args) => add(&store, args, input),
-            LicenseAction::Edit(args) => edit::edit(&store, args, input),
-            LicenseAction::List => store.list().map(Outcome::Listed).map_err(failure),
-            LicenseAction::Show(args) => {
-                let license = store.get(&args.name).map_err(failure)?;
-                Ok(Outcome::Shown(license))
-            }
+            LicenseAction::Add(args) => add(&store, args, input, console),
+            LicenseAction::Edit(args) => edit::edit(&store, args, input, console),
+            LicenseAction::List => list(&store, console),
+            LicenseAction::Show(args) => show(&store, args, console),
             LicenseAction::Remove(args) => remove(&store, args, console),
+            LicenseAction::Default(args) => default::default(&store, args),
         }
     }
 }
@@ -227,12 +272,18 @@ fn failure(error: LicenseError) -> Failure {
 /// * `store` - The licenses
 /// * `args` - The command's arguments
 /// * `input` - Where the email and the key come from
+/// * `console` - Where a default license that can't be used is told
 ///
 /// # Errors
 ///
 /// A refused name, email or key; a taken name without `--replace`; nobody to
 /// ask; the store's errors.
-fn add(store: &LicenseStore, args: &AddArgs, input: &mut impl Input) -> Result<Outcome, Failure> {
+fn add(
+    store: &LicenseStore,
+    args: &AddArgs,
+    input: &mut impl Input,
+    console: &mut Console<'_>,
+) -> Result<Outcome, Failure> {
     let name = args.name.trim();
     License::check_name(name).map_err(failure)?;
     store.check_writable().map_err(failure)?;
@@ -243,7 +294,9 @@ fn add(store: &LicenseStore, args: &AddArgs, input: &mut impl Input) -> Result<O
     License::check_email(&email).map_err(failure)?;
     let key = input::key(args.key_stdin, input)?;
     let license = License::new(name, &email, &key).map_err(failure)?;
+    let default = Known::read(store);
     let replaced = store.add(license.clone(), args.replace).map_err(failure)?;
+    default.tell_after_change(store, console);
     Ok(Outcome::Saved { license, replaced })
 }
 
@@ -257,6 +310,42 @@ fn ensure_free(store: &LicenseStore, name: &str) -> Result<(), LicenseError> {
         return Err(LicenseError::Exists { name: name.into() });
     }
     Ok(())
+}
+
+/// `license list`: a default license that can't be used is only a warning, as
+/// this is the command one looks with.
+///
+/// # Errors
+///
+/// Those of [`LicenseStore::list`].
+fn list(store: &LicenseStore, console: &mut Console<'_>) -> Result<Outcome, Failure> {
+    let licenses = store.list().map_err(failure)?;
+    let default = Known::read(store);
+    default.tell(console);
+    Ok(Outcome::Listed {
+        licenses,
+        default: default.name().map(String::from),
+    })
+}
+
+/// `license show`, which only warns of the default as [`list`] does.
+///
+/// # Errors
+///
+/// Those of [`LicenseStore::get`].
+fn show(
+    store: &LicenseStore,
+    args: &ShowArgs,
+    console: &mut Console<'_>,
+) -> Result<Outcome, Failure> {
+    let license = store.get(&args.name).map_err(failure)?;
+    let default = Known::read(store);
+    default.tell(console);
+    let is_default = default.is(&license);
+    Ok(Outcome::Shown {
+        license,
+        is_default,
+    })
 }
 
 /// `license remove`: find the license, confirm (unless `-y`), remove it. Once
@@ -279,7 +368,7 @@ fn remove(
 ) -> Result<Outcome, Failure> {
     let license = store.get(&args.name).map_err(failure)?;
     store.check_writable().map_err(failure)?;
-    let question = format!("Remove license {}?", shown(&license));
+    let question = removal_question(&license, Known::read(store).is(&license));
     let refusal = || {
         format!(
             "not removing license '{}': it needs a confirmation, and stdin is not a terminal; \
@@ -290,18 +379,64 @@ fn remove(
     if !confirm_change(console, args.yes, &question, refusal)? {
         return Ok(Outcome::Declined);
     }
-    if args.yes {
-        let removed = store.remove(license.name()).map_err(failure)?;
-        return Ok(Outcome::Removed(removed));
+    // Again: it may have changed during the question.
+    let default = Known::read(store);
+    let license = remove_confirmed(store, license, args.yes)?;
+    default.tell_after_change(store, console);
+    let was_default = default.is(&license);
+    Ok(Outcome::Removed {
+        license,
+        was_default,
+    })
+}
+
+/// The question before `license` is removed.
+///
+/// # Arguments
+///
+/// * `license` - The license
+/// * `is_default` - Whether it is the default. `None`: not known
+fn removal_question(license: &License, is_default: Option<bool>) -> String {
+    let default = match is_default {
+        Some(true) => ", the default license",
+        Some(false) | None => "",
+    };
+    format!("Remove license {}{default}?", shown(license))
+}
+
+/// Remove `license`, once that is confirmed.
+///
+/// # Arguments
+///
+/// * `store` - The licenses
+/// * `license` - The license as it was read
+/// * `unasked` - `-y`: nobody was asked about it, so whatever has its name now
+///   is removed; else only exactly this one
+///
+/// # Returns
+///
+/// The removed license.
+///
+/// # Errors
+///
+/// [`Failure::Changed`] when it is not the one asked about any more, and the
+/// store's.
+fn remove_confirmed(
+    store: &LicenseStore,
+    license: License,
+    unasked: bool,
+) -> Result<License, Failure> {
+    if unasked {
+        return store.remove(license.name()).map_err(failure);
     }
-    if !store.remove_unchanged(&license).map_err(failure)? {
-        return Err(Failure::Changed(format!(
-            "license '{}' changed while you were confirming; nothing was removed: \
-             run the command again",
-            license.name()
-        )));
+    if store.remove_unchanged(&license).map_err(failure)? {
+        return Ok(license);
     }
-    Ok(Outcome::Removed(license))
+    Err(Failure::Changed(format!(
+        "license '{}' changed while you were confirming; nothing was removed: \
+         run the command again",
+        license.name()
+    )))
 }
 
 /// A license as a sentence names it: `'reseller' (qa@example.test)`.
@@ -325,49 +460,122 @@ fn text(outcome: &Outcome, file: &Path) -> String {
             license,
             old_name,
             changed,
-        } => edited_text(license, old_name, changed),
-        Outcome::Listed(licenses) if licenses.is_empty() => format!("{NO_LICENSES}\n"),
-        Outcome::Listed(licenses) => list_text(licenses, file),
-        Outcome::Shown(license) => show_text(license, file),
-        Outcome::Removed(license) => format!("Removed license '{}'.\n", license.name()),
+            is_default,
+        } => edited_text(license, old_name, changed, *is_default),
+        Outcome::Listed { licenses, .. } if licenses.is_empty() => format!("{NO_LICENSES}\n"),
+        Outcome::Listed { licenses, default } => list_text(licenses, default.as_deref(), file),
+        Outcome::Shown {
+            license,
+            is_default,
+        } => show_text(license, *is_default, file),
+        Outcome::Removed {
+            license,
+            was_default,
+        } => removed_text(license, *was_default),
         Outcome::Declined => ABORTED.into(),
+        Outcome::DefaultShown(Some(license)) => format!("Default license: {}\n", shown(license)),
+        Outcome::DefaultShown(None) => format!("{NO_DEFAULT}\n"),
+        Outcome::DefaultSet { license, changed } => default_set_text(license, *changed),
+        Outcome::DefaultCleared { changed: true } => "There is no default license now.\n".into(),
+        Outcome::DefaultCleared { changed: false } => "There was no default license.\n".into(),
     }
 }
 
-/// What `edit` says of `license`, which was called `old_name`.
-fn edited_text(license: &License, old_name: &str, changed: &[&str]) -> String {
+/// What `edit` says.
+///
+/// # Arguments
+///
+/// * `license` - The license as it is now
+/// * `old_name` - Its name before
+/// * `changed` - What changed, by its words for it
+/// * `is_default` - Whether it is the default, which is told after a rename.
+///   `None`: not known
+fn edited_text(
+    license: &License,
+    old_name: &str,
+    changed: &[&str],
+    is_default: Option<bool>,
+) -> String {
     let name = license.name();
     let was = match name == old_name {
         true => String::new(),
         false => format!(" (was '{old_name}')"),
     };
-    field_table::names_line(
+    let mut text = field_table::names_line(
         &format!("Updated license '{name}'{was}"),
         &format!("License '{name}' is unchanged."),
         changed,
-    )
+    );
+    if name != old_name && is_default == Some(true) {
+        text.push_str("It stays the default license.\n");
+    }
+    text
 }
 
-/// What `show` says of `license`, stored in `file`. Of the key only that there
-/// is one: its length or first characters would help to guess it.
-fn show_text(license: &License, file: &Path) -> String {
+/// What `remove` says.
+///
+/// # Arguments
+///
+/// * `license` - The license that is gone
+/// * `was_default` - Whether it was the default, which is told. `None`: not
+///   known
+fn removed_text(license: &License, was_default: Option<bool>) -> String {
+    let default = match was_default {
+        Some(true) => " It was the default license; there is none now.",
+        Some(false) | None => "",
+    };
+    format!("Removed license '{}'.{default}\n", license.name())
+}
+
+/// What `default <NAME>` says.
+///
+/// # Arguments
+///
+/// * `license` - The default license now
+/// * `changed` - Whether it was not already; where it counts is told then
+fn default_set_text(license: &License, changed: bool) -> String {
+    let license = shown(license);
+    match changed {
+        true => format!("{license} is now the default license.\n\n{WHERE_IT_COUNTS}\n"),
+        false => format!("{license} is the default license already.\n"),
+    }
+}
+
+/// What `show` says. Of the key only that there is one: its length or first
+/// characters would help to guess it.
+///
+/// # Arguments
+///
+/// * `license` - The license
+/// * `is_default` - Whether it is the default. `None`: not known
+/// * `file` - The license file
+fn show_text(license: &License, is_default: Option<bool>, file: &Path) -> String {
+    let default = match is_default {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
     let rows = [
         ("email", license.email().to_string()),
         ("key", "stored, never shown".to_string()),
+        ("default", default.to_string()),
         ("file", file.display().to_string()),
     ]
     .map(|(what, value)| vec![what.to_string(), value]);
     format!("License '{}'\n{}", license.name(), table("  ", &rows))
 }
 
-/// The table of `licenses`, then where they are stored.
-fn list_text(licenses: &[License], file: &Path) -> String {
+/// The table of `licenses`, then the name of the `default` one, if there is
+/// one, and the `file` they are stored in.
+fn list_text(licenses: &[License], default: Option<&str>, file: &Path) -> String {
     let header = vec!["NAME".to_string(), "EMAIL".to_string()];
     let rows = licenses
         .iter()
         .map(|license| vec![license.name().to_string(), license.email().to_string()]);
     let rows: Vec<Vec<String>> = std::iter::once(header).chain(rows).collect();
-    format!("{}\nFile: {}\n", table("  ", &rows), file.display())
+    let default = default.map_or_else(String::new, |name| format!("Default: {name}\n"));
+    let table = table("  ", &rows);
+    format!("{table}\n{default}File: {}\n", file.display())
 }
 
 /// The `--json` answer for `outcome`.
@@ -387,16 +595,41 @@ fn reply(outcome: &Outcome, file: &Path, console: &mut Console<'_>) -> Result<Re
             Reply::document(&json::Saved::new(license, *replaced), Ok(()))
         }
         Outcome::Edited {
-            license, changed, ..
-        } => Reply::document(&json::Edited::new(license, changed), Ok(())),
-        Outcome::Listed(licenses) => {
+            license,
+            changed,
+            is_default,
+            ..
+        } => Reply::document(&json::Edited::new(license, changed, *is_default), Ok(())),
+        Outcome::Listed { licenses, default } => {
             if licenses.is_empty() {
                 console.note(HINT, NO_LICENSES);
             }
-            Reply::document(&json::Listed::new(licenses, file), Ok(()))
+            let document = json::Listed::new(licenses, default.as_deref(), file);
+            Reply::document(&document, Ok(()))
         }
-        Outcome::Shown(license) => Reply::document(&json::Shown::new(license, file), Ok(())),
-        Outcome::Removed(license) => Reply::document(&json::Removed::new(license), Ok(())),
+        Outcome::Shown {
+            license,
+            is_default,
+        } => Reply::document(&json::Shown::new(license, *is_default, file), Ok(())),
+        Outcome::Removed {
+            license,
+            was_default,
+        } => Reply::document(&json::Removed::new(license, *was_default), Ok(())),
+        Outcome::DefaultShown(license) => {
+            if license.is_none() {
+                console.note(HINT, NO_DEFAULT);
+            }
+            Reply::document(&json::Default::new(license.as_ref()), Ok(()))
+        }
+        Outcome::DefaultSet { license, changed } => {
+            if *changed {
+                console.note(HINT, WHERE_IT_COUNTS);
+            }
+            Reply::document(&json::DefaultChange::new(Some(license), *changed), Ok(()))
+        }
+        Outcome::DefaultCleared { changed } => {
+            Reply::document(&json::DefaultChange::new(None, *changed), Ok(()))
+        }
         Outcome::Declined => {
             show_aborted("license remove", true, console)?;
             Ok(Reply::Printed(Ok(())))

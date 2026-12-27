@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "file": "<SCRATCH>/licenses.json",
+  "licenses": [
+    {
+      "name": "agency",
+      "email": "agency@example.test"
+    },
+    {
+      "name": "reseller",
+      "email": "qa@example.test"
+    }
+  ],
+  "default": null,
+  "notices": [
+    {
+      "kind": "default_license_unusable",
+      "message": "the default license cannot be used: license file '<SCRATCH>/licenses.json.default' is not valid (line 1, column 1): set the default again with 'apvm license default <NAME>', or clear it with 'apvm license default --unset'"
+    }
+  ]
+}

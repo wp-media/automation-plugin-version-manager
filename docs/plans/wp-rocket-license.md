@@ -5,7 +5,7 @@ Status: **released** in **3.8.0** (2026-12-27), with the [time limits for the bu
 ## TL;DR
 
 - **Store once:** `apvm license add reseller --email qa@example.test` asks for the key without showing it (scripts: `--key-stdin`). `reseller` is a name you choose. Also `license list` and `license remove`. File: `~/.apvm/licenses.json`, private (`0600`).
-- **Use by name:** `apvm build wp-rocket pr:12 ./out --license reseller`, and the same option on `apvm wp install` and in Node.js (`license: 'reseller'`). Without it, everything is as in 3.7.0.
+- **Use by name:** `apvm build wp-rocket pr:12 ./out --license reseller`, and the same option on `apvm wp install` and in Node.js (`license: 'reseller'`). Without it and without a [default license](license-edit-show-default.md) (3.9.0), everything is as in 3.7.0.
 - **How:** WP Rocket is built and cached without a license, in a private folder. Only the copy handed to you gets the key, in a new zip `wp-rocket-<version>-licensed-<name>.zip` (`0600`). The part of apvm that builds and caches never receives the key.
 - **The key is never printed**, not even masked, and never accepted as an argument.
 - **A licensed zip lying in a clone** is left out of later `--repo … --uncommitted` builds, with a warning.
@@ -39,7 +39,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | **Commands:** `apvm license add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]`, `license list`, `license remove <NAME> [-y]`. Since 3.9.0 also `edit` and `show` ([license-edit-show-default](license-edit-show-default.md)) | Smallest set. The word is "license" everywhere except in WP Rocket's file name |
+| D1 | **Commands:** `apvm license add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]`, `license list`, `license remove <NAME> [-y]`. Since 3.9.0 also `edit`, `show` and `default` ([license-edit-show-default](license-edit-show-default.md)) | Smallest set. The word is "license" everywhere except in WP Rocket's file name |
 | D2 | **Name:** your own label, 1 to 64 of `a-z 0-9 . _ -`, starting with a letter or digit. Examples and docs use a speaking one (`reseller`); the help says that it is free to choose and changes nothing | As inventory ids. A name like `normal` reads as a type of license |
 | D3 | **Key:** exactly 8 of `A-Z a-z 0-9 _ -`, kept as typed. **Email:** at most 254 characters; one `@`; before it 1 to 64 of `A-Za-z0-9._%+-`; after it at least two labels of `A-Za-z0-9-` separated by dots, none empty, none starting or ending with `-`. Surrounding spaces are trimmed | None of these characters is special in PHP. An address with `'` is refused with a clear message. Length and characters are WP Rocket's own rules (§1) and catch wrong pastes |
 | D4 | **PHP:** the values are still written through an escaping function (`\` and `'`) | Second barrier if D3 is ever relaxed |
@@ -102,7 +102,7 @@ Read in wp-media/wp-rocket `540f2471` (2026-12-24):
 
 ## 7. Later, if wanted
 
-`apvm license edit`/`show`; a default license; managing licenses from Node.js, or passing the values there; licenses of other plugins (add an optional `plugin` field to the file); a random comment in `licence-data.php` against the SHA-256 guess of §3; the system keychain.
+Managing licenses from Node.js, or passing the values there; licenses of other plugins (add an optional `plugin` field to the file); a random comment in `licence-data.php` against the SHA-256 guess of §3; the system keychain.
 
 ## 8. Phases
 

@@ -308,6 +308,7 @@ fn each_document_says_what_changed_and_has_no_key() {
             "schema": 1,
             "license": {"name": "shop", "email": EMAIL},
             "changed": ["name", "key"],
+            "default": false,
         })
     );
     assert_eq!(
@@ -316,6 +317,7 @@ fn each_document_says_what_changed_and_has_no_key() {
             "schema": 1,
             "license": {"name": "shop", "email": EMAIL},
             "changed": [],
+            "default": false,
         })
     );
     // No hint: `--replace`, the remedy of `add`, does not exist here.

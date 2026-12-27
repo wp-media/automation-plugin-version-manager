@@ -21,6 +21,13 @@ pub fn store(sandbox: &Sandbox) {
     assert_exit(&sandbox.run_binary(Path::new(APVM), &add, KEY), 0);
 }
 
+/// The file of the default license in `sandbox`.
+pub fn default_file(sandbox: &Sandbox) -> PathBuf {
+    let mut path = sandbox.licenses_file().into_os_string();
+    path.push(".default");
+    path.into()
+}
+
 /// Make that license the default in `sandbox`.
 pub fn set_default(sandbox: &Sandbox) {
     let store = LicenseStore::new(sandbox.licenses_file());
