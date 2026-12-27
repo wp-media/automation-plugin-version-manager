@@ -499,6 +499,10 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0 || missingToo
           const [{ sha256, file }] = report.packages;
           return {
             ok: report.ok,
+            // Why not, for the test's output.
+            failed: report.sites.filter((it) => !it.ok).map(({ site, error, items }) => ({
+              site, error, items: items.map(({ outcome, code, message, failure }) => ({ outcome, code, message, failure })),
+            })),
             license: build.license,
             file: path.basename(file),
             hashReported: /^[0-9a-f]{64}$/.test(sha256),
@@ -515,7 +519,7 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0 || missingToo
       `,
       );
       const { told, ...rest } = printed;
-      const common = { ok: true, hashReported: true };
+      const common = { ok: true, failed: [], hashReported: true };
       const line = "build: project wp-rocket ref 'branch:develop' variants - version '1.0' no-cache no";
       expect(rest).toStrictEqual({
         results: [
