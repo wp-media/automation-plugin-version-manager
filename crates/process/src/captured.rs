@@ -150,7 +150,9 @@ pub async fn feed(command: &mut Command, mut input: File) -> io::Result<Output> 
 ///
 /// [`io::ErrorKind::FileTooLarge`] for more than `most` bytes; as
 /// [`output`](crate::output), and when `to` cannot be written. The file then
-/// holds a part, never more than `most` bytes.
+/// holds a part, never more than `most` bytes. A file system with a lower
+/// limit gives the same kind, but as an error of the system: only then
+/// [`io::Error::raw_os_error`] is `Some`.
 pub async fn save(command: &mut Command, mut to: File, most: u64) -> io::Result<Saved> {
     command
         .stdin(Stdio::null())
@@ -345,6 +347,7 @@ mod tests {
         for (size, more, most) in [(3, 3, 5), (0, 1, 0), (u64::MAX, 1, u64::MAX)] {
             let error = grown(size, more, most).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            assert_eq!(error.raw_os_error(), None, "not the file system's limit");
         }
     }
 
@@ -430,9 +433,9 @@ mod tests {
         }
 
         #[test]
-        fn a_tail_reads_both_streams_at_once_and_closes_stdin() {
+        fn a_tail_reads_both_streams_at_once() {
             in_dir(|_| async {
-                let much = "cat; head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; \
+                let much = "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; \
                             head -c 1048576 /dev/zero; printf end; printf END >&2";
                 let tail = output_tail(&mut sh(much), 100_000).await.unwrap();
                 assert!(tail.output.status.success());
@@ -441,6 +444,23 @@ mod tests {
                     assert_eq!(kept.len(), 100_000);
                     assert!(kept.ends_with(end.as_bytes()));
                 }
+            });
+        }
+
+        /// Not even an open pipe the caller asked for is left as stdin: `cat`
+        /// would wait for its end.
+        #[test]
+        fn a_tail_and_a_save_close_stdin() {
+            in_dir(|dir| async move {
+                let reads = || {
+                    let mut reads = sh("cat; echo done");
+                    reads.stdin(Stdio::piped());
+                    reads
+                };
+                let tail = output_tail(&mut reads(), 10).await.unwrap();
+                assert_eq!(tail.output.stdout, b"done\n");
+                let to = file(&dir, "out", b"");
+                assert_eq!(save(&mut reads(), to, 10).await.unwrap().size, 5);
             });
         }
 
