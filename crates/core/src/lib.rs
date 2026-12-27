@@ -92,7 +92,7 @@ pub use deploy::{
     InstallBuildOutcome, InstallBuildRequest,
 };
 pub use git::{BuildWorkspace, ForkInfo, RefResolver, RefSource, ResolvedRef};
-pub use license::{License, LicenseError};
+pub use license::{License, LicenseError, LicenseStore};
 pub use maintenance::{CacheMaintenance, CleanRequest};
 // What builders declare about their WordPress plugins (`Apvm::plugin_hints`),
 // so consumers read the hints without a direct apvm-sites dependency.

@@ -187,7 +187,8 @@ pub const NOT_APPROVED: &str = "not_approved";
 /// code the caller did not approve ([`BuildPackageRequest::fork_approval`]
 /// approves it); [`BUILD_TIMED_OUT`] for a build stopped at a time limit;
 /// [`BUILD_FAILED`] for every other failure of the build
-/// (git, GitHub, the build's own commands, the cache, I/O).
+/// (git, GitHub, the build's own commands, the cache, I/O, a locked license
+/// file).
 ///
 /// # Arguments
 ///
@@ -206,8 +207,8 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::ReleasesNotAvailable { .. }
         | Error::LocalRepo { .. }
         | Error::SourceRepoNotFound { .. }
-        | Error::InvalidSourceRepo(_)
-        | Error::License(_) => apvm_sites::Code::InvalidInput.as_str(),
+        | Error::InvalidSourceRepo(_) => apvm_sites::Code::InvalidInput.as_str(),
+        Error::License(error) => error.code().unwrap_or(BUILD_FAILED),
         // Scripts tell "approve it" from a broken build (S4).
         Error::ForkNotApproved { .. }
         | Error::ForkApprovalStale { .. }

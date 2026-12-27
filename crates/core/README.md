@@ -45,7 +45,9 @@ apvm-core/src/
 ├── config_io.rs    Configuration file load/save helpers
 ├── license.rs      License (validated; the key never shows in Debug or errors), LicenseFile, LicenseError
 ├── license/
-│   └── names.rs        The names of zips that hold a key
+│   ├── names.rs        The names of zips that hold a key
+│   ├── store.rs        LicenseStore: the private file of stored licenses
+│   └── store/access.rs Who may use that file (mode, owner)
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
 ├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
@@ -711,6 +713,31 @@ call it inside `spawn_blocking`.
 
 The `apvm-config` crate itself is pure types with no I/O — this module provides the "batteries included" option.
 
+## Licenses
+
+`LicenseStore` keeps WP Rocket licenses (name, email, key) in one JSON file. Core reads no default path: a front end uses
+`license::env_override()` (`APVM_LICENSES`; empty counts as unset), else its own.
+
+```rust,ignore
+use apvm_core::{License, LicenseStore};
+
+let store = LicenseStore::new(path);
+let replaced = store.add(License::new("reseller", "qa@example.test", key)?, false)?; // true: replace one of that name
+let license = store.get("reseller")?;
+let all = store.list()?;               // sorted by name; empty without a file
+let removed = store.remove("reseller")?; // the last one deletes the file
+```
+
+- **Private:** the file is `0600` and new folders `0700` (Unix). A file with any access for others or of another owner, a
+  symbolic link, or invalid content is refused, never repaired. On Windows access comes from the folder.
+- **Root in a user's folder** (`sudo apvm`, or a container whose home belongs to another user) may not create the file
+  there: the user could not use it. Point `APVM_LICENSES` at a folder of root's instead.
+- **Safe:** a change happens under a lock (`<file>.lock`, which stays) and replaces the file in one rename. Calls block, up
+  to 10 s for the lock: use `spawn_blocking` in async code.
+- **No key in errors:** they name the file and the place (`line 3, column 14`, `licenses[1].key`), never the content, and
+  `NotFound` does not repeat the name asked for. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
+  I/O errors, where the caller's own fallback applies.
+
 ## Child Processes
 
 Every program core runs — git, `gh`, a builder's shell steps — goes through one layer, the [`apvm-process`](../process/README.md) crate (shared with apvm-sites, whose `ssh` calls get the same guarantees and join the same `ProcessScope`). Its stdout and stderr are captured and its stdin is closed (end-of-file at once), so a program asking a question nobody could see fails or goes on instead of waiting forever. If the future awaiting it is dropped (a cancelled build, a Node.js worker exiting), the child **and every process it started** are killed, best-effort. On Unix the tree is frozen (`SIGSTOP`), then killed (`SIGKILL`), through the `kill` system call and the process table (`/proc` on Linux, `/bin/ps` elsewhere), so Linux needs no `kill` or `ps` program. On Windows only the child itself is killed: `taskkill /T` matches children by a parent PID that Windows never clears, so a recycled PID would make it kill unrelated processes. The tree is found by ancestry rather than by process group, so a terminal's Ctrl+C still reaches the children. A process that outlives its own parent (e.g. a daemon) has left the tree and is not found. The workspace `clippy.toml` forbids spawning through `tokio::process::Command` directly.
@@ -759,7 +786,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Json(serde_json::Error)`  | JSON parse errors                              |
 | `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
 | `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
-| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), or a project that takes no license |
+| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), a project that takes no license, a name that is not stored or is taken, or an unusable [license file](#licenses) |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 
