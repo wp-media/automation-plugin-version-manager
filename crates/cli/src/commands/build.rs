@@ -39,8 +39,9 @@ use crate::status;
 pub use approval::BuildFailure;
 use json::BuildNotes;
 
-/// The longest time limit `--timeout` and `--step-timeout` take, in seconds:
-/// 24 h, as good as none.
+/// The longest time limit `--timeout` and `--step-timeout` take, and
+/// `--build-timeout` and `--build-step-timeout` of `apvm wp install`, in
+/// seconds: 24 h, as good as none.
 const MAX_LIMIT_SECS: u64 = 24 * 60 * 60;
 
 /// Arguments for the build command.
@@ -178,8 +179,9 @@ pub struct BuildArgs {
     /// most a quarter of this time, or `--step-timeout` if shorter (15 min by
     /// default); then the build runs in the time left. `--no-cache` never
     /// waits.
-    // On `BuildArgs`, not on the arguments `apvm wp install` shares: an
-    // install's build always has the default limits.
+    // On `BuildArgs`, not on the arguments `apvm wp install` shares: it has
+    // `--build-timeout` and `--build-step-timeout`, as `--timeout` means
+    // something else in the `wp` commands.
     #[arg(
         long,
         value_name = "SECS",
@@ -210,8 +212,8 @@ pub struct BuildArgs {
     pub origin: OriginArgs,
 }
 
-/// Read `--timeout` or `--step-timeout`: whole seconds from 1 to
-/// [`MAX_LIMIT_SECS`].
+/// Read `--timeout` or `--step-timeout` (`apvm wp install`: `--build-timeout`
+/// or `--build-step-timeout`): whole seconds from 1 to [`MAX_LIMIT_SECS`].
 ///
 /// # Arguments
 ///
@@ -220,13 +222,26 @@ pub struct BuildArgs {
 /// # Errors
 ///
 /// What it must be, for clap's message.
-fn limit_parser(text: &str) -> std::result::Result<u64, String> {
+pub(crate) fn limit_parser(text: &str) -> std::result::Result<u64, String> {
     text.parse()
         .ok()
         .filter(|secs| (1..=MAX_LIMIT_SECS).contains(secs))
         .ok_or_else(|| {
             format!("must be a whole number of seconds from 1 to {MAX_LIMIT_SECS} (24 h)")
         })
+}
+
+/// The time limits of a build, from the options that set them.
+///
+/// # Arguments
+///
+/// * `build_secs` - For the whole build, in seconds
+/// * `step_secs` - For each of its steps, in seconds
+pub(crate) fn build_limits(build_secs: u64, step_secs: u64) -> BuildLimits {
+    BuildLimits {
+        build: Some(Duration::from_secs(build_secs)),
+        step: Some(Duration::from_secs(step_secs)),
+    }
 }
 
 /// Where a build's code may come from and whether it is trusted: the
@@ -683,10 +698,7 @@ impl BuildArgs {
     /// How long the build may take: `--timeout` in all, `--step-timeout` for
     /// each step.
     fn limits(&self) -> BuildLimits {
-        BuildLimits {
-            build: Some(Duration::from_secs(self.timeout)),
-            step: Some(Duration::from_secs(self.step_timeout)),
-        }
+        build_limits(self.timeout, self.step_timeout)
     }
 
     /// The output directory as an absolute path (symlinks resolved when it

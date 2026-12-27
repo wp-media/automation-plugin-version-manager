@@ -199,3 +199,81 @@ async fn a_clone_not_opened_in_time_ends_the_install_before_anything_is_reached(
     assert!(!logs.exists(), "a run log was started");
     assert!(!control.exists(), "a connection was prepared");
 }
+
+/// The limits given bound opening the clone too, each on its own, and also
+/// for a dry run.
+#[tokio::test(start_paused = true)]
+async fn a_clone_not_opened_within_the_limits_given_ends_the_install() {
+    let repo = TempDir::new().expect("repo");
+    let dir = TempDir::new().expect("dir");
+    let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
+    let context = Context {
+        inventory: &inventory,
+        log_dir: &logs,
+        hints: &hints,
+    };
+    let path = repo.path().to_str().expect("UTF-8 temp path");
+    for (options, stopped) in [
+        (
+            &["--build-step-timeout", "60"][..],
+            "step 'resolve the reference' did not finish within 1 min",
+        ),
+        (&["--build-timeout", "60"], "it did not finish within 1 min"),
+        (
+            &["--build-timeout", "60", "--dry-run"],
+            "it did not finish within 1 min",
+        ),
+    ] {
+        let build = ["-s", "shop", "imagify", "HEAD", "--repo", path];
+        let args = parse(&[&build[..], options].concat()).expect("parses");
+        let made = Rc::new(Cell::new(false));
+        let control = dir.path().join("control");
+        let mut install =
+            std::pin::pin!(args.execute(&context, &control, Some(context_recording(&made))));
+
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)));
+        assert!(first.await.is_pending(), "{options:?}: opening the clone");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let failure = install.await.expect_err("too late");
+
+        assert_eq!(failure.code(), "build_timed_out", "{options:?}");
+        assert_eq!(
+            failure.to_string(),
+            format!("The build was stopped: {stopped}"),
+            "{options:?}"
+        );
+        assert!(!made.get(), "{options:?}: apvm's instance was made");
+        assert!(!logs.exists(), "{options:?}: a run log was started");
+        assert!(!control.exists(), "{options:?}: a connection was prepared");
+    }
+}
+
+#[test]
+fn the_time_limits_go_to_the_build_and_the_run_log() {
+    let dir = TempDir::new().expect("dir");
+    let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
+    let context = Context {
+        inventory: &inventory,
+        log_dir: &logs,
+        hints: &hints,
+    };
+    let registry = ProjectRegistry::with_known_projects();
+    for (options, expected, logged) in [
+        (&[][..], BuildLimits::default(), ""),
+        (
+            &["--build-timeout", "7200", "--build-step-timeout", "5400"],
+            limits(7200, 5400),
+            " build-timeout 2 h build-step-timeout 90 min",
+        ),
+    ] {
+        let args = parse(&[&["-s", "shop", "imagify", "develop"], options].concat());
+        let args = args.expect("parses");
+        let build = Some(context_recording(&Rc::default()));
+        let prepared = block_on(args.prepared(&context, &registry, build));
+        let (_job, notes, packager) = prepared.expect("prepared");
+        let request = packager.expect("a build").request().clone();
+        assert_eq!(request.limits, expected);
+        let without = request.limits(BuildLimits::default()).log_line();
+        assert_eq!(notes.log, [format!("{without}{logged}")]);
+    }
+}

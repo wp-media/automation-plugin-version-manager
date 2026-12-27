@@ -557,6 +557,69 @@ fn clap_refuses_a_partial_build_source_and_build_options_without_one() {
     }
 }
 
+/// The limits of `build` and `step` seconds.
+fn limits(build: u64, step: u64) -> BuildLimits {
+    BuildLimits {
+        build: Some(Duration::from_secs(build)),
+        step: Some(Duration::from_secs(step)),
+    }
+}
+
+#[test]
+fn a_builds_time_limits_are_the_defaults_or_those_given() {
+    for (options, expected) in [
+        (&[][..], BuildLimits::default()),
+        (&["--build-timeout", "7200"], limits(7200, 1800)),
+        (&["--build-step-timeout", "60"], limits(3600, 60)),
+        // The bounds; a step limit above the build limit is allowed.
+        (
+            &["--build-timeout", "1", "--build-step-timeout", "86400"],
+            limits(1, 86_400),
+        ),
+        // Beside a zip they are the build's.
+        (
+            &["--zip", "a.zip", "--build-timeout", "60"],
+            limits(60, 1800),
+        ),
+    ] {
+        let args = [&["-s", "shop", "imagify", "develop"], options].concat();
+        assert_eq!(parse(&args).expect("parses").limits(), expected, "{args:?}");
+    }
+}
+
+#[test]
+fn a_builds_time_limit_is_a_whole_number_of_seconds_up_to_a_day() {
+    let huge = "9".repeat(40);
+    for option in ["--build-timeout", "--build-step-timeout"] {
+        for value in ["0", "86401", &huge, "1.5", "30m", "-1", ""] {
+            let typed = format!("{option}={value}");
+            let error = parse(&["-s", "shop", "imagify", "develop", &typed]).expect_err(&typed);
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{typed}");
+            let text = error.to_string();
+            assert!(text.contains(option), "{typed}: {text}");
+            assert!(text.contains("seconds from 1 to 86400 (24 h)"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_time_limit_needs_a_build_even_at_its_default() {
+    let zip = ["-s", "shop", "--zip", "a.zip"];
+    for (option, default) in [
+        ("--build-timeout", "3600"),
+        ("--build-step-timeout", "1800"),
+    ] {
+        for value in [default, "60"] {
+            let error = parse(&[&zip[..], &[option, value]].concat()).expect_err("no build");
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains("<PLUGIN>"), "{option}: {error}");
+        }
+    }
+    // The defaults themselves ask for no build.
+    assert!(parse(&zip).is_ok());
+}
+
 #[test]
 fn a_build_follows_the_zips_in_the_request() {
     let dir = TempDir::new().expect("dir");

@@ -170,8 +170,8 @@ impl Fixture {
             .limits(ONE_HOUR)
     }
 
-    /// What an install builds: `main`, of a local clone if `local`. Its
-    /// limits are not the caller's to set.
+    /// What an install builds: `main`, of a local clone if `local`.
+    /// With the default limits.
     fn package(&self, local: bool) -> BuildPackageRequest {
         let source = local.then(|| LocalSource::new(self.path("repo")));
         BuildPackageRequest::new("src", "main")

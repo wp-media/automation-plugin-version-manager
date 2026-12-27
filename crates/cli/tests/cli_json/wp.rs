@@ -207,6 +207,28 @@ fn an_install_refused_or_failed_has_one_document_with_what_is_known() {
     assert_eq!(told(&document, "reference").len(), 1, "{document}");
 }
 
+#[test]
+fn an_install_whose_build_is_stopped_names_the_option_and_changes_nothing() {
+    let Some(scene) = with_zip() else { return };
+    add_repository(&scene, "sleep 30\n");
+    let lab = server(&scene);
+    let before = lab.run_logs();
+    let args = [FROM_GITHUB, &["--build-step-timeout", "3"]].concat();
+    let document = install(&scene, &args, 1);
+    assert_eq!(document["error"]["code"], "build_timed_out");
+    let advice = "advice: raise the limit with --build-step-timeout <SECS>";
+    assert_eq!(told(&document, "hint"), [advice]);
+    let changes = lab.wp_changes();
+    assert!(changes.is_empty(), "nothing changed: {changes:?}");
+    // Which step it was depends on the machine's speed.
+    let log = fs::read_to_string(lab.new_log(&before)).expect("the run log");
+    let build = log.lines().find(|line| line.contains("build: "));
+    let build = build.expect("a build line");
+    assert!(build.ends_with(" build-step-timeout 3 s"), "{log}");
+    let last = log.lines().last().expect("a line");
+    assert!(last.contains("failed: build_timed_out: "), "{log}");
+}
+
 /// A network whose main site has Imagify active on its own, and a build of
 /// Imagify that only a whole network can activate.
 fn with_network_build() -> Option<Scene> {

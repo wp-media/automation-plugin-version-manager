@@ -134,8 +134,8 @@ Build a plugin from a git reference. This is the primary command.
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
-| `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). Not an option of `apvm wp install`. |
-| `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. |
+| `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
+| `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
 > **A normal build already caches.** You do **not** need `--warm-cache` to
 > persist what you built — every successful `apvm build` writes its artifacts to
@@ -159,11 +159,11 @@ covered: the `[y/N]` question (the build after it has new limits) and what comes
 before the build starts (`gh`, the lock of a cache that does not exist yet).
 Opening the `--repo` clone comes before it too: stopped at the same limits, on a
 clock of its own (`step 'resolve the reference'`; e.g. a dead network mount).
-The build of `apvm wp install` always has the default limits (`build_timed_out`,
-no site changed); for one that needs longer, warm the cache first (`apvm build …
---warm-cache --step-timeout <SECS>`, same `--variants`/`--ver`), or build it and
-install the zip (`--zip`) when the cache cannot serve it (`--no-cache`,
-`--repo`, `--from-repo`, another owner's fork).
+`apvm wp install <PLUGIN> <GIT_REF>` has the same limits as `--build-timeout`
+and `--build-step-timeout` (same values and defaults): they limit the build and
+opening the `--repo` clone, never the work on the sites. At a limit:
+`build_timed_out`, no site changed, and an `advice:` line names the option to
+raise.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
 time run once, across processes: the others wait (`Waiting for another build of
@@ -171,7 +171,8 @@ time run once, across processes: the others wait (`Waiting for another build of
 all from cache`; `--json`: `origin` is `cache`). So starting the same build
 twice is safe and cheap. If the other build fails, a waiting one takes over.
 The wait counts for `--timeout` and takes at most a quarter of it, or
-`--step-timeout` if shorter (15 min by default); then it prints `⚠ another build
+`--step-timeout` if shorter (15 min by default; in `wp install`,
+`--build-timeout` and `--build-step-timeout`); then it prints `⚠ another build
 of … is still running after 15 min; building it here too` (`--json`: a `build`
 notice) and builds. So a build that needs more than three quarters of its limit
 can time out after a full wait: raise `--timeout`, or use `--no-cache`, which
@@ -738,7 +739,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet]` — `status --expect installed`; `--quiet` not with `--json` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -893,8 +894,11 @@ identity (see the probe under `apvm site`). Full reference:
   with `--json`) only after the confirmation and only if a site runs a
   step — never with `--dry-run`; only then are the config, token and
   cache touched. Failed build: `build_failed` (`build_timed_out` at a time
-  limit, 30 min per step and 1 h in all, which `wp install` cannot change:
-  its `advice:` lines say how to give it longer), nothing changed (missing
+  limit: `--build-step-timeout <SECS>` per step, default 1800, and
+  `--build-timeout <SECS>` in all, default 3600; both need `<PLUGIN>` and
+  limit the build only, not the sites; an `advice:` line names the one to
+  raise; one that is not the default ends the run log's `build:` line, e.g.
+  ` build-step-timeout 90 min`), nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
   `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
   starts (stdin and stderr terminals; stderr with `--json`), before any
@@ -905,7 +909,8 @@ identity (see the probe under `apvm site`). Full reference:
   clone as `apvm build --repo` does: opened first (relative to the CWD,
   its root used), so a path that is no repository is `invalid_input`
   before any site (`--dry-run` included; it builds nothing), and one not
-  opened within 30 min `build_timed_out` (check its disk or mount); shown as
+  opened within those limits `build_timed_out` (`advice:` lines: check its
+  disk or mount, then the option to raise); shown as
   `Source   wp-rocket · HEAD (local: /src/wp-rocket[, + uncommitted
   changes]; built after confirmation; not cached)`; never cached
   (`--no-cache` accepted, redundant); an untrusted clone asks as a fork PR
@@ -994,6 +999,7 @@ apvm wp uninstall -g qa backwpup-pro -y         # deactivate, then data + files
 apvm wp reset -s shop backwpup --activate -y    # fresh data, active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp install -g qa backwpup 123 --variants pro-en --activate   # build, then install
+apvm wp install -g qa backwpup 123 --variants pro-en --build-step-timeout 7200 --build-timeout 10800   # a slow build: 2 h for a step, 3 h in all
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket --uncommitted   # local clone
 apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repo
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent first
@@ -1191,7 +1197,7 @@ token never breaks a public build's clone.
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
-| `Error: The build was stopped: step '…' did not finish within 30 min (raise it with --step-timeout <SECS>)` / `… it did not finish within 1 h (raise it with --timeout <SECS>)` (`wp install`: `build_timed_out`, with `advice:` lines instead of the option) | A step or the whole build reached its time limit; its processes were killed. See `--verbose` for what it hangs on (network, a tool waiting); if it is only slow, raise the limit. |
+| `Error: The build was stopped: step '…' did not finish within 30 min (raise it with --step-timeout <SECS>)` / `… it did not finish within 1 h (raise it with --timeout <SECS>)` (`wp install`: `build_timed_out`, without the option; an `advice:` line names it: `--build-step-timeout` or `--build-timeout`) | A step or the whole build reached its time limit; its processes were killed. See `--verbose` for what it hangs on (network, a tool waiting); if it is only slow, raise the limit. |
 | `Error: IO error: Failed to create output directory '<dir>': …` / `… Failed to write artifact '<file>': …` (a release download: `Build error: …`, `Failed to write asset`) | `[OUTPUT]` cannot be used: no permission, a file in its place (or a directory in the zip's), a full disk. Nothing is wrong with the build. Fix the path or pass another one. |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |

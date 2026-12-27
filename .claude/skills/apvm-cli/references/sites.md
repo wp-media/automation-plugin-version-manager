@@ -1372,7 +1372,8 @@ apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --
                 [--activate [--network] [--keep-siblings]] [--no-health-check]
                 [--allow-file-mods] RUN
 SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
-                         [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]]
+                         [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
+                         [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
                         [--zip <FILE>]…
 ```
 
@@ -1412,20 +1413,16 @@ PLUGINS group): the zips', then the build's.
   into a private temp dir removed after the apply. Each built zip is
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `build_timed_out`
-  when a step took longer than 30 min or the whole build longer than 1 h:
-  it was stopped, its processes killed; waiting for an identical build, at
-  most 15 min, counts for the 1 h. An install has no option for these
-  limits; two `advice: …` lines on stderr (`hint` notices with `--json`)
-  say how to give a build longer: put it in the cache first with the same
-  `--variants` and `--ver` (`apvm build <PLUGIN> <GIT_REF> --warm-cache
-  --step-timeout <SECS>`, or `--timeout` for the 1 h), then install again.
-  The cache is found by commit: if the branch or PR moves in between, the
-  install builds the new commit, with the default limits. Give both commands
-  `commit:<sha>` to avoid that (the commit must be on a branch or tag of the
-  plugin's repository);
-  or, when the cache cannot serve it (`--no-cache`, `--repo`,
-  `--from-repo`, another owner's fork, cache turned off), build it with
-  that option and `apvm wp install --zip <FILE>`; `invalid_input` for
+  when a step took longer than `--build-step-timeout <SECS>` (default 1800:
+  30 min) or the whole build longer than `--build-timeout <SECS>` (default
+  3600: 1 h): it was stopped, its processes killed. Both take 1 to 86400
+  (24 h; no "off") and need `<PLUGIN>`; they limit the build and opening the
+  `--repo` clone, never the work on the sites. Waiting for an identical
+  build counts: at most a quarter of `--build-timeout`, or
+  `--build-step-timeout` if shorter (15 min by default). A yes to `[y/N]`
+  starts the build with full limits. `advice: raise the limit with
+  --build-step-timeout <SECS>` (or `--build-timeout`) on stderr, a `hint`
+  notice with `--json`, names the one reached (none at 24 h); `invalid_input` for
   a missing branch, tag or commit, an unknown release, a missing token, an
   unreadable config file, …; `not_approved` for code not approved: a fork
   PR, a clone or a repository, below). Ctrl-C ends apvm at once, as for any
@@ -1437,7 +1434,9 @@ PLUGINS group): the zips', then the build's.
   confirmation reason (`network_restore`, `network_switch`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
-  <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>']` (typed text
+  <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>'][ build-timeout
+  <T>][ build-step-timeout <T>]` (a limit only when it is not the default,
+  `<T>` as in `2 h`, `90 min`, `3 s`; typed text
   quoted, a `'` inside written `'\''`, as for the zip's file), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
@@ -1465,9 +1464,10 @@ PLUGINS group): the zips', then the build's.
   or any site (relative to the CWD; any directory inside it: its root is
   used): one that is no usable repository is `invalid_input`, exit 1,
   nothing reached, `--dry-run` included (which opens it and builds
-  nothing); one not opened within 30 min is `build_timed_out`, nothing
-  reached either, with one line of its own: `advice: the --repo directory
-  did not answer in time; check its disk or network mount`. The output
+  nothing); one not opened within `--build-step-timeout` (or
+  `--build-timeout`, if shorter) is `build_timed_out`, nothing reached
+  either, with `advice: the --repo directory did not answer in time; check
+  its disk or network mount` before the line that names the option. The output
   starts with `Source   wp-rocket · HEAD (local: /src/wp-rocket[, +
   uncommitted changes]; built after confirmation; not cached)` (the root
   escaped); `Reference:` and `Build complete:` end
@@ -1855,7 +1855,7 @@ which it returns and the remedy apvm prints.
 | Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
 | Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
 | Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
-| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `build_timed_out` (stopped at a time limit: 30 min per step, 1 h in all; no site changed); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `build_timed_out` (stopped at a time limit: `--build-step-timeout`, default 30 min, or `--build-timeout`, default 1 h in all; no site changed); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
 | Status queries | `expectation_not_met`, `undetermined` |
 | Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
 | Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |
