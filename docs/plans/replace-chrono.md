@@ -151,7 +151,7 @@ They pin today's texts and limits and name no date library, so **they must pass 
 |---|---|
 | `cli/src/commands/cache/json/tests.rs` | `info_writes_every_time_exactly_as_released_versions_do` (the table, with `Z`), `info_has_the_oldest_and_the_newest_time_each_in_its_field` |
 | `napi/src/cache_types.rs` | `usage_writes_every_time_exactly_as_released_versions_do` (the table, with `+00:00`) |
-| `storage/tests/integration.rs` | `a_stored_time_out_of_range_is_corrupt_metadata_that_names_the_value`, `repair_rounds_the_time_of_a_build_directory_down_to_the_millisecond` (Unix) |
+| `storage/tests/integration.rs` | `a_stored_time_out_of_range_is_corrupt_metadata_that_names_the_value`, `repair_rounds_the_time_of_a_build_directory_down_to_the_millisecond` (Unix), `the_copy_of_a_corrupt_database_is_named_after_the_time_in_milliseconds` |
 | `core/src/maintenance.rs` | `an_age_finds_exactly_the_builds_unused_for_longer`, `an_age_may_reach_back_to_the_earliest_instant_and_no_further` (the limit to about 38 years; P3 pins `EARLIEST_MS` exactly, with a fixed `now`) |
 | `cli/src/update_check.rs` | `a_state_file_is_written_back_byte_for_byte`, `every_spelling_of_an_instant_loads_as_that_instant` (`.12Z` too: 3.8.0's reader takes what 3.9.0 will write), `a_last_check_that_is_no_instant_loads_as_the_default_state`. A written `.120Z` is not pinned: D4 |
 

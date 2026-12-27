@@ -3961,3 +3961,31 @@ fn repair_rounds_the_time_of_a_build_directory_down_to_the_millisecond() {
         assert_eq!(built_at_ms, expected_ms, "{modified:?}");
     }
 }
+
+#[test]
+fn the_copy_of_a_corrupt_database_is_named_after_the_time_in_milliseconds() {
+    /// The current time in Unix milliseconds.
+    fn now_ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    }
+    let root = tempfile::tempdir().unwrap();
+    let base = closed_store_with_a_build(root.path());
+    delete_database(&base);
+    std::fs::write(base.join("apvm.db"), b"garbage, not a database").unwrap();
+
+    let before = now_ms();
+    let (_store, report) = ArtifactStore::repair(&base).unwrap();
+    let after = now_ms();
+
+    let copy = report.quarantined_database.expect("copy kept");
+    assert_eq!(copy.parent(), Some(base.as_path()));
+    let name = copy.file_name().unwrap().to_str().unwrap();
+    let stamp = name
+        .strip_prefix("apvm.db.corrupt-")
+        .and_then(|stamp| stamp.parse::<u128>().ok())
+        .unwrap_or_else(|| panic!("no plain number after the prefix: {name}"));
+    assert!((before..=after).contains(&stamp), "{before} {name} {after}");
+}
