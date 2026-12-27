@@ -54,6 +54,8 @@ pub(super) struct SourceBuilder {
     pub(super) plugin_zip: Option<PathBuf>,
     /// Whether it takes a license, as WP Rocket does.
     pub(super) license_file: bool,
+    /// The slug its plugin installs to, for installs.
+    pub(super) slug: Option<&'static str>,
 }
 
 impl Builder for SourceBuilder {
@@ -91,6 +93,9 @@ impl Builder for SourceBuilder {
             source_path: "plugin.zip".to_string(),
             target_name: "plugin.zip".to_string(),
         }])
+    }
+    fn plugin_slug(&self, _: Option<&str>) -> Option<&'static str> {
+        self.slug
     }
     fn matches_release_asset(&self, asset_name: &str) -> bool {
         asset_name.starts_with("plugin")

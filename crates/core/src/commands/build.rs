@@ -2915,6 +2915,9 @@ mod stop_tests;
 mod license_tests;
 
 #[cfg(all(test, unix))]
+mod license_install_tests;
+
+#[cfg(all(test, unix))]
 mod turn_tests;
 
 #[cfg(test)]

@@ -48,6 +48,7 @@ use crate::build::progress::ProgressReporter;
 use crate::commands::{BuildLimits, BuildOutput, BuildRequest, ForkApproval, LocalSource};
 use crate::error::{Error, Result, limit_text};
 use crate::git::GitHubRepo;
+use crate::license::License;
 use crate::projects::ProjectRegistry;
 
 mod private_dir;
@@ -493,12 +494,18 @@ pub struct BuildPackageRequest {
     /// [`BuildLimits`]). Covers the build only, not the plan or the apply;
     /// zero is refused. Default: 1 h, and 30 min for each step.
     pub limits: BuildLimits,
+    /// Put this license into the built package (as
+    /// [`BuildRequest::license`]; the cache never gets it). A project that
+    /// takes none is refused
+    /// ([`LicenseError::NotSupported`](crate::LicenseError::NotSupported)).
+    /// Default `None`.
+    pub license: Option<License>,
 }
 
 impl BuildPackageRequest {
     /// A request for `project` at `git_ref`: no variant, no version pin,
     /// cache on, no approval, from the registry repository, with the
-    /// default time limits.
+    /// default time limits and no license.
     ///
     /// # Arguments
     ///
@@ -515,6 +522,7 @@ impl BuildPackageRequest {
             local: None,
             from_repo: None,
             limits: BuildLimits::default(),
+            license: None,
         }
     }
 
@@ -573,6 +581,14 @@ impl BuildPackageRequest {
         self
     }
 
+    /// Put `license` into the built package (see [`Self::license`]);
+    /// `None` (the default) installs it as built.
+    #[must_use]
+    pub fn license(mut self, license: Option<License>) -> Self {
+        self.license = license;
+        self
+    }
+
     /// The run log's line for this build: `build: project <p> ref '<ref>'
     /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`, then
     /// ` approval any` or ` approval commit <sha7>` when approved (a value
@@ -583,10 +599,11 @@ impl BuildPackageRequest {
     /// build from another repository (as typed), then
     /// ` build-timeout <T>` and ` build-step-timeout <T>`, each only when
     /// it differs from its default (`2 h`, `1500 ms`; `none` for no
-    /// limit). Typed text is escaped, and the reference, version,
-    /// directory and repository are quoted ([`log_quoted`]): they may hold
-    /// spaces or words such as ` no-cache yes`, which must not pass for
-    /// another field.
+    /// limit), then ` license '<name>'` for a licensed build: the name
+    /// only, never the email or the key. Typed text is escaped, and the
+    /// reference, version, directory, repository and license name are
+    /// quoted ([`log_quoted`]): they may hold spaces or words such as
+    /// ` no-cache yes`, which must not pass for another field.
     pub fn log_line(&self) -> String {
         let variants = if self.variants.is_empty() {
             "-".to_string()
@@ -603,8 +620,13 @@ impl BuildPackageRequest {
             .map(|repo| format!(" repo {}", log_quoted(&repo.full_name())))
             .unwrap_or_default();
         let limits = limits_log(&self.limits);
+        let license = self
+            .license
+            .as_ref()
+            .map(|license| format!(" license {}", log_quoted(license.name())))
+            .unwrap_or_default();
         format!(
-            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}{limits}",
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}{limits}{license}",
             printable(&self.project),
             log_quoted(&self.git_ref),
         )
@@ -1253,8 +1275,8 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 
 /// The build request of `request` into `dir`: the variants only for a
 /// project with several (a builder with fewer ignores them); the
-/// approval, the local source, the other repository and the time limits
-/// passed on as given.
+/// approval, the local source, the other repository, the time limits and
+/// the license passed on as given.
 ///
 /// # Arguments
 ///
@@ -1270,6 +1292,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .local(request.local.clone())
         .from_repo(request.from_repo.clone())
         .limits(request.limits)
+        .license(request.license.clone())
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4
@@ -1608,10 +1631,11 @@ impl Apvm {
     /// # Errors
     ///
     /// [`Error::Config`] for a time limit of zero
-    /// ([`BuildPackageRequest::limits`]) and the variant rules, both
-    /// before any site is contacted; the planner's refusal; the build's
-    /// errors; `bind`'s refusal; [`DeployError::ConfirmationRequired`]. No
-    /// site changed in any case.
+    /// ([`BuildPackageRequest::limits`]), [`Error::License`] for a license
+    /// the project does not take ([`BuildPackageRequest::license`]) and
+    /// the variant rules, all before any site is contacted; the planner's
+    /// refusal; the build's errors; `bind`'s refusal;
+    /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
     ///
     /// # Panics
     ///
@@ -1623,10 +1647,13 @@ impl Apvm {
         build_reporter: &dyn ProgressReporter,
         site_reporter: &dyn SiteReporter,
     ) -> Result<InstallBuildOutcome> {
-        // The build checks them too, but only after every site was planned.
-        request.build.limits.check()?;
-        let hints = self.plugin_hints()?;
+        // The build checks both too, but only after every site was planned.
         let build = &request.build;
+        build.limits.check()?;
+        if let Some(license) = &build.license {
+            self.registry.license_file(&build.project, license)?;
+        }
+        let hints = self.plugin_hints()?;
         let selection = self.selection(&build.project, &build.variants, &hints)?;
         let packager = ApvmPackager {
             apvm: self,
