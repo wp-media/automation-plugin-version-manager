@@ -177,7 +177,10 @@ engine, but a build ends when less than 1 GiB is free.
   the default: it is never built on the system instead.
 - **apvm in a container itself** starts no other one: `--container` is refused; with
   `container true` it builds there (`Note: apvm runs in a container itself, so it builds here`).
-- **Ctrl-C, a time limit or a killed apvm** end the container; it leaves nothing but the image.
+- **Ctrl-C, a time limit or a killed apvm** end the container; the engine keeps nothing but images.
+  After Ctrl-C or a kill the build's folder stays on your system, as that of a build without a container
+  does: `<plugin>-…` in the temporary directory, with the checkout and, if it came while they were fetched
+  or packed, the private libraries, which only you can read. Delete it yourself.
 - **An apvm before 3.10** does not know the two keys: it builds on the system, and its
   `apvm config set` or `unset` removes them from the file. The `Container:` line shows how a zip was
   built.

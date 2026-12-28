@@ -238,7 +238,7 @@ The CLI's settings (`apvm config set container …`) are not read.
 - **apvm in a container itself** starts no other one: `container: true` of a call rejects (`insideContainer`), an instance's default builds in the container that is there, with `output.container: null`.
 - **Cache:** kept apart, so a build of one kind is never served for the other. A cached one needs no engine; its `output.container` is `{ php: null, engine: null }`, as the cache does not record them.
 - **A release that is downloaded** is no build: all this changes nothing for it (`output.container: null`).
-- **Aborts, [time limits](#time-limits) and the end of the process** end the container. Making the image and copying in and out are steps too. One that is just starting is given up without waiting; it ends by itself right after.
+- **Aborts, [time limits](#time-limits) and the end of the process** end the container. Making the image and copying in and out are steps too. One that is just starting is given up without waiting; it ends by itself right after. A killed process leaves the build's folder in the temporary directory (`<plugin>-…`: the checkout, maybe the private libraries), as without a container.
 - **`installBuild()`:** only the build runs in the container, not the connections to the sites. What rules it out without an engine rejects before any site is contacted; the engine is looked for after the plan, and no site has changed when that rejects.
 
 Errors have `err.reason` and `err.engine` (`'docker'`, `'podman'`, or `null` when none was asked); the type is `JsContainerError`. Later versions may add reasons: treat one you do not know by its `code`. A build command that fails rejects with `GenericFailure`, as on the system.

@@ -11,7 +11,7 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1, P
 - **One small image, made on first use** from text inside apvm, in about 15 s. Before that apvm tells the cost: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept. No compose, no volumes, no build cache left behind.
 - **A cached build never touches the engine.** Container builds have their own mark in the cache key; nothing else of the cache changes.
 - **apvm recommends the container** where it helps: before it builds code of others, and when the system's PHP is not the plugin's lowest one (a warning, never a stop).
-- **The container dies with apvm** (Ctrl-C, `kill -9`, `process.exit()`, time limits).
+- **The container dies with apvm** (Ctrl-C, `kill -9`, `process.exit()`, time limits). After Ctrl-C or a kill the build's temporary folder stays on the host, as without a container.
 - **BackWPup** needs three private libraries: the host fetches them with your token and copies them in. The token never goes in (P7.1, P7.2).
 
 ## 1. Facts behind the decisions
