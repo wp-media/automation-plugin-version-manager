@@ -138,8 +138,32 @@ pub fn may_download_release(
     local: Option<&LocalSource>,
     from_repo: Option<&GitHubRepo>,
 ) -> bool {
-    let is_version = project.has_releases && looks_like_version_tag(git_ref.trim());
+    may_be_release(project.has_releases, git_ref, local, from_repo)
+}
+
+/// [`may_download_release`], given whether the project `has_releases`.
+pub(crate) fn may_be_release(
+    has_releases: bool,
+    git_ref: &str,
+    local: Option<&LocalSource>,
+    from_repo: Option<&GitHubRepo>,
+) -> bool {
+    let is_version = has_releases && looks_like_version_tag(git_ref.trim());
     local.is_none() && from_repo.is_none() && (is_release_ref(git_ref) || is_version)
+}
+
+/// Whether a build runs in a container, as far as that is known before its
+/// reference is resolved
+/// ([`BuildPackageRequest::container_use`](crate::BuildPackageRequest::container_use)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerUse {
+    /// It does not: none was asked for, or a release is downloaded.
+    No,
+    /// It does, if it is built and not served from the cache.
+    Yes,
+    /// The same, unless the version named turns out to be a release, which is
+    /// downloaded ([`may_download_release`]).
+    UnlessRelease,
 }
 
 /// Check that a project can be built in a container here. Asks no engine: that

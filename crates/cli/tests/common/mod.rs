@@ -35,6 +35,7 @@
 
 pub mod engine;
 pub mod key;
+pub mod placed;
 pub mod rocket;
 pub mod shell;
 pub mod terminal;

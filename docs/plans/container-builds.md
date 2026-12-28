@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P5.1, P5.4, P6.1a, P7.1 and P7.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P5.1, P5.2, P5.4, P6.1a, P7.1 and P7.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -95,7 +95,7 @@ apvm container clean [--dry-run]               # remove apvm's images, leftover 
 - A cache hit needs no engine: it works with Docker stopped.
 - **A release that is downloaded is no build** (decided by the user): with a container asked for or configured it is downloaded as always, for every plugin, inside a container too. No E1, E12 or engine, its usual cache entry, no "in a container" in any text. `release:…` always is one; `5.6.8` or `v5.6.8` only if the project has that release, else it is a build with all that applies to one; `tag:…` always builds.
 - Summary, after `Version:`: `  Container: PHP 7.4 (docker)`; from the cache `  Container: yes` (the PHP is not recorded). System builds: unchanged. `--json`: `build.container` = `{"php": "7.4", "engine": "docker"}`, from the cache both `null`; `null` for a system build. Phase: `Preparing the container (docker, PHP 7.4)`, with the engine's context if it is not `default` (`docker, context prod`): a remote engine then gets the sources.
-- `wp install`: the plan's `Source` line ends with `; in a container`, the run log's `build:` line with ` container yes`.
+- `wp install`: the plan's `Source` line ends with `; in a container`, the run log's `build:` line with ` container yes`; for a bare version, which may be a release, with `; in a container unless it is a release` and ` container unless-release`. `--json`: `source.container` = `yes`, `unless_release` or `no`. With a config file that cannot be read, and neither option typed: `; not known whether in a container`, ` container unknown`, `unknown`.
 
 **When a container is impossible:**
 
@@ -530,16 +530,18 @@ Order, at most three workers:
 - Tests: `core/src/commands/build/container_trust_tests.rs`, with a fake Podman whose mounts are in the file `mounts` (`working_engine`).
 
 ### P5.1 — `apvm build` and the config keys · done · ∥ P5.4, P7.1
-- `cli/src/commands/build/container.rs`: `BuildContainerArgs` (flatten it for `wp install`) with `place(settings, inside_container) -> Placed { request, is_nested }`; `tell(event, is_nested, told, show)` for T9 and T10, `advice(error)` for the `--no-container` line and the commands of `engine_advice`, `summary_line`, which `build_summary` has. `cli/src/commands/container/settings.rs`: `ContainerSettings` of the config file; `load_settings` in `main.rs` gives it.
+- `cli/src/commands/build/container.rs`: `BuildContainerArgs` with `place(settings, inside_container) -> Placed { request, is_nested }`; `tell(event, is_nested, told, show)` for T9 and T10, `advice(error)` for the `--no-container` line and the commands of `engine_advice`, `summary_line`, which `build_summary` has. `cli/src/commands/container/settings.rs`: `ContainerSettings` of the config file; `load_settings` in `main.rs` gives it.
 - **T9** comes with `BuildEvent::ReferenceResolved`, if that is no release: the first moment that nobody can download one any more, and once, as a retry does not show that event.
 - **The questions** take `in_container` from the core's refusal, so T6 needs nothing in `run_approved`.
 - **`container-engine` is kept as text:** an engine that only a newer apvm knows stops `apvm container`, and a build once it needs an engine (E16, `ContainerRequest::unknown_engine`). The error does not repeat it.
-- **Until P5.2** `wp install` does not follow `container true` (config, README and skill say `apvm build`), and `--trust-fork`'s help (T13), which it shares, names `--container` there too. Its document has `container: null` already.
 - **Tests:** `cli/tests/cli_container_build.rs`, whole builds with `FakeEngine::builds()` (`container/src/test_support.rs`), whose steps run on this machine. The core has scripts like it of its own (`build/container/tests.rs`, `working_engine`), which could use this one. What needs GitHub's answers (`--from-repo`, a fork's PR, a bare version) is tested in core and by unit tests of `tell` and the questions; so is `inside a container`.
 
-### P5.2 — `apvm wp install` · S · medium · Depends: P5.1 · ∥ P5.5
-- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `BuildContainerArgs`; `Source` line, log line, JSON; T9, T10 (`container::tell`) and `advice` beside `raise_advice` (`wp/lifecycle/text.rs`); the shared help of `--trust-fork` names `--container` already, so this must be there before a release; refused with `--zip` like the other build options. `BuildPackageRequest::check_possible` before any site is reached (a bare version without a release is refused later, P4.1); the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
-- **Releases:** nothing of a container in the `Source` line and the log line for `release:…`. For a bare version both are written before the lookup: `; in a container unless it is a release`, and ` container yes` only once the reference is resolved, or worded the same way.
+### P5.2 — `apvm wp install` · done · ∥ P5.5
+- `InstallArgs` flattens `BuildContainerArgs` with a help of its own. `InstallArgs::placed` decides before the plan, as the plan shows it, so the config file is read there (`BuildContext::containers`; not for `--no-container` or zips alone). One that is unreadable stops no plan, as before, but always the build (`ApvmPackager::placed` keeps why), even if it can be read by then: it is warned about before the plan (`ApvmPackager::config_warning`; why only on stderr, as it may quote a secret), and `InContainer::Unknown` says that nobody knows the place. `ApvmPackager::placed` puts it into the request; both reporters of `ApvmPackager::attempt` use `Events::tell`, which calls `advice::tell` and `container::tell`, as `apvm build`'s do.
+- **Known before the lookup:** `BuildPackageRequest::container_use(registry)`: `No`, `Yes`, `UnlessRelease` (a bare version of a project with releases: BackWPup's only), for the `Source` line, `source.container` in JSON and `log_line`, which Node.js uses too.
+- **What helps after an error** (`container::advice`) is part of `Failure::Core`'s text, after the error as in `apvm build`, not in `failure_advice`, whose lines come before it: "Or use …" needs what it is an alternative to. JSON has it as `hint`, the run log leaves it out.
+- **For P5.3:** the refusal of `check_possible` (T14's line) comes before there is a job: `text::unopened_advice`. T3, T4 and T15 go through `advice::tell`. There apvm may be inside a container: `BuildContext::is_inside`, `BuildSetup::is_inside`.
+- **Tests:** `cli/tests/cli_container_install.rs`; `cli/tests/common/placed.rs` has what it shares with `cli_container_build.rs`. T9 as JSON: unit tests of whole runs (`build/json/tests.rs`, `wp/install/build/tests/nested.rs`), as no sample can run in a container. T7 and T8 with BackWPup: `code_of_others_for_backwpup_…` there and the sample `wp-install--container-private-libraries.json`.
 
 ### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5
 - T3, T4, T14, T15, §3.10. T14's error text is in `core/src/build/plugins/imagify.rs` (documentation there and in the READMEs too). `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/{advice,approval}.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.
@@ -549,7 +551,7 @@ Order, at most three workers:
 - `napi/src/container.rs`: `ContainerDefaults::{of, request}` (the instance's defaults, `Placement::choose`), the types `BuildFromOptions`, `JsContainerOrigin`, `JsImageCost`, `JsContainerError`. The last only declares the reasons for TypeScript: a new one in `apvm_container::Error` is added there, in the README and in `container.test.ts` (`is typed`).
 - `buildFromPr()` and its siblings have positional arguments, so `container` is in a new last one: `options?: { container? }`.
 - `downloadRelease*` asks for the system; `installBuild` relies on `check_possible`.
-- `installBuild`'s run log says nothing of a container until P5.2 changes `BuildPackageRequest::log_line`.
+- `installBuild`'s run log tells of the container since P5.2, by `BuildPackageRequest::log_line`.
 - **Tests:** `__tests__/container.test.ts`; its stage, `container-lab.ts`, has the fake engine's answers of `core/src/build/container/tests.rs` once more, as JavaScript cannot use them. What a call asks for is shown there by a Docker that does not run. **Never give a test `createWithTokenResolution()` without a token:** it takes the user's `gh` login, and `backwpup` is then cloned and built. Inside a container: Rust tests with the fact injected.
 
 ### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · XS · easy · Depends: P2.4, P5.4 · ∥ P5.2, P5.3

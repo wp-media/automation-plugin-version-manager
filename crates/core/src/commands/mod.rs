@@ -19,7 +19,9 @@ pub use build::{
     WarmRequest, is_safe_version, version_defect,
 };
 pub use build_target::DROP_FROM_REPO_ADVICE;
-pub use container::{ContainerOrigin, ContainerRequest, Placement, may_download_release};
+pub use container::{
+    ContainerOrigin, ContainerRequest, ContainerUse, Placement, may_download_release,
+};
 pub use deadline::BuildLimits;
 pub use from_repo::{is_release_ref, release_refusal_text};
 pub use local_build::{LocalOrigin, LocalSource};

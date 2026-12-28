@@ -45,11 +45,11 @@ use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
-use crate::commands::container::container_possible;
+use crate::commands::container::{container_possible, may_be_release};
 use crate::commands::licensed::refuse_install_in_cache;
 use crate::commands::{
-    BuildLimits, BuildOutput, BuildRequest, ContainerRequest, ForkApproval, LocalSource,
-    may_download_release,
+    BuildLimits, BuildOutput, BuildRequest, ContainerRequest, ContainerUse, ForkApproval,
+    LocalSource, is_release_ref, may_download_release,
 };
 use crate::error::{Error, Result, limit_text};
 use crate::git::GitHubRepo;
@@ -677,6 +677,29 @@ impl BuildPackageRequest {
         container_possible(project)
     }
 
+    /// Whether the build runs in a [`container`](Self::container), for what is
+    /// said of it before its reference is resolved. Asks nobody.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The registered projects; any version of a project that is
+    ///   not among them may be a release
+    pub fn container_use(&self, registry: &ProjectRegistry) -> ContainerUse {
+        if self.container.is_none() {
+            return ContainerUse::No;
+        }
+        let (local, other) = (self.local.as_ref(), self.from_repo.as_ref());
+        let project = registry.get(&self.project);
+        let has_releases = project.map_or(true, |project| project.has_releases);
+        if !may_be_release(has_releases, &self.git_ref, local, other) {
+            ContainerUse::Yes
+        } else if is_release_ref(&self.git_ref) {
+            ContainerUse::No
+        } else {
+            ContainerUse::UnlessRelease
+        }
+    }
+
     /// The run log's line for this build: `build: project <p> ref '<ref>'
     /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`, then
     /// ` approval any` or ` approval commit <sha7>` when approved (a value
@@ -688,7 +711,10 @@ impl BuildPackageRequest {
     /// ` build-timeout <T>` and ` build-step-timeout <T>`, each only when
     /// it differs from its default (`2 h`, `1500 ms`; `none` for no
     /// limit), then ` license '<name>'` for a licensed build: the name
-    /// only, never the email or the key. Typed text is escaped, and the
+    /// only, never the email or the key, then ` container yes` for a build in a
+    /// container, or ` container unless-release` for a version that may be a
+    /// release, which is only downloaded ([`Self::container_use`], by apvm's own
+    /// projects). Typed text is escaped, and the
     /// reference, version, directory, repository and license name are
     /// quoted ([`log_quoted`]): they may hold spaces or words such as
     /// ` no-cache yes`, which must not pass for another field.
@@ -713,8 +739,13 @@ impl BuildPackageRequest {
             .as_ref()
             .map(|license| format!(" license {}", log_quoted(license.name())))
             .unwrap_or_default();
+        let container = match self.container_use(&ProjectRegistry::with_known_projects()) {
+            ContainerUse::No => "",
+            ContainerUse::Yes => " container yes",
+            ContainerUse::UnlessRelease => " container unless-release",
+        };
         format!(
-            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}{limits}{license}",
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}{limits}{license}{container}",
             printable(&self.project),
             log_quoted(&self.git_ref),
         )

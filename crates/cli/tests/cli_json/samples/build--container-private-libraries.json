@@ -9,8 +9,8 @@
     "description": "branch 'develop'",
     "fork": null
   },
-  "commit": "de590bf438d292fc6f5b7cde3342d4add2b0b513",
-  "commit_short": "de590bf",
+  "commit": "6393f6922a67bce51d4434ab69bf2f642b0da3f9",
+  "commit_short": "6393f69",
   "branch": "develop",
   "version": "1.2.3",
   "version_override": null,
@@ -22,7 +22,7 @@
       "variant": "pro-en",
       "filename": "backwpup-pro-en-1.2.3-abcd1234.zip",
       "path": "<SCRATCH>/out/backwpup-pro-en-1.2.3-abcd1234.zip",
-      "size": 219,
+      "size": 433,
       "origin": "built"
     }
   ],

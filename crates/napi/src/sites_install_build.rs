@@ -56,7 +56,8 @@
 //! `container` runs the build's commands in a container, as `build()`'s; the
 //! instance's default counts too ([`ContainerDefaults`]). What rules it out
 //! without an engine is refused before any site ([`declared`]); the engine is
-//! asked when the build starts.
+//! asked when the build starts. The run log's `build:` line tells of it
+//! ([`BuildPackageRequest::log_line`]).
 //!
 //! `buildTimeoutMs` / `buildStepTimeoutMs` limit the build only, never the
 //! work on the sites ([`install_limits`]: `build()`'s range and defaults,

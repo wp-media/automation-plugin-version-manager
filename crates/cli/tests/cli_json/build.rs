@@ -317,7 +317,7 @@ pub fn use_other_php(scene: &Scene) {
 }
 
 /// Make the plugin of `scene`'s repository support PHP `lowest` or later.
-fn needs_php(scene: &Scene, lowest: &str) {
+pub fn needs_php(scene: &Scene, lowest: &str) {
     let repo = scene.sandbox().scratch().join("repo");
     let plugin = repo.join("imagify.php");
     let source = fs::read_to_string(&plugin).expect("plugin");
@@ -365,10 +365,20 @@ fn cached_in_container() -> Option<Scene> {
 /// and stand-ins for the build's tools and for the private libraries on GitHub.
 fn foreign_backwpup() -> Option<Scene> {
     let scene = Scene::bare()?;
+    add_foreign_backwpup(&scene, "1.2.3");
+    Some(scene)
+}
+
+/// Put what [`foreign_backwpup`] has into `scene`. The build is always the
+/// variant `pro-en` of `version`.
+pub fn add_foreign_backwpup(scene: &Scene, version: &str) {
     scene.without_gh();
     let sandbox = scene.sandbox();
     let scratch = sandbox.scratch();
-    let main = "<?php\n/*\nPlugin Name: BackWPup Pro\nVersion: 1.2.3\nRequires PHP: 7.4\n*/\n";
+    let main = format!(
+        "<?php\n/*\nPlugin Name: BackWPup Pro\nVersion: {version}\nRequires PHP: 7.4\n*/\n"
+    );
+    let main = main.as_str();
     let repo = scratch.join("repo");
     commit_all(
         &repo,
@@ -394,15 +404,20 @@ fn foreign_backwpup() -> Option<Scene> {
     let token = ["config", "set", "token", &format!("ghp_{}", "x".repeat(36))];
     assert_exit(&scene.run("config", &token, Stderr::Open), 0);
 
-    let zip = octal(&zip_of("backwpup-pro", &[("backwpup.php", main)]));
+    let edition = "<?php const WC_API_URL = 'https://backwpup.com/';\n";
+    let files = [
+        // The fake WP-CLI expects this name of a plugin's main file
+        ("backwpup-pro.php", main),
+        ("inc/Pro/License/License.php", edition),
+    ];
+    let zip = octal(&zip_of("backwpup-pro", &files));
     let gulp = format!(
-        "case \"$*\" in *'gulp pro '*) printf '{zip}' >backwpup-pro-en-1.2.3-abcd1234.zip ;; esac"
+        "case \"$*\" in *'gulp pro '*) printf '{zip}' >backwpup-pro-en-{version}-abcd1234.zip ;; esac"
     );
     for (tool, script) in [("composer", "exit 0"), ("npm", "exit 0"), ("npx", &gulp)] {
         rocket::add_tool(sandbox, tool, script);
     }
     FakeEngine::install(&scratch.join("bin"), "docker").builds();
-    Some(scene)
 }
 
 /// Make a repository at `repo` whose branch `develop` has one commit with

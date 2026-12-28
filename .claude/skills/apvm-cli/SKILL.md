@@ -142,8 +142,8 @@ Build a plugin from a git reference. This is the primary command.
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
 | `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Also in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
 | `--no-license`      | Leave the [default license](#wp-rocket-with-its-license---license) out of the zip, if one is set. Every plugin, `--warm-cache` too; **conflicts with `--license`**. Also in `apvm wp install`. |
-| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Not in `apvm wp install` yet. See [below](#in-a-container---container). |
-| `--no-container`    | Build on this system though `container` is `true` in config. **Conflicts with `--container`.** |
+| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Also in `apvm wp install`. See [below](#in-a-container---container). |
+| `--no-container`    | Build on this system though `container` is `true` in config. **Conflicts with `--container`.** Also in `apvm wp install`. |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
@@ -203,14 +203,19 @@ plugin's lowest one, and when build tools are missing.
 - `backwpup` needs three private libraries: apvm fetches them with its GitHub token (also for
   `--repo`), which stays outside. No token, or one that cannot read them: `backwpup needs the private
   repository wp-media/…, which apvm's GitHub token cannot read: use a token that can`
-  (`build_failed`). Also `build_failed`: no usable `composer.lock` (`backwpup needs its composer.lock
-  for a build in a container, …`), or one that does not name GitHub's archive of a library
-  (`backwpup's composer.lock does not name GitHub's archive of inpsyde/…`): update that library with a
-  Composer that has a GitHub token. Not possible before version 4.1.1 (other private libraries). **On
-  the system** Composer needs a GitHub token of its own for them (`composer config --global
-  github-oauth.github.com <TOKEN>`); `--container` is the way without it. Untrusted code gets them too: the question adds `It also gets the 3 private
+  (`build_failed`). Untrusted code gets them too: the question adds `It also gets the 3 private
   libraries backwpup needs, with their history, and could send them out.`, and the build warns `⚠ This
   code gets the 3 private libraries …` (`--json`: a `build` notice).
+- `build_failed` too without a usable `composer.lock` (`backwpup needs its composer.lock for a build
+  in a container, …`), or one that does not name GitHub's archive of a library (`backwpup's
+  composer.lock does not name GitHub's archive of inpsyde/…`): update that library with a Composer that
+  has a GitHub token. Versions before 4.1.1 need other private libraries: not in a container.
+- **On the system** Composer needs a GitHub token of its own for them (`composer config --global
+  github-oauth.github.com <TOKEN>`), as apvm does not hand its own to it; `--container` is the way
+  without it.
+- `apvm wp install <PLUGIN> <GIT_REF>` takes both options and the config the same way
+  ([details](references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds)): a build that
+  is not possible in a container touches no site.
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
@@ -644,7 +649,7 @@ their source (`(default)` / `(from config file)`).
 | `token`     | string  | _(not set)_      | GitHub PAT. Sanitized; known prefixes accepted (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes warn but are saved; a token that cannot be sent (inner line break, control or non-ASCII character) is refused. |
 | `cache-dir` | path    | `~/.apvm/cache`  | Absolute path, `~` expanded. Overridden by `APVM_CACHE_DIR`.                                |
 | `cache`     | bool    | `true`           | Master switch. `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive). Anything else rejected. |
-| `container` | bool    | `false`          | `true`: `apvm build` runs [in a container](#in-a-container---container) unless `--no-container`. Values as `cache`. |
+| `container` | bool    | `false`          | `true`: `apvm build` and `apvm wp install` build [in a container](#in-a-container---container) unless `--no-container`. Values as `cache`. |
 | `container-engine` | `docker`/`podman` | _(not set)_ | The only engine to use, for builds and `apvm container`. Not set: Docker, or Podman if Docker cannot be used. Anything else rejected. |
 
 #### Token sanitization on display
@@ -1132,8 +1137,8 @@ identity (see the probe under `apvm site`). Full reference:
   limit the build only, not the sites; an `advice:` line names the one to
   raise; the run log's `build:` line has one that is not the default, e.g.
   ` build-step-timeout 90 min`), nothing changed (missing
-  branch/tag/commit, unknown release, unreadable config:
-  `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
+  branch/tag/commit, unknown release, unreadable config, which is warned
+  about before the plan: `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
   starts (stdin and stderr terminals; stderr with `--json`), before any
   site is locked; `--trust-fork` builds it unasked; `-y` never approves
   it; declined / no terminal / moved since the yes: `not_approved`,
@@ -1247,6 +1252,7 @@ apvm wp install -g qa backwpup 123 --variants pro-en --build-step-timeout 7200 -
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket --uncommitted   # local clone
 apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repo
 apvm wp install -s shop wp-rocket pr:12 --license reseller --activate   # with a stored license
+apvm wp install -s shop wp-rocket pr:12 --container                 # built in a container, then installed
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files
 apvm wp ownership -g qa --project backwpup      # report only

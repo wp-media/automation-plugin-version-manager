@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use apvm_config::{ConfigFile, ConfigKey};
 use apvm_core::Config;
 use apvm_core::build::plugins::{BackWPupBuilder, ImagifyBuilder};
 
@@ -501,7 +502,7 @@ fn a_plugin_without_variants_refuses_none() {
 
 /// Run `git <args>` in `dir`, whatever repository and settings this process
 /// was given.
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let settings = [
         "user.name=T",
         "user.email=t@example.test",
@@ -538,6 +539,17 @@ fn untrusted(dir: &Path) -> (BuildArgs, Apvm) {
 /// without `--verbose` and its question answered `answer`: what it printed
 /// and what was asked.
 async fn run_untrusted(answer: Option<bool>, verbose: bool) -> (Recorder, Vec<String>) {
+    run_untrusted_with(answer, verbose, &ContainerSettings::default(), || false).await
+}
+
+/// [`run_untrusted`] with these `containers` settings, `is_inside` telling
+/// whether apvm runs in a container.
+async fn run_untrusted_with(
+    answer: Option<bool>,
+    verbose: bool,
+    containers: &ContainerSettings,
+    is_inside: fn() -> bool,
+) -> (Recorder, Vec<String>) {
     let dir = TempDir::new().expect("temp dir");
     let (args, apvm) = untrusted(dir.path());
     let mut questions = Vec::new();
@@ -558,7 +570,8 @@ async fn run_untrusted(answer: Option<bool>, verbose: bool) -> (Recorder, Vec<St
     let licenses = dir.path().join("no-licenses.json");
     let setup = BuildSetup {
         licenses: &licenses,
-        containers: &ContainerSettings::default(),
+        containers,
+        is_inside,
     };
     let answered = reply(&args, &apvm, setup, verbose, false, &mut ask, &mut console).await;
     finish(answered, &mut console).expect_err("nothing is built");
@@ -587,6 +600,27 @@ async fn code_that_is_not_approved_is_an_error_with_its_reference() {
         assert_eq!(ran.notice_kinds(), ["variants_ignored", "reference"]);
         assert_eq!(questions.len(), 1);
     }
+}
+
+/// The `container_not_nested` sample of `apvm build`: a run of the program
+/// cannot give one, as no test starts it in a container.
+#[tokio::test]
+async fn a_build_beside_apvm_in_a_container_is_told_once_in_the_document() {
+    let mut file = ConfigFile::default();
+    file.set(ConfigKey::Container, "true".into());
+    let containers = ContainerSettings::of(&file);
+    let note = json!({"kind": "container_not_nested",
+                      "message": "apvm runs in a container itself, so it builds here"});
+    for verbose in [false, true] {
+        let (ran, _) = run_untrusted_with(Some(true), verbose, &containers, || true).await;
+        let document = ran.document();
+        let notices = document["notices"].as_array().expect("notices");
+        let told = notices.iter().filter(|notice| **notice == note).count();
+        assert_eq!(told, 1, "{document}");
+    }
+    let (ran, _) =
+        run_untrusted_with(Some(true), false, &ContainerSettings::default(), || true).await;
+    assert_eq!(ran.notice_kinds(), ["variants_ignored", "reference"]);
 }
 
 #[tokio::test]
@@ -632,6 +666,7 @@ async fn the_text_output_has_the_reference_once() {
         let setup = BuildSetup {
             licenses: &licenses,
             containers: &ContainerSettings::default(),
+            is_inside: || false,
         };
         let ran = args.run(&apvm, setup, &view, &mut yes).await;
         assert!(matches!(ran, Err(BuildFailure::Core(_))), "refused");

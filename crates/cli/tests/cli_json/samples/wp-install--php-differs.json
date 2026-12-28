@@ -196,7 +196,8 @@
       "uncommitted": false
     },
     "from_repo": null,
-    "license": null
+    "license": null,
+    "container": "no"
   },
   "build": {
     "plugin": "imagify",
