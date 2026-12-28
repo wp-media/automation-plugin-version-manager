@@ -180,102 +180,159 @@ fn code_of_others_is_asked_about_before_the_clone_and_before_any_engine() {
     });
 }
 
-#[test]
-fn approved_code_of_others_is_built_each_time_and_never_cached() {
-    let name = "approved_code_of_others_is_built_each_time_and_never_cached";
-    test(name, async |stage: &mut Stage| {
-        let podman = ContainerOrigin {
-            php: Some(Php::V8_1),
-            engine: Some(Kind::Podman),
-        };
-        for from in EVERY {
-            let Asked { request, commit } = from.asked(stage, "jay");
-            for approval in approvals(&commit) {
-                let request = in_podman(request.clone()).fork_approval(approval);
-                let built = stage.build(request).await;
-                assert_eq!(built.commit, commit);
-                assert_eq!(origins(&built), both(Built), "{from:?}");
-                assert_eq!(built.container, Some(podman));
-                assert_eq!(stage.cached(), [""; 0], "{from:?}");
-            }
-        }
-        // The same commit, trusted, gets nothing of those builds
-        let Asked { request, commit } = From::Fork.asked(stage, "test");
-        let built = stage.build(in_podman(request)).await;
+/// Check that approved code of others is built each time and never cached, in a
+/// Podman whose user added nothing.
+async fn assert_never_cached(stage: &mut Stage, from: From) {
+    let podman = ContainerOrigin {
+        php: Some(Php::V8_1),
+        engine: Some(Kind::Podman),
+    };
+    let Asked { request, commit } = from.asked(stage, "jay");
+    for approval in approvals(&commit) {
+        let request = in_podman(request.clone()).fork_approval(approval);
+        let built = stage.build(request).await;
         assert_eq!(built.commit, commit);
         assert_eq!(origins(&built), both(Built));
-        assert_eq!(stage.cached(), [IN_CONTAINER]);
+        assert_eq!(built.container, Some(podman));
+        assert_eq!(stage.cached(), [""; 0]);
+    }
+}
+
+#[test]
+fn an_approved_fork_is_built_each_time_and_never_cached() {
+    let name = "an_approved_fork_is_built_each_time_and_never_cached";
+    test(name, async |stage: &mut Stage| {
+        assert_never_cached(stage, From::Fork).await;
     });
 }
 
 #[test]
-fn code_of_others_gets_into_no_container_with_something_of_this_machine() {
-    let name = "code_of_others_gets_into_no_container_with_something_of_this_machine";
+fn an_approved_local_repository_is_built_each_time_and_never_cached() {
+    let name = "an_approved_local_repository_is_built_each_time_and_never_cached";
     test(name, async |stage: &mut Stage| {
-        add_mounts(stage);
-        for from in EVERY {
-            let Asked { request, commit } = from.asked(stage, "jay");
-            for approval in approvals(&commit) {
-                let calls_before = stage.docker.calls().len();
-                let request = in_podman(request.clone()).fork_approval(approval);
-                let refused = stage.run(request, false).await.unwrap_err();
+        assert_never_cached(stage, From::LocalRepo).await;
+    });
+}
 
-                assert_eq!(
-                    refused.to_string(),
-                    "podman gives every container something of this machine: /mine, /dev/fuse. A \
-                     build of code of others does not start with that: take it out of 'volumes', \
-                     'mounts' and 'devices' in containers.conf, or out of mounts.conf, and try \
-                     again"
-                );
-                assert_eq!(error_code(&refused), "container_failed");
-                let Error::Container { error, untrusted } = refused else {
-                    panic!("{from:?}: not about the container: {refused:?}");
-                };
-                assert!(matches!(*error, Failure::HostMounts { .. }));
-                assert!(untrusted, "{from:?}");
+#[test]
+fn an_approved_other_repository_is_built_each_time_and_never_cached() {
+    let name = "an_approved_other_repository_is_built_each_time_and_never_cached";
+    test(name, async |stage: &mut Stage| {
+        assert_never_cached(stage, From::OtherRepo).await;
+    });
+}
 
-                // One container, asked for its mounts, with nothing put in, and
-                // told to end
-                let calls = stage.docker.calls();
-                let calls = calls.iter().enumerate().skip(calls_before);
-                let (mut runs, mut execs) = (0, 0);
-                for (n, call) in calls {
-                    match call[0].as_str() {
-                        "run" => {
-                            runs += 1;
-                            let ended = format!("calls/{}/ended", n + 1);
-                            assert!(stage.docker_dir.join(ended).exists(), "it runs on");
-                        }
-                        "exec" => {
-                            execs += 1;
-                            assert!(call.iter().any(|arg| arg.contains("mountinfo")), "{call:?}");
-                        }
-                        _ => {}
-                    }
-                }
-                assert_eq!((runs, execs), (1, 1), "{from:?}");
-                assert!(!stage.docker_dir.join("work").exists(), "{from:?}");
-                assert_eq!(stage.told("start Build"), [""; 0], "{from:?}");
-                assert_nothing_made(stage);
-            }
+#[test]
+fn a_trusted_build_gets_nothing_of_an_untrusted_one_of_its_commit() {
+    let name = "a_trusted_build_gets_nothing_of_an_untrusted_one_of_its_commit";
+    test(name, async |stage: &mut Stage| {
+        for (owner, cached) in [("jay", &[][..]), ("test", &[IN_CONTAINER][..])] {
+            // The same commit each time
+            let Asked { request, commit } = From::Fork.asked(stage, owner);
+            let approval = match owner {
+                "jay" => ForkApproval::Any,
+                _ => ForkApproval::Deny,
+            };
+            let request = in_podman(request).fork_approval(approval);
+            let built = stage.build(request).await;
+            assert_eq!(built.commit, commit);
+            assert_eq!(origins(&built), both(Built), "{owner}");
+            assert_eq!(stage.cached(), cached, "{owner}");
         }
     });
 }
 
-#[test]
-fn trusted_code_is_built_beside_what_the_user_adds_to_containers() {
-    let name = "trusted_code_is_built_beside_what_the_user_adds_to_containers";
-    test(name, async |stage: &mut Stage| {
-        add_mounts(stage);
+/// Check that approved code of others does not get into a container to which
+/// the user's settings add something, and that this container ends.
+async fn assert_kept_out(stage: &mut Stage, from: From) {
+    add_mounts(stage);
+    let Asked { request, commit } = from.asked(stage, "jay");
+    for approval in approvals(&commit) {
+        let calls_before = stage.docker.calls().len();
+        let request = in_podman(request.clone()).fork_approval(approval);
+        let refused = stage.run(request, false).await.unwrap_err();
+
         assert_eq!(
-            origins(&stage.build(in_podman(on_system())).await),
-            both(Built)
+            refused.to_string(),
+            "podman gives every container something of this machine: /mine, /dev/fuse. A build \
+             of code of others does not start with that: take it out of 'volumes', 'mounts' and \
+             'devices' in containers.conf, or out of mounts.conf, and try again"
         );
-        for from in EVERY {
-            let Asked { request, commit } = from.asked(stage, "test");
-            let built = stage.build(in_podman(request)).await;
-            assert_eq!(built.commit, commit);
-            assert_eq!(origins(&built), both(Built), "{from:?}");
+        assert_eq!(error_code(&refused), "container_failed");
+        let Error::Container { error, untrusted } = refused else {
+            panic!("not about the container: {refused:?}");
+        };
+        assert!(matches!(*error, Failure::HostMounts { .. }));
+        assert!(untrusted);
+
+        // One container, asked for its mounts, with nothing put in, and ended
+        let calls = stage.docker.calls();
+        let of = |name: &str| {
+            let calls = calls.iter().enumerate().skip(calls_before);
+            calls
+                .filter(|(_, call)| call[0] == name)
+                .collect::<Vec<_>>()
+        };
+        let (runs, execs) = (of("run"), of("exec"));
+        assert_eq!((runs.len(), execs.len()), (1, 1));
+        let ended = format!("calls/{}/ended", runs[0].0 + 1);
+        assert!(stage.docker_dir.join(ended).exists(), "it runs on");
+        let asks = execs[0].1.iter().any(|arg| arg.contains("mountinfo"));
+        assert!(asks, "{:?}", execs[0].1);
+        assert!(!stage.docker_dir.join("work").exists());
+        assert_eq!(stage.told("start Build"), [""; 0]);
+        assert_nothing_made(stage);
+    }
+}
+
+#[test]
+fn a_fork_gets_into_no_container_with_something_of_this_machine() {
+    let name = "a_fork_gets_into_no_container_with_something_of_this_machine";
+    test(name, async |stage: &mut Stage| {
+        assert_kept_out(stage, From::Fork).await;
+    });
+}
+
+#[test]
+fn a_local_repository_of_others_gets_into_no_such_container() {
+    let name = "a_local_repository_of_others_gets_into_no_such_container";
+    test(name, async |stage: &mut Stage| {
+        assert_kept_out(stage, From::LocalRepo).await;
+    });
+}
+
+#[test]
+fn another_owners_repository_gets_into_no_such_container() {
+    let name = "another_owners_repository_gets_into_no_such_container";
+    test(name, async |stage: &mut Stage| {
+        assert_kept_out(stage, From::OtherRepo).await;
+    });
+}
+
+/// Check that a trusted `request` is built beside what the user's settings add.
+async fn assert_built_beside(stage: &mut Stage, request: BuildRequest) {
+    add_mounts(stage);
+    let built = stage.build(in_podman(request)).await;
+    assert_eq!(origins(&built), both(Built));
+}
+
+#[test]
+fn the_projects_own_code_is_built_beside_what_the_user_adds() {
+    let name = "the_projects_own_code_is_built_beside_what_the_user_adds";
+    test(name, async |stage: &mut Stage| {
+        assert_built_beside(stage, on_system()).await;
+        let asked = From::Fork.asked(stage, "test");
+        assert_built_beside(stage, asked.request).await;
+    });
+}
+
+#[test]
+fn its_owners_other_repositories_are_built_beside_it_too() {
+    let name = "its_owners_other_repositories_are_built_beside_it_too";
+    test(name, async |stage: &mut Stage| {
+        for from in [From::LocalRepo, From::OtherRepo] {
+            let asked = from.asked(stage, "test");
+            assert_built_beside(stage, asked.request).await;
         }
     });
 }
