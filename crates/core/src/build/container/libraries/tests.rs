@@ -90,3 +90,19 @@ fn a_file_that_cannot_be_written_is_named() {
     let error = write(&file, "").unwrap_err().to_string();
     assert!(error.contains("Failed to write"), "{error}");
 }
+
+/// The workspace of an ordinary build can be read by all users of a system.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_owner_can_read_them() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = TempDir::new().unwrap();
+    let everybody = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(workspace.path(), everybody).unwrap();
+    let folder = prepare(&[], &[], "p", false, None, workspace.path()).await;
+    let folder = folder.unwrap();
+    assert_eq!(folder.path().parent(), Some(workspace.path()));
+    let mode = folder.path().metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}

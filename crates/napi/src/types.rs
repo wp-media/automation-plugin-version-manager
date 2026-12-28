@@ -1018,9 +1018,10 @@ pub struct BuildOptions<'a> {
     pub timeout_ms: Option<Either<f64, Null>>,
 
     /// The longest time for each step (each lookup, the clone, the checkout,
-    /// each tool install or build command, the downloads of a release), in
-    /// **milliseconds**, with the range of `timeoutMs`. Defaults to 1800000
-    /// (30 min). A step that reaches it rejects with `BuildTimedOut`
+    /// each tool install or build command, the downloads of a release; in a
+    /// container also fetching the private libraries, making the image, and
+    /// copying in and out), in **milliseconds**, with the range of `timeoutMs`.
+    /// Defaults to 1800000 (30 min). A step that reaches it rejects with `BuildTimedOut`
     /// (`err.timeoutMs`, `err.step`: its name). `timeoutMs` still ends the
     /// whole build: raise both for a step that needs longer. `null` is the
     /// default.
@@ -1033,14 +1034,15 @@ pub struct BuildOptions<'a> {
     ///
     /// Use it for code of others, when this system's PHP is not the lowest the
     /// plugin supports, and on Windows, where `imagify` is built no other way
-    /// and the others are packaged in a way of their own.
+    /// and `wp-rocket` is packaged in a way of its own.
     ///
     /// - **What it protects:** the scripts cannot read this machine's files,
     ///   environment and keys, nor apvm's token, licenses and cache. Nothing of
     ///   this machine is mounted, and only the sources of the built commit go
-    ///   in.
+    ///   in, for `backwpup` also its three private libraries.
     /// - **What it does not:** they reach the internet, your network and
-    ///   services on this machine, and can send the sources away. The zip holds
+    ///   services on this machine (on macOS and Windows count on those that
+    ///   listen only on `127.0.0.1` too), and can send the sources away. The zip holds
     ///   what they made. So code of others still needs `approvedForkCommit` or
     ///   `trustFork`.
     /// - **PHP:** always the lowest the plugin supports, from its main file at

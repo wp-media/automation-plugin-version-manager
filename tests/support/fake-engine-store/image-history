@@ -1,0 +1,5 @@
+# Four steps for an image with PHP, one more for what was built on it
+row=$(awk -F'|' -v it="$5" '$1 == it || $4 == it { print; exit }' "$state/images")
+[ -n "$row" ] || fail "No such image: $5" 1
+for step in 1 2 3 4; do echo "apvm-step <missing>"; done
+case $row in *'|built|'*) echo "apvm-step <missing>" ;; esac

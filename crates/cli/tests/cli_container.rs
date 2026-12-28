@@ -152,6 +152,30 @@ fn a_podman_on_another_machine_is_named_without_its_user() {
     }
 }
 
+/// As a Podman 4 whose environment names an address and a connection.
+#[test]
+fn a_podman_at_an_unknown_address_is_told_to_be_remote() {
+    let sandbox = Sandbox::new();
+    let podman = engine_with_images(&sandbox, "podman");
+    make_remote(&podman);
+    podman.answer("--version", "echo 'podman version 4.9.3'");
+    let path = path(&sandbox);
+    let environment = [
+        ("PATH", OsStr::new(&path)),
+        ("CONTAINER_CONNECTION", OsStr::new("build")),
+    ];
+    let out = sandbox.run_with_env(&["container"], &environment);
+    let unknown = "\n  Address: unknown, it may be another machine's\n";
+    assert!(stdout(&out).contains(unknown), "{}", stdout(&out));
+    let out = sandbox.run_with_env(&["container", "--json"], &environment);
+    let document: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("a document");
+    let told = &document["container"];
+    assert_eq!(
+        (&told["address"], &told["remote"]),
+        (&serde_json::Value::Null, &true.into())
+    );
+}
+
 #[test]
 fn a_volume_that_the_engine_does_not_remove_is_told_with_its_words() {
     let sandbox = Sandbox::new();
@@ -204,6 +228,35 @@ fn podman_is_used_when_docker_does_not_answer_and_both_are_named() {
     );
     assert_eq!(podman.images(), ["nginx:1"]);
     assert_eq!(docker.images().len(), 6);
+}
+
+#[test]
+fn why_docker_cannot_be_used_is_told_unless_podman_was_chosen() {
+    let sandbox = Sandbox::new();
+    engine(&sandbox, "podman");
+    let docker = engine(&sandbox, "docker");
+    docker.answer("ps", "echo stopped >&2; exit 1");
+    let why = "does not look into docker\n    docker is installed but does not answer: stopped\n    \
+               Start it (";
+    for args in [&["container"][..], &["container", "clean", "--dry-run"]] {
+        let text = told(&sandbox, args);
+        assert!(text.contains(why), "{text}");
+    }
+
+    let choice = ["config", "set", "container-engine", "podman"];
+    assert_exit(&run(&sandbox, &choice), 0);
+    let asked = docker.calls().len();
+    let note = "  Note: docker is installed too; apvm uses podman, and does not look into docker\n";
+    let text = told(&sandbox, &["container"]);
+    assert!(text.contains(note) && !text.contains("stopped"), "{text}");
+    let text = told(&sandbox, &["container", "--json"]);
+    let document: serde_json::Value = serde_json::from_str(&text).expect("a document");
+    assert_eq!(document["container"]["other_engine"], "docker");
+    assert_eq!(
+        document["container"]["other_problem"],
+        serde_json::Value::Null
+    );
+    assert_eq!(docker.calls().len(), asked);
 }
 
 #[test]

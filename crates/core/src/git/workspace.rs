@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use tempfile::Builder;
 use tokio::sync::OnceCell;
 
-use crate::build::fs::{create_output_dir, create_private, naming};
+use crate::build::fs::{create_output_dir, create_private, naming, private_temp_dir};
 use crate::error::{Error, Result};
 
 use super::repository::Repository;
@@ -24,6 +24,7 @@ const FALLBACK_REPO_NAME: &str = "repo";
 ///
 /// Uses a temporary directory that is automatically cleaned up when dropped.
 /// This ensures no leftover files even if the build fails or panics.
+/// On Unix only its owner can enter it (`0700`): the sources may be private.
 ///
 /// # Lifecycle
 ///
@@ -142,7 +143,8 @@ impl BuildWorkspace {
 
     /// Create the temp directory `{namespace}-XXXXXX` and the workspace
     /// around it (the shared tail of [`new`](Self::new) and
-    /// [`with_repo_name`](Self::with_repo_name)).
+    /// [`with_repo_name`](Self::with_repo_name)), made for its owner only, so
+    /// there is no moment at which another user can enter it.
     ///
     /// # Errors
     ///
@@ -153,10 +155,7 @@ impl BuildWorkspace {
         repo_name: String,
         github_token: Option<&str>,
     ) -> Result<Self> {
-        let temp_dir = Builder::new()
-            .prefix(&format!("{namespace}-"))
-            .tempdir()
-            .map_err(Error::Io)?;
+        let temp_dir = private_temp_dir(&format!("{namespace}-")).map_err(Error::Io)?;
 
         tracing::debug!("Created build workspace: {}", temp_dir.path().display());
 
@@ -180,15 +179,13 @@ impl BuildWorkspace {
     }
 
     /// Restrict the temp directory to its owner (`0700` on Unix; a no-op
-    /// elsewhere), so other local users can't read the build tree. Local
-    /// builds call it before cloning, as the tree may hold uncommitted work.
-    ///
-    /// Needed: `tempfile` creates directories with the default mode
-    /// (`0777` minus the umask, e.g. `0755`), not `0700`.
+    /// elsewhere), so other local users can't read the build tree. A
+    /// workspace is made that way.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when the permissions cannot be changed.
+    #[deprecated(since = "3.10.0", note = "every workspace is made for its owner only")]
     pub fn restrict_to_owner(&self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -1025,13 +1022,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn only_the_owner_can_enter_a_workspace() {
+        use crate::build::fs::testutil::mode_of;
+        let named_by_url = BuildWorkspace::new("t", "https://github.com/o/r.git", None).unwrap();
+        let named = BuildWorkspace::with_repo_name("t", "/src", "r", None).unwrap();
+
+        assert_eq!(mode_of(named_by_url.path()), 0o700);
+        assert_eq!(mode_of(named.path()), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(deprecated)]
     fn restrict_to_owner_makes_the_temp_dir_private() {
+        use crate::build::fs::testutil::mode_of;
         use std::os::unix::fs::PermissionsExt;
         let workspace = BuildWorkspace::with_repo_name("t", "/src", "r", None).unwrap();
+        fs::set_permissions(workspace.path(), fs::Permissions::from_mode(0o755)).unwrap();
 
         workspace.restrict_to_owner().unwrap();
 
-        let mode = fs::metadata(workspace.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(mode_of(workspace.path()), 0o700);
     }
 }

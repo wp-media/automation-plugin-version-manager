@@ -5,7 +5,9 @@
     "engine": "docker",
     "context": null,
     "address": "unix:///var/run/docker.sock",
+    "remote": false,
     "other_engine": "podman",
+    "other_problem": null,
     "images_removed": [
       {
         "tag": "localhost/apvm-build:0123456789ab-base",

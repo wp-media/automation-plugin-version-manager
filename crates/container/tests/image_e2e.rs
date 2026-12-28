@@ -208,6 +208,15 @@ async fn images_are_made_once_and_nothing_else_stays() {
 
     works(&engine, first.name(), "7.4").await;
     works(&engine, second.name(), "8.4").await;
+    // What tells them from an image that somebody built on one of them
+    let base = first.name().replace("-php7.4", "-base");
+    for image in [first.name(), second.name(), &base] {
+        let label = r#"{{index .Config.Labels "dev.apvm.history"}}"#;
+        let label = run(&engine, &["image", "inspect", "--format", label, image]).await;
+        let history = run(&engine, &["image", "history", "-q", image]).await;
+        let steps = history.expect("its history").lines().count().to_string();
+        assert_eq!(label.expect("its label").trim(), steps, "{image}");
+    }
     // The second one's lowest layers are the base's
     let layers = async |image: &str| {
         let format = "{{range .RootFS.Layers}}{{println .}}{{end}}";

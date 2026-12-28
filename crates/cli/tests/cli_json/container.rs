@@ -52,6 +52,10 @@ pub const ROWS: &[Row] = &[
                 ..sample(volume_refused, &[])
             },
             Sample {
+                case: "podman",
+                ..sample(podman, &[])
+            },
+            Sample {
                 case: "nothing",
                 ..sample(empty, &[])
             },
@@ -85,9 +89,9 @@ fn at_work() -> Option<Scene> {
     Some(scene)
 }
 
-/// A Podman without anything of apvm's, beside a Docker that fails.
+/// A Podman without anything of apvm's, beside a Docker that is stopped.
 fn podman() -> Option<Scene> {
-    let scene = Scene::bare()?;
+    let scene = not_running()?;
     engine(scene.sandbox(), "podman");
     Some(scene)
 }

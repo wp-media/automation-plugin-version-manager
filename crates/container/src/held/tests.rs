@@ -552,3 +552,13 @@ fn only_a_name_apvm_gives_tells_a_purpose() {
         assert_eq!(purpose_of(name), None, "{name}");
     }
 }
+
+#[test]
+fn reading_takes_little_of_the_stack() {
+    let mut printed = Printed::new(None, None, "ready");
+    let size = std::mem::size_of_val(&printed.read());
+    assert!(
+        size < PIECE,
+        "every future above it carries its {size} bytes"
+    );
+}

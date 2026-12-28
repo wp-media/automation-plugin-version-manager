@@ -42,6 +42,7 @@ fn search(folder: &Path) -> Search<'static> {
     Search {
         path: Some(folder.into()),
         podman_address: None,
+        podman_connection: None,
         credentials: &["GITHUB_TOKEN"],
         presence_limit: PATIENT,
     }
@@ -96,6 +97,29 @@ fn podman_is_taken_when_docker_is_down_or_missing() {
     // One that does not answer is not asked who it is
     assert_eq!(docker.calls(), DOCKERS_CALLS[..3]);
     assert_eq!(presence(&folder, None), Presence::Usable(PODMAN));
+}
+
+#[test]
+fn podman_knows_why_docker_was_not_taken_and_only_if_it_was_asked() {
+    let folder = folder();
+    let passed_over = |wanted| {
+        let engine = find(&folder, wanted).expect("an engine");
+        engine.passed_over().cloned()
+    };
+    FakeEngine::install(folder.path(), "podman");
+    assert_eq!(passed_over(None), None);
+
+    let docker = FakeEngine::install(folder.path(), "docker");
+    assert_eq!(passed_over(None), None, "Docker itself");
+    docker.answer("version", PODMAN_SERVICE);
+    assert_eq!(passed_over(None), Some(at_podman()));
+    docker.answer("ps", REFUSED);
+    let error = passed_over(None).expect("a reason");
+    assert_eq!(
+        (error.reason(), error.engine()),
+        ("noPermission", Some(DOCKER))
+    );
+    assert_eq!(passed_over(Some(PODMAN)), None);
 }
 
 #[test]
@@ -241,7 +265,9 @@ fn a_context_that_cannot_be_read_is_left_to_the_next_question() {
 #[test]
 fn podmans_address_comes_from_the_environment() {
     let folder = folder();
-    FakeEngine::install(folder.path(), "podman");
+    let podman = FakeEngine::install(folder.path(), "podman");
+    // As any with an address is
+    podman.work_remotely();
     let search = Search {
         podman_address: Some("ssh://qa@example.test/run/podman.sock".into()),
         ..search(folder.path())
@@ -734,73 +760,124 @@ fn the_environment_of_an_engine_has_no_credentials() {
     }
 }
 
-/// Podman with two connections, the first one the default.
+/// Podman with two connections, the second one the default.
 const CONNECTED: &str = "echo 'some wrapper'
     echo 'apvm-connection false ssh://core@10.0.0.7:22/run/podman.sock other'
     echo 'apvm-connection true ssh://qa:pw@example.test:22/run/podman.sock my machine'";
 
-/// The address of a Podman after [`Engine::locate`], and the number of
-/// questions that took.
+/// Podman 5 with connections of which none is the default.
+const NO_DEFAULT: &str = "echo 'apvm-connection false ssh://h/run/podman.sock other'";
+
+/// The answer to [`REMOTE`] of a remote Podman.
+const OWN_SOCKET: &str = "echo 'apvm-remote true unix:///run/podman.sock'";
+
+/// A Podman that was found, in an environment that names `address` and
+/// `connection` for it, and the questions about where it is.
 ///
 /// # Arguments
 ///
-/// * `remote` - Its answer to [`REMOTE`]
+/// * `version` - Its version
 /// * `connections` - Its answer to [`CONNECTIONS`]
-/// * `known` - The address the environment gives
-/// * `connection` - The connection the environment names
-async fn located(
-    remote: &str,
+fn located(
+    version: &str,
     connections: &str,
-    known: Option<&str>,
+    address: Option<&str>,
     connection: Option<&str>,
-) -> (Option<String>, usize) {
+) -> (Engine, Vec<String>) {
     let folder = folder();
     let fake = FakeEngine::install(folder.path(), "podman");
-    fake.answer("info", remote);
+    fake.work_remotely();
+    fake.answer("--version", &format!("echo 'podman version {version}'"));
+    fake.answer("info", OWN_SOCKET);
     fake.answer("system-connection", connections);
-    let mut engine = Engine::new(folder.path().join("podman"), PODMAN, Vec::new());
-    engine.address = known.map(Shown::line);
-    engine.locate(connection).await;
-    let address = engine.address().map(ToString::to_string);
-    (address, fake.calls().len())
+    let search = Search {
+        podman_address: address.map(String::from),
+        podman_connection: connection.map(String::from),
+        ..search(folder.path())
+    };
+    let engine = runtime().block_on(search.find(None)).expect("an engine");
+    let calls = fake.calls().into_iter().skip(3);
+    (engine, calls.map(|call| call[0].clone()).collect())
 }
 
+/// In Podman's own order, which 4.4 and 4.9 do not share: rather no address than
+/// a wrong one.
 #[test]
-fn a_remote_podman_is_told_with_the_address_of_its_connection() {
-    must_end(|| {
-        runtime().block_on(async {
-            let remote = "echo 'apvm-remote true unix:///run/podman.sock'";
-            let local = "echo 'apvm-remote false /run/user/1/podman.sock'";
-            let default = "ssh://[REDACTED]@example.test:22/run/podman.sock";
-            let other = "ssh://[REDACTED]@10.0.0.7:22/run/podman.sock";
-            let own = "unix:///run/podman.sock";
-            let host = "tcp://example.test:8080";
-            for (remote, connections, known, named, address, calls) in [
-                (remote, CONNECTED, None, None, Some(default), 2),
-                (remote, CONNECTED, None, Some(""), Some(default), 2),
-                (remote, CONNECTED, None, Some("other"), Some(other), 2),
-                (
-                    remote,
-                    CONNECTED,
-                    None,
-                    Some("my machine"),
-                    Some(default),
-                    2,
-                ),
-                // Podman takes the connection before the address
-                (remote, CONNECTED, Some(host), Some("other"), Some(other), 2),
-                (remote, CONNECTED, Some(host), None, Some(host), 0),
-                // Without connections, or an old one that does not tell them
-                (remote, "", None, None, Some(own), 2),
-                (remote, "exit 1", None, None, Some(own), 2),
-                (local, CONNECTED, None, None, None, 1),
-                ("exit 1", CONNECTED, None, None, None, 1),
-                ("echo nothing", CONNECTED, None, None, None, 1),
-            ] {
-                let found = located(remote, connections, known, named).await;
-                let expected = (address.map(String::from), calls);
-                assert_eq!(found, expected, "{known:?} {named:?}");
-            }
-        });
-    });
+fn a_remote_podman_is_told_with_the_address_it_works_with() {
+    const LIST: &[&str] = &["system"];
+    let default = Some("ssh://[REDACTED]@example.test:22/run/podman.sock");
+    let other = Some("ssh://[REDACTED]@10.0.0.7:22/run/podman.sock");
+    let own = Some("unix:///run/podman.sock");
+    let host = Some("tcp://example.test:8080");
+    for (version, connections, address, connection, told, calls) in [
+        ("5.4.2", CONNECTED, None, None, default, LIST),
+        ("4.4.4", CONNECTED, None, None, default, LIST),
+        ("5.4.2", CONNECTED, None, Some("other"), other, LIST),
+        ("4.4.4", CONNECTED, None, Some("other"), other, LIST),
+        ("5.4.2", CONNECTED, None, Some("my machine"), default, LIST),
+        ("5.4.2", CONNECTED, host, None, host, &[]),
+        ("5.4.2", CONNECTED, host, Some("other"), other, LIST),
+        ("10.0.0", CONNECTED, host, Some("other"), other, LIST),
+        ("4.9.3", CONNECTED, host, Some("other"), None, &[]),
+        // Its usual socket on this machine
+        ("5.4.2", ":", None, None, own, &["system", "info"]),
+        (
+            "5.4.2",
+            "echo wrapped",
+            None,
+            None,
+            own,
+            &["system", "info"],
+        ),
+        // Not known
+        ("5.4.2", CONNECTED, None, Some("gone"), None, LIST),
+        ("5.4.2", ":", None, Some("gone"), None, LIST),
+        ("5.4.2", NO_DEFAULT, None, None, None, LIST),
+        ("5.4.2", "exit 1", None, None, None, LIST),
+    ] {
+        let (engine, asked) = located(version, connections, address, connection);
+        let case = format!("{version} {address:?} {connection:?} {connections}");
+        assert_eq!(engine.address().map(Shown::as_str), told, "{case}");
+        assert_eq!(asked, calls, "{case}");
+        assert_eq!(engine.is_elsewhere(), told != own, "{case}");
+    }
+}
+
+/// It would look like one of this machine.
+#[test]
+fn a_socket_that_a_remote_podman_does_not_tell_well_is_no_address() {
+    for told in ["false unix:///run/p.sock", "true", "true /run/p.sock", "x"] {
+        assert_eq!(remote_socket(&format!("apvm-remote {told}")), None);
+    }
+}
+
+/// With a wrapper that takes the variable away.
+#[test]
+fn a_podman_that_is_no_remote_one_is_nowhere_else() {
+    let folder = folder();
+    let fake = FakeEngine::install(folder.path(), "podman");
+    let search = Search {
+        podman_address: Some("ssh://qa@example.test/run/podman.sock".into()),
+        podman_connection: Some("other".into()),
+        ..search(folder.path())
+    };
+    let engine = runtime().block_on(search.find(None)).expect("an engine");
+    assert_eq!(engine.address(), None);
+    assert!(!engine.is_elsewhere() && !engine.is_reached_by_ssh());
+    assert_eq!(fake.calls().len(), 3);
+}
+
+/// The connection may be another one than the address, and need it.
+#[test]
+fn the_agent_stays_while_it_is_not_known_where_podman_is() {
+    let ssh = Some("ssh://qa@example.test/run/podman.sock");
+    for (version, connection, needs_agent) in [
+        ("4.9.3", Some("other"), true),
+        ("5.4.2", Some("here"), false),
+        ("5.4.2", None, true),
+    ] {
+        let here = "echo 'apvm-connection false unix:///run/podman.sock here'";
+        let (engine, _) = located(version, here, ssh, connection);
+        assert_eq!(engine.is_reached_by_ssh(), needs_agent, "{version}");
+    }
 }

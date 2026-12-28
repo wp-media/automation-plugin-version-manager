@@ -49,6 +49,7 @@ use super::json::Reply;
 use super::license::{self, Typed};
 use crate::color::{self, Color};
 use crate::status;
+use crate::usual_path;
 
 pub use approval::BuildFailure;
 use container::{BuildContainerArgs, Placed, Recommend};
@@ -517,6 +518,9 @@ pub struct SourceArgs {
     pub git_ref: String,
 
     /// Package version (default: plugin-specific, e.g., 9.99.99 for BackWPup)
+    ///
+    /// Letters, digits, '.', '_', '+' or '-', at most 64. One with '+apvm-' in
+    /// it is refused: that marks what apvm itself keeps in its cache.
     #[arg(id = "pkg_version", short = 'v', long = "ver")]
     pub version: Option<String>,
 
@@ -1037,7 +1041,7 @@ impl BuildArgs {
         if self.warm_cache {
             return PathBuf::new();
         }
-        self.output.canonicalize().unwrap_or_else(|_| {
+        usual_path::canonicalize(&self.output).unwrap_or_else(|_| {
             std::env::current_dir()
                 .map(|cwd| cwd.join(&self.output))
                 .unwrap_or_else(|_| self.output.clone())
@@ -2437,6 +2441,17 @@ mod tests {
         assert!(request.no_cache);
         assert_eq!(request.git_ref, "HEAD");
         assert!(request.output_dir.is_absolute());
+    }
+
+    #[test]
+    fn the_output_has_the_same_form_whether_it_exists_or_not() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let base = usual_path::canonicalize(dir.path()).expect("its real path");
+        let mut args = build_args("HEAD");
+        args.output = base.join("out");
+        assert_eq!(args.absolute_output(), base.join("out"));
+        std::fs::create_dir(&args.output).expect("out");
+        assert_eq!(args.absolute_output(), base.join("out"));
     }
 
     #[test]

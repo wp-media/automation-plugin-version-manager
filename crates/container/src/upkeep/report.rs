@@ -1,7 +1,7 @@
 //! What `status` and `clean` tell.
 
 use crate::shown::Shown;
-use crate::{Kind, Php, Result};
+use crate::{Error, Kind, Php, Result};
 
 /// The engine that was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,9 +12,14 @@ pub struct Used {
     pub context: Option<Shown>,
     /// As [`Engine::address`](crate::Engine::address).
     pub address: Option<Shown>,
+    /// As [`Engine::is_elsewhere`](crate::Engine::is_elsewhere).
+    pub is_elsewhere: bool,
     /// The other engine, if it is installed too. What apvm may have in there
     /// is neither told nor removed.
     pub other: Option<Kind>,
+    /// Why that one cannot be used, if it was asked: only Docker is, when Podman
+    /// is used and the user chose neither.
+    pub other_problem: Option<Error>,
 }
 
 /// What [`status`](super::status) found.
@@ -236,7 +241,9 @@ mod tests {
                 kind: Kind::Docker,
                 context: Some(Shown::line("prod")),
                 address: None,
+                is_elsewhere: false,
                 other: None,
+                other_problem: None,
             },
             images: images.to_vec(),
             containers: Vec::new(),

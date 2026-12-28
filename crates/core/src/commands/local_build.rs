@@ -302,7 +302,7 @@ fn not_head(root: &Path, sha: &str, head: &str) -> Error {
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when the workspace can't be created or restricted;
+/// [`Error::Io`] when the workspace can't be created;
 /// [`Error::Git`] when the clone fails.
 async fn clone(
     repo: &LocalRepo,
@@ -311,7 +311,6 @@ async fn clone(
 ) -> Result<BuildWorkspace> {
     let root = repo.root().to_string_lossy();
     let workspace = BuildWorkspace::with_repo_name(&project.name, &root, &project.repo, None)?;
-    workspace.restrict_to_owner()?;
     reporter.report(&BuildEvent::PhaseStarted {
         phase: BuildPhase::Clone,
         message: format!("Cloning local repository '{}'", printable(&root)),

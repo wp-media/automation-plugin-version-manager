@@ -9,7 +9,11 @@ ROW
     case $format in
         '{{range .RepoTags'*) echo "$tags" | tr , '\n' ;;
         *dev.apvm.container*)
-            case $label in copy) echo "$id [1]" ;; *) echo "$id []" ;; esac ;;
+            case $label in
+                copy) echo "$id 0 0 4 [1]" ;;
+                pulled) echo "$id 0 1 4 []" ;;
+                *) echo "$id 0 0 4 []" ;;
+            esac ;;
         *)
             printf 'id %s\nsize %s\ncreated "2026-12-27T10:20:30.5Z"\n' "$id" "$size"
             case $name in *@sha256:*) echo "digest $name" ;; esac
