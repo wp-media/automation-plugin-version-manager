@@ -155,7 +155,13 @@ Podman the `volumes`, `mounts` and `devices` of `containers.conf` and `mounts.co
 code is refused then; on macOS, Windows and with a remote Podman those files are also in the
 Podman machine or on the server). With a rootless engine it can see your user name in a path. The limits (4 GiB
 of memory, 2 048 processes) are for accidents; there is none for the disk of the
-engine, but a build ends when less than 1 GiB is free.
+engine, but a build ends when less than 1 GiB is free. Some engines cannot set them, such as a rootless
+Podman without control groups (a Podman machine on Windows, a user without a systemd session): the build
+warns and runs without them.
+
+**A Docker in WSL 2, used from Windows** through `DOCKER_HOST=tcp://127.0.0.1:…`, does not work: Windows'
+relay to WSL cuts commands off, and apvm stops with `the connection to the engine ended before the command
+did`. Use an `ssh://` address, or run apvm in WSL. Docker Desktop is not affected.
 
 - **The image** is made on the first build, from pinned images of Alpine and PHP, and told with its
   cost before the first byte. "Once" is per PHP version and until an apvm version changes the image:

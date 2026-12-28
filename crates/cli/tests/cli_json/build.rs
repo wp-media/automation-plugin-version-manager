@@ -96,6 +96,10 @@ pub const ROWS: &[Row] = &[runs(
             ..sample(in_container, IN_CONTAINER)
         },
         Sample {
+            case: "container-without-limits",
+            ..sample(in_podman_without_limits, IN_CONTAINER)
+        },
+        Sample {
             case: "container-from-cache",
             ..sample(cached_in_container, IN_CONTAINER)
         },
@@ -364,6 +368,22 @@ fn in_container() -> Option<Scene> {
     let scene = packaged_by(&script_of(&zip_of("imagify", &[("imagify.php", main)])))?;
     needs_php(&scene, "7.4");
     FakeEngine::install(&scene.sandbox().scratch().join("bin"), "docker").builds();
+    Some(scene)
+}
+
+/// [`in_container`], with a Podman without control groups instead, as in a
+/// Podman machine on WSL 2.
+fn in_podman_without_limits() -> Option<Scene> {
+    let scene = in_container()?;
+    let bin = scene.sandbox().scratch().join("bin");
+    fs::remove_file(bin.join("docker")).expect("the other engine");
+    let podman = FakeEngine::install(&bin, "podman");
+    podman.builds();
+    let refuses =
+        "case \"$*\" in *--pids-limit*) limit=pids ;; *--memory*) limit=memory ;; *) limit= ;; esac
+        [ -z \"$limit\" ] || fail \"crun: controller \\`$limit\\` is not available\" 126
+        case \"$*\" in *keeper*) hold ready ;; *) hold up ;; esac";
+    podman.answer("run", refuses);
     Some(scene)
 }
 

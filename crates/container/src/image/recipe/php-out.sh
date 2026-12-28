@@ -16,3 +16,5 @@ patchelf --set-interpreter "/opt/php/lib/${ld##*/}" --set-rpath /opt/php/lib /op
 patchelf --set-rpath /opt/php/lib /opt/php/ext/sodium.so
 for l in /opt/php/lib/*.so*; do case $l in */ld-musl*|*/libc.musl*) ;; *) patchelf --set-rpath /opt/php/lib "$l";; esac; done
 tar -C /opt -cf - php >&3
+# Its end, for who only sees that the connection ended
+echo 'apvm: done' >&2

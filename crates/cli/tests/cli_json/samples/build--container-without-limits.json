@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "operation": "build",
+  "plugin": "imagify",
+  "reference": {
+    "input": "branch:develop",
+    "kind": "branch",
+    "value": "develop",
+    "description": "branch 'develop'",
+    "fork": null
+  },
+  "commit": "1784bab0bdc576ce8f4013370c0b066f911db958",
+  "commit_short": "1784bab",
+  "branch": "develop",
+  "version": "1.2.3",
+  "version_override": null,
+  "variants": [],
+  "artifacts": [
+    {
+      "variant": null,
+      "filename": "imagify-1.2.3.zip",
+      "path": "<SCRATCH>/out/imagify-1.2.3.zip",
+      "size": 184,
+      "origin": "built"
+    }
+  ],
+  "local": null,
+  "from_repo": null,
+  "license": null,
+  "container": {
+    "php": "7.4",
+    "engine": "podman"
+  },
+  "output_dir": "<SCRATCH>/out",
+  "notices": [
+    {
+      "kind": "container_image",
+      "message": "Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by podman (apvm container clean removes it)"
+    },
+    {
+      "kind": "build",
+      "message": "podman cannot limit memory and processes of a build where it runs its containers (it has no control groups for that). A build step that runs wild can use up all of that machine's."
+    }
+  ]
+}

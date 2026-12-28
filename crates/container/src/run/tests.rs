@@ -241,7 +241,7 @@ fn volumes_that_lost_their_container_are_removed_first() {
         let setup = Setup::docker("");
         setup.fake.answer("volume", "printf '%064d 5\n' 1; exit 1");
         let _container = setup.container().await;
-        assert_eq!(setup.fake.calls().len(), 3, "ps, volume ls, run");
+        assert_eq!(setup.fake.calls().len(), 4, "ps, volume ls, run, info");
     });
 }
 
@@ -361,7 +361,7 @@ fn nothing_is_removed_when_the_engine_does_not_know() {
             let setup = Setup::docker("");
             setup.fake.answer("ps", ps);
             let _container = setup.container().await;
-            assert_eq!(setup.fake.calls().len(), 3, "ps, volume ls, run");
+            assert_eq!(setup.fake.calls().len(), 4, "ps, volume ls, run, info");
         });
     }
 }
@@ -468,14 +468,15 @@ fn the_sources_go_in_through_stdin_after_the_folders_of_the_steps_are_made() {
     test(|| async {
         let setup = Setup::docker("");
         let got = setup.path("got");
-        let take = format!("cat >'{}'", got.display());
+        let take = format!("cat >'{}'; echo unpacked", got.display());
         setup.fake.answer("exec", &take);
         let mut container = setup.container().await;
         let mut tar = file(b"skipped\x10\x11the tar\0");
         tar.seek(std::io::SeekFrom::Start(7)).expect("a position");
         container.put(tar).await.expect("it goes in");
         assert_eq!(std::fs::read(&got).expect("it"), b"\x10\x11the tar\0");
-        let unpack = "umask 022; mkdir -p /work/home /work/tmp && exec tar -xf - -C /work";
+        let unpack = "umask 022; mkdir -p /work/home /work/tmp && tar -xf - -C /work \
+                      && sleep 0.1 && echo unpacked";
         let exec = [
             "exec",
             "--privileged=false",
@@ -509,6 +510,114 @@ fn sources_that_cannot_be_unpacked_are_told() {
         let error = container.put(folder).await.expect_err("no file");
         assert_eq!(error.reason(), "start");
     });
+}
+
+/// Docker's program takes the exit status of a command that still runs for 0.
+#[test]
+fn an_exec_that_ends_well_without_its_last_word_was_cut_off() {
+    for exec in ["cat >/dev/null", "cat >/dev/null; echo unpack"] {
+        test(move || async move {
+            let setup = Setup::docker(exec);
+            let mut container = setup.container().await;
+            let error = container.put(file(b"x")).await.expect_err("cut off");
+            let start = "the container could not be started: the sources could not be copied in: ";
+            assert_eq!(error.to_string(), format!("{start}{CUT_OFF}"));
+        });
+    }
+}
+
+/// The limits among the options of each `run`.
+fn limits_asked_for(setup: &Setup) -> Vec<String> {
+    let calls = setup.fake.calls().into_iter();
+    let limits = |run: Vec<String>| {
+        let options = ["--pids-limit", "--memory", "--memory-swap"];
+        let asked = run
+            .into_iter()
+            .filter(|arg| options.contains(&arg.as_str()));
+        asked.collect::<Vec<_>>().join(" ")
+    };
+    calls.filter(|call| call[0] == "run").map(limits).collect()
+}
+
+/// A rootless Podman on WSL 2 refuses what it cannot limit, one at a time.
+#[test]
+fn only_a_limit_the_engine_refuses_is_left_out() {
+    const NO_MEMORY: &str =
+        "echo 'Error: crun: open `memory.max` for writing: No such file' >&2; exit 126";
+    const NO_PIDS: &str = "echo 'crun: controller `pids` is not available under /x' >&2; exit 126";
+    const ALL: &str = "--pids-limit --memory --memory-swap";
+    const MAX: &str = "limit memory.max max\nlimit pids.max max";
+    for (refusals, seen, left, asked) in [
+        (
+            &[NO_MEMORY, NO_PIDS][..],
+            MAX,
+            "memory and processes",
+            &[ALL, "--pids-limit", ""][..],
+        ),
+        (
+            &[NO_PIDS],
+            MAX,
+            "memory and processes",
+            &[ALL, "--memory --memory-swap"],
+        ),
+        (
+            &[NO_PIDS],
+            "",
+            "processes",
+            &[ALL, "--memory --memory-swap"],
+        ),
+        // Started without a word, as with a group of somebody else
+        (&[], MAX, "memory and processes", &[ALL]),
+        (&[], "", "", &[ALL]),
+    ] {
+        test(move || async move {
+            let setup = Setup::new(Kind::Podman, "");
+            for (n, refusal) in (1..).zip(refusals) {
+                setup.fake.answer(&format!("run.{n}"), refusal);
+            }
+            if !seen.is_empty() {
+                let whole = report("");
+                let mounts =
+                    whole.replace("limit memory.max 4294967296\nlimit pids.max 2048", seen);
+                assert_ne!(mounts, whole);
+                setup.fake.answer("exec", &mounts);
+            }
+            let container = setup.container().await;
+            assert_eq!(container.unlimited().to_string(), left);
+            assert_eq!(limits_asked_for(&setup), asked);
+        });
+    }
+}
+
+#[test]
+fn a_limit_that_is_refused_although_it_was_left_out_is_an_error() {
+    test(|| async {
+        let setup = Setup::new(Kind::Podman, "");
+        let refusal = "echo 'crun: open `memory.max` for writing: Permission denied' >&2; exit 126";
+        setup.fake.answer("run", refusal);
+        let error = setup.engine.start("img", Limits::of(None)).await;
+        let error = error.expect_err("refused twice").to_string();
+        assert!(error.contains("memory.max"), "{error}");
+        assert_eq!(limits_asked_for(&setup).len(), 2);
+    });
+}
+
+#[test]
+fn docker_is_asked_what_it_left_out() {
+    for (info, left) in [
+        ("echo apvm-limits false true", "memory"),
+        ("echo apvm-limits true true", ""),
+        ("echo apvm-limits false false; exit 1", ""),
+    ] {
+        test(move || async move {
+            let setup = Setup::docker("");
+            setup.fake.answer("info", info);
+            assert_eq!(setup.container().await.unlimited().to_string(), left);
+            // It leaves them out itself
+            let all = "--pids-limit --memory --memory-swap";
+            assert_eq!(limits_asked_for(&setup), [all]);
+        });
+    }
 }
 
 /// An `exec` that answers as `find -print0` does.
@@ -852,7 +961,8 @@ fn a_container_the_engine_let_go_of_is_removed_by_force() {
             .answer("run", "echo ready; echo deadline; exit 3");
         let mut container = setup.container().await;
         assert_eq!(container.ended().await, Some(End::Deadline));
-        assert_eq!(setup.last_call()[0], "run");
+        let forced = setup.fake.calls().iter().any(|call| call[0] == "rm");
+        assert!(!forced);
     });
 }
 

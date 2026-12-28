@@ -5,9 +5,20 @@
 
 use crate::shown::Shown;
 
-/// Shell script that prints the container's mounts, then its devices.
-pub(super) const REPORT: &str =
-    "cat /proc/self/mountinfo && find /dev '(' -type b -o -type c ')' -print";
+/// Shell script that prints the container's mounts, then its devices, and what
+/// of `/dev` cannot be looked into: under SELinux (Fedora, RHEL, a Podman
+/// machine) no container may open its own `/dev/mqueue`. The names in `/dev`
+/// are known without that, and [`added`] judges each by itself.
+pub(super) const REPORT: &str = "cat /proc/self/mountinfo || exit
+for entry in /dev/* /dev/.[!.]* /dev/..?*; do
+  # Two patterns that matched nothing
+  case $entry in '/dev/.[!.]*' | '/dev/..?*') continue ;; esac
+  find \"$entry\" '(' -type b -o -type c ')' -print 2>/dev/null || echo \"$entry\"
+done";
+
+/// Every container's queues. Their file system cannot hold a device or a
+/// folder, so it is all the same whether it can be looked into.
+const QUEUES: &str = "/dev/mqueue";
 
 /// Where Podman itself, or an option of ours, mounts a new, empty file system
 /// kept in memory.
@@ -33,6 +44,10 @@ const WRITTEN: [&str; 8] = [
     "/run/.containerenv",
     "/run/notify",
 ];
+
+/// The end of the path of the empty folder that crun mounts over parts of
+/// `/proc` and `/sys` (`get_shared_empty_directory_path`).
+const CRUNS_EMPTY: &str = "/crun/.empty-directory";
 
 /// The devices every container has.
 const DEVICES: [&str; 8] = [
@@ -80,8 +95,9 @@ impl<'a> Mount<'a> {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
         if below("/proc") || below("/sys") {
-            // The kernel's own, and what hides parts of them
-            return IN_MEMORY.contains(&self.kind);
+            // The kernel's own, and what hides parts of them: with crun an empty
+            // folder of its own, which without a user session is on a disk
+            return IN_MEMORY.contains(&self.kind) || self.root.ends_with(CRUNS_EMPTY);
         }
         if EMPTY.contains(&self.at) {
             return IN_MEMORY.contains(&self.kind) && self.root == "/";
@@ -107,7 +123,8 @@ const IN_MEMORY: [&str; 8] = [
 ///
 /// # Returns
 ///
-/// The paths in the container, in its order, each once. `None` when the report
+/// The paths in the container, in its order, each once; also what is in `/dev`
+/// and cannot be looked into, but for its queues. `None` when the report
 /// is not whole: every container has a root and `/dev/null`.
 pub(super) fn added(report: &str) -> Option<Vec<Shown>> {
     let (devices, mounts): (Vec<&str>, Vec<&str>) =
@@ -117,7 +134,13 @@ pub(super) fn added(report: &str) -> Option<Vec<Shown>> {
         return None;
     }
     let unusual = mounts.iter().filter(|mount| !mount.is_usual());
-    let is_usual = |device: &&str| DEVICES.contains(device) || device.starts_with("/dev/pts/");
+    let mut at_queues = mounts.iter().filter(|mount| mount.at == QUEUES);
+    let has_queues = at_queues.clone().count() > 0 && at_queues.all(|mount| mount.kind == "mqueue");
+    let is_usual = |device: &&str| {
+        DEVICES.contains(device)
+            || device.starts_with("/dev/pts/")
+            || *device == QUEUES && has_queues
+    };
     let mut paths: Vec<&str> = unusual.map(|mount| mount.at).collect();
     paths.extend(devices.into_iter().filter(|device| !is_usual(device)));
     let mut seen = std::collections::BTreeSet::new();
@@ -190,6 +213,86 @@ mod tests {
             paths(&format!("{}/dev/sda\n/dev/pts/0\n", rootful())),
             ["/dev/sda"]
         );
+    }
+
+    /// Fedora, RHEL, a Podman machine: no container may open its own queues.
+    #[test]
+    fn queues_that_cannot_be_looked_into_are_no_device() {
+        assert_eq!(
+            paths(&format!("{ROOTLESS}/dev/mqueue\n")),
+            Vec::<String>::new()
+        );
+        // Anything else in that place could hold a device
+        let kept = |line: &&str| !line.contains(" /dev/mqueue ");
+        let without: String = ROOTLESS.split_inclusive('\n').filter(kept).collect();
+        for mount in [
+            "",
+            "99 98 0:1 / /dev/mqueue rw - tmpfs tmpfs rw\n",
+            "99 98 0:1 / /dev/mqueue rw - mqueue mqueue rw\n\
+             99 98 0:1 /x /dev/mqueue rw - ext4 /dev/sda1 rw\n",
+        ] {
+            let report = format!("{without}{mount}/dev/mqueue\n");
+            assert_eq!(paths(&report), ["/dev/mqueue"], "{mount}");
+        }
+        // Whatever else is closed is told by its name
+        let report = format!("{ROOTLESS}/dev/mqueue\n/dev/shm\n/dev/closed\n");
+        assert_eq!(paths(&report), ["/dev/shm", "/dev/closed"]);
+    }
+
+    /// Without a session of the user it is in `/tmp`, on a disk.
+    #[test]
+    fn cruns_empty_folder_hides_and_adds_nothing() {
+        let mount = |root: &str, at: &str| {
+            let line = format!("99 98 0:1 {root} {at} ro - ext4 /dev/sda1 rw\n");
+            paths(&format!("{ROOTLESS}{line}"))
+        };
+        let empty = "/tmp/podman-run-1000/crun/.empty-directory";
+        assert_eq!(mount(empty, "/proc/acpi"), Vec::<String>::new());
+        assert_eq!(mount(empty, "/sys/firmware"), Vec::<String>::new());
+        assert_eq!(mount(empty, "/mnt"), ["/mnt"]);
+        assert_eq!(mount("/home/qa", "/proc/acpi"), ["/proc/acpi"]);
+    }
+
+    /// The script itself, with a folder of this machine in the place of `/dev`:
+    /// a folder that cannot be opened, as under SELinux, stands for itself, and
+    /// the rest is still told.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_goes_on_after_what_is_closed_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dev = tempfile::tempdir().expect("a temporary directory");
+        let at = |name: &str| dev.path().join(name);
+        for folder in ["mqueue", "open", ".hidden"] {
+            std::fs::create_dir(at(folder)).expect("a folder");
+        }
+        for file in ["a file", "open/within", ".hidden/x"] {
+            std::fs::write(at(file), "").expect("a file");
+        }
+        let close = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(at("mqueue"), mode).expect("its rights");
+        };
+        close(0);
+        let is_root = std::fs::read_dir(at("mqueue")).is_ok();
+        // A file stands for a device, which only root can make
+        let script = REPORT
+            .replace("/dev/", &format!("{}/", dev.path().display()))
+            .replace("cat /proc/self/mountinfo", "echo mounts")
+            .replace("-type b -o -type c", "-type f");
+        let mut shell = std::process::Command::new("sh");
+        let done = shell.args(["-c", &script]).output().expect("a shell");
+        close(0o700);
+        if is_root {
+            return;
+        }
+        assert!(done.status.success());
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        let mut said: Vec<&str> = said.lines().collect();
+        said.sort_unstable();
+        let wanted = [".hidden/x", "a file", "mqueue", "open/within"];
+        let wanted = wanted.map(|name| at(name).display().to_string());
+        assert_eq!(said[..said.len() - 1], wanted);
+        assert_eq!(said[said.len() - 1], "mounts");
     }
 
     #[test]

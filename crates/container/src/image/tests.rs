@@ -56,8 +56,9 @@ impl Setup {
                 "exec",
                 r#"for last; do :; done
                 if [ "$2" = -i ]; then cat >"$CALL/stdin"
-                elif [ "$last" = env ]; then cat "$state/env" 2>/dev/null || :
-                else head -c 300000 /dev/zero | tr '\000' p; fi"#,
+                elif [ "$last" = env ]; then echo PATH=/bin; cat "$state/env" 2>/dev/null || :
+                else head -c 300000 /dev/zero | tr '\000' p; fi
+                echo 'apvm: done' >&2"#,
             ),
             (
                 "commit",
@@ -469,13 +470,42 @@ fn an_image_another_apvm_made_meanwhile_is_taken() {
     test(|| async {
         let setup = Setup::new();
         // The other one is done with the base while this one works on it
-        let done = format!("echo {} >\"$state/images\"", Part::Base.name());
+        let done = format!(
+            "echo {} >\"$state/images\"; echo '{DONE}' >&2",
+            Part::Base.name()
+        );
         setup.fake.answer("exec.2", &done);
         setup.image().await.expect("an image");
         let commits = setup.changes();
         let commits: Vec<_> = commits.iter().filter(|s| s.starts_with("commit")).collect();
         assert_eq!(commits, [&format!("commit {}", PHP.name())]);
     });
+}
+
+/// Docker's program takes the exit status of a command that still runs for 0.
+/// What such a script left must not become an image that all later builds use.
+#[test]
+fn a_script_that_was_cut_off_makes_no_image() {
+    // `env`, then each script; the third one, that takes PHP, has the tar on stdout
+    for (exec, script, made) in [
+        ("exec.1", ":", 0),
+        ("exec.2", ":", 0),
+        ("exec.2", "echo 'apvm: done'; echo 'OK: 9 MiB' >&2", 0),
+        ("exec.3", "echo half; echo 'apvm: do' >&2", 1),
+        ("exec.4", "cat >/dev/null", 1),
+    ] {
+        test(move || async move {
+            let setup = Setup::new();
+            setup.fake.answer(exec, script);
+            let (_, detail, cause) = parts(setup.image().await.expect_err("cut off"));
+            assert_eq!(
+                (detail.as_str(), cause),
+                (CUT_OFF, ImageCause::Other),
+                "{exec}"
+            );
+            assert_eq!(setup.lines("images").len(), made, "{exec} {script}");
+        });
+    }
 }
 
 #[test]

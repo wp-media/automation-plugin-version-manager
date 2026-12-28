@@ -7,3 +7,5 @@ ln -s /opt/php/bin/php /usr/local/bin/php
 printf 'extension=/opt/php/ext/sodium.so\nmemory_limit=-1\n' > /usr/local/etc/php/conf.d/apvm.ini
 php -r 'exit(extension_loaded("sodium") ? 0 : 1);'
 composer --version
+# Its end, for who only sees that the connection ended
+echo 'apvm: done' >&2

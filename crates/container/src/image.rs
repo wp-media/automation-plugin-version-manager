@@ -32,8 +32,8 @@ use tokio::process::Command;
 
 use self::calls::{KEPT, to_its_end};
 pub use self::cost::Cost;
-use self::recipe::{BASE, PHP_IN, PHP_OUT, Part, Proxy, READY};
-use crate::engine::message;
+use self::recipe::{BASE, DONE, PHP_IN, PHP_OUT, Part, Proxy, READY};
+use crate::engine::{CUT_OFF, message};
 use crate::error::ImageCause;
 use crate::held::{self, Held};
 use crate::shown::Shown;
@@ -284,6 +284,10 @@ impl<'a> Making<'a> {
         let tail = apvm_process::output_tail(&mut command, KEPT).await;
         let output = tail.map_err(|e| self.failed_here(&e))?.output;
         self.succeeded(&output)?;
+        // Every environment has a `PATH`
+        if output.stdout.is_empty() {
+            return Err(self.failed(CUT_OFF));
+        }
         Ok(recipe::proxies_in(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -303,7 +307,8 @@ impl<'a> Making<'a> {
         for proxy in proxies {
             command.env(proxy.passed_as, &proxy.value);
         }
-        self.run(&mut command).await?;
+        let tail = apvm_process::output_tail(&mut command, KEPT).await;
+        self.ran_to_its_end(&tail.map_err(|e| self.failed_here(&e))?.output)?;
         self.commit(held, Part::Base).await
     }
 
@@ -343,7 +348,7 @@ impl<'a> Making<'a> {
         let mut command = held.exec(&[], &["sh", "-c", PHP_OUT]);
         let saved = apvm_process::save(&mut command, to, most).await;
         let saved = saved.map_err(|e| self.failed_here(&e))?;
-        self.succeeded(&Output {
+        self.ran_to_its_end(&Output {
             status: saved.status,
             stdout: Vec::new(),
             stderr: saved.stderr,
@@ -362,7 +367,7 @@ impl<'a> Making<'a> {
     async fn fill_php(&self, held: &Held, php: File, part: Part) -> Result<()> {
         let mut command = held.exec(&["-i"], &["sh", "-c", PHP_IN]);
         let fed = apvm_process::feed(&mut command, php).await;
-        self.succeeded(&fed.map_err(|e| self.failed_here(&e))?)?;
+        self.ran_to_its_end(&fed.map_err(|e| self.failed_here(&e))?)?;
         self.commit(held, part).await
     }
 
@@ -453,18 +458,23 @@ impl<'a> Making<'a> {
         })
     }
 
-    /// Runs a command of the engine that must succeed.
+    /// Checks that a script ran to its end: what it left becomes an image, and
+    /// an exit status alone does not tell ([`CUT_OFF`]).
     ///
     /// # Arguments
     ///
-    /// * `command` - From [`Engine::command`]
-    async fn run(&self, command: &mut Command) -> Result<()> {
-        let tail = apvm_process::output_tail(command, KEPT).await;
-        self.succeeded(&tail.map_err(|e| self.failed_here(&e))?.output)
+    /// * `output` - Its status and what it said
+    fn ran_to_its_end(&self, output: &Output) -> Result<()> {
+        self.succeeded(output)?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        if said.lines().next_back().map(str::trim) == Some(DONE) {
+            return Ok(());
+        }
+        Err(self.failed(CUT_OFF))
     }
 
-    /// [`Self::run`] for a command that is not stopped half-way
-    /// ([`to_its_end`]).
+    /// Runs a command of the engine that must succeed and is not stopped
+    /// half-way ([`to_its_end`]).
     ///
     /// # Arguments
     ///

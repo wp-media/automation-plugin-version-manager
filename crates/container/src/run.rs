@@ -8,7 +8,8 @@
 //! What runs in there may be hostile. So:
 //!
 //! - A step is an unprivileged user without any capability, on a read-only
-//!   system, with limits, and cannot get any in a user namespace of its own
+//!   system, with limits where the engine can set them ([`Unlimited`]: they
+//!   are for accidents), and cannot get any in a user namespace of its own
 //!   (the filter of `image/recipe/base.sh`). It cannot touch process 1
 //!   (`keeper.sh`), which ends the container. Podman's own settings
 //!   (`containers.conf`) could undo most of that, so every one of it is said
@@ -27,6 +28,7 @@
 //! The network is open.
 
 mod mounts;
+mod unlimited;
 mod volumes;
 
 use std::fs::File;
@@ -36,11 +38,13 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::engine::{Engine, Kind, message};
+use crate::engine::{CUT_OFF, Engine, Kind, message};
 use crate::error::{Error, Result};
 use crate::held::{self, Exit, Held, LABEL};
 use crate::image::calls::answer;
 use crate::shown::Shown;
+
+pub use self::unlimited::Unlimited;
 
 /// Process 1: holds the container until apvm lets go, time is up or the disk
 /// is nearly full. A part of apvm, not of the image.
@@ -91,8 +95,16 @@ const WITHOUT_NAMESPACES: [&str; 3] = [
 /// The programs of the image, as `--unsetenv-all` drops the image's own.
 const IMAGE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Makes the `HOME` and `TMPDIR` of the steps, then unpacks the sources.
-const UNPACK: &str = "umask 022; mkdir -p /work/home /work/tmp && exec tar -xf - -C /work";
+/// Makes the `HOME` and `TMPDIR` of the steps, unpacks the sources, and says
+/// [`UNPACKED`]. The pause: also a small tar is still at work when the engine's
+/// program has passed on the end of its stdin.
+const UNPACK: &str = "umask 022; mkdir -p /work/home /work/tmp && tar -xf - -C /work \
+                      && sleep 0.1 && echo unpacked";
+
+/// What [`UNPACK`] prints at its end. Without it, whatever the exit status
+/// says, the connection to the engine ended first ([`CUT_OFF`]): the steps
+/// would be cut off too, and would count as done.
+const UNPACKED: &str = "unpacked";
 
 /// When process 1 ends a container that apvm did not end itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +188,8 @@ pub struct Container {
     engine: Kind,
     /// What the engine's settings added to it.
     added_mounts: Vec<Shown>,
+    /// The limits it does not have.
+    unlimited: Unlimited,
 }
 
 impl Engine {
@@ -195,40 +209,73 @@ impl Engine {
     pub async fn start(&self, image: &str, limits: Limits) -> Result<Container> {
         // Best effort: another apvm may be doing the same
         let _ = timeout(LEFTOVERS_LIMIT, self.remove_leftovers()).await;
+        let (held, refused) = self.hold(image, limits).await?;
         let mut container = Container {
-            held: self.hold(image, limits).await?,
+            held,
             engine: self.kind(),
             added_mounts: Vec::new(),
+            unlimited: refused,
         };
-        if self.kind() == Kind::Podman {
-            container.added_mounts = container.look_for_mounts().await?;
-        }
+        let more = match self.kind() {
+            Kind::Docker => self.docker_leaves_out().await,
+            Kind::Podman => {
+                let (added, unlimited) = container.look_around().await?;
+                container.added_mounts = added;
+                unlimited
+            }
+        };
+        container.unlimited = refused.and(more);
         Ok(container)
     }
 
-    /// Starts the container and waits until process 1 is ready.
+    /// Starts the container and waits until process 1 is ready. What an engine
+    /// refuses although a build can do without it is left out: nothing but a
+    /// try tells what a runtime can do.
     ///
     /// # Arguments
     ///
     /// * `image`, `limits` - As for [`Self::start`]
     ///
+    /// # Returns
+    ///
+    /// The container, and the limits that were left out.
+    ///
     /// # Errors
     ///
     /// [`Error::Start`].
-    async fn hold(&self, image: &str, limits: Limits) -> Result<Held> {
+    async fn hold(&self, image: &str, limits: Limits) -> Result<(Held, Unlimited)> {
         /// How Docker refuses [`CGROUPNS`] for an engine older than 20.10.
         const TOO_OLD: &str = "\"--cgroupns\" requires API version";
-        let args = run_args(self.kind(), image, limits, volumes::now());
-        let start =
-            async |args: &[String]| Held::start(self, held::BUILD, args, READY, READY_LIMIT).await;
-        match start(&args).await {
-            Err(Error::Start { detail, .. }) if detail.as_str().contains(TOO_OLD) => {
+        let mut unlimited = Unlimited::default();
+        let mut has_own_groups = true;
+        loop {
+            let mut args = run_args(self.kind(), image, limits, unlimited, volumes::now());
+            args.retain(|arg| has_own_groups || arg != CGROUPNS);
+            let started = Held::start(self, held::BUILD, &args, READY, READY_LIMIT).await;
+            let error = match started {
+                Ok(held) => return Ok((held, unlimited)),
+                Err(error) => error,
+            };
+            let Error::Start { detail, .. } = &error else {
+                return Err(error);
+            };
+            let refused = unlimited.and(Unlimited::refused(detail.as_str()));
+            if has_own_groups && detail.as_str().contains(TOO_OLD) {
                 // Without it the container sees the names of the engine's groups
-                let args: Vec<String> = args.into_iter().filter(|arg| arg != CGROUPNS).collect();
-                start(&args).await
+                has_own_groups = false;
+            } else if refused != unlimited {
+                unlimited = refused;
+            } else {
+                return Err(error);
             }
-            started => started,
         }
+    }
+
+    /// The limits that Docker leaves out, with a warning, as its kernel has
+    /// none. Not known: none.
+    async fn docker_leaves_out(&self) -> Unlimited {
+        let told = answer(self, &["info", "--format", unlimited::DOCKER]).await;
+        told.map_or_else(|_| Unlimited::default(), |told| Unlimited::told(&told))
     }
 
     /// Removes what is left of apvm's containers, with their volumes, and
@@ -350,21 +397,30 @@ impl Container {
         &self.added_mounts
     }
 
-    /// Asks a new container for [`Self::added_mounts`].
+    /// The limits of memory and processes it does not have: then a step can use
+    /// up what the engine's machine has. To be told.
+    #[must_use]
+    pub const fn unlimited(&self) -> Unlimited {
+        self.unlimited
+    }
+
+    /// Asks a new container of Podman's for [`Self::added_mounts`] and
+    /// [`Self::unlimited`].
     ///
     /// # Errors
     ///
     /// [`Error::Start`] when it does not tell: then nobody knows what a step
     /// could reach.
-    async fn look_for_mounts(&self) -> Result<Vec<Shown>> {
-        let mut report = self.command(&[], &["sh", "-c", mounts::REPORT]);
+    async fn look_around(&self) -> Result<(Vec<Shown>, Unlimited)> {
+        let script = [mounts::REPORT, unlimited::REPORT, "\nexit 0"].concat();
+        let mut report = self.command(&[], &["sh", "-c", &script]);
         let report = apvm_process::output_tail(&mut report, REPORT_KEPT);
         let said = match timeout(READY_LIMIT, report).await {
             Ok(Ok(tail)) => {
                 let report = String::from_utf8_lossy(&tail.output.stdout);
                 match mounts::added(&report) {
                     Some(added) if tail.output.status.success() && !tail.stdout_cut => {
-                        return Ok(added);
+                        return Ok((added, Unlimited::seen(&report)));
                     }
                     _ => message(&tail.output).to_string(),
                 }
@@ -435,7 +491,12 @@ impl Container {
     pub async fn put(&mut self, tar: File) -> Result<()> {
         let mut unpack = self.command(&["-i"], &["sh", "-c", UNPACK]);
         let (code, said) = match apvm_process::feed(&mut unpack, tar).await {
-            Ok(done) if done.status.success() => return Ok(()),
+            Ok(done) if done.status.success() => {
+                if String::from_utf8_lossy(&done.stdout).trim() == UNPACKED {
+                    return Ok(());
+                }
+                (None, Shown::text(CUT_OFF))
+            }
             Ok(done) => (done.status.code(), message(&done)),
             Err(error) => (None, Shown::text(&error.to_string())),
         };
@@ -654,16 +715,24 @@ const fn isolation(kind: Kind) -> &'static [&'static str] {
 /// The arguments of `run` that [`Held::start`] does not add itself.
 ///
 /// The limits of memory, without swap, and of processes are for accidents, and
-/// real. There is none for the disk: engines have none for a volume.
+/// real, but for those the engine cannot set ([`Unlimited`]). There is none for
+/// the disk: engines have none for a volume.
 ///
 /// # Arguments
 ///
 /// * `kind` - The engine
 /// * `image` - The image
 /// * `limits` - When the container ends by itself
+/// * `unlimited` - The limits to leave out
 /// * `now` - The time, for the label of its volume
-fn run_args(kind: Kind, image: &str, limits: Limits, now: u64) -> Vec<String> {
-    const FOR_BOTH: [&str; 15] = [
+fn run_args(
+    kind: Kind,
+    image: &str,
+    limits: Limits,
+    unlimited: Unlimited,
+    now: u64,
+) -> Vec<String> {
+    const FOR_BOTH: [&str; 9] = [
         "--user",
         "0:0",
         "--cap-drop",
@@ -673,17 +742,12 @@ fn run_args(kind: Kind, image: &str, limits: Limits, now: u64) -> Vec<String> {
         "--read-only",
         "--tmpfs",
         "/tmp:size=64m,mode=1777",
-        "--pids-limit",
-        "2048",
-        "--memory",
-        "4g",
-        "--memory-swap",
-        "4g",
     ];
     let options = [isolation(kind), &FOR_BOTH].concat();
     let command = [image, "bash", "-c", KEEPER, "keeper"];
     options
         .into_iter()
+        .chain(unlimited.options())
         .map(String::from)
         .chain(volumes::options(kind, now))
         .chain(command.map(String::from))
