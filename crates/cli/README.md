@@ -732,9 +732,9 @@ The next build in a container makes its image again.
 
 **It leaves,** and says why: containers of a running apvm, an image that any container uses
 (the user's own too) with its base, and what an apvm may just be making (images without a
-name, or a base alone, younger than 10 minutes). Your own containers, volumes, build cache and
-images stay, also what you made of apvm's with `docker commit`. Two kinds of images cannot be told
-from apvm's, and go unless a container uses them: **one without a name built `FROM` apvm's, and a
+name, or a base alone, younger than 10 minutes); and what the engine did not remove, a volume
+too, with its words. Your own containers, volumes, build cache and images stay, also what you
+made of apvm's with `docker commit`. Two kinds of images cannot be told from apvm's, and go unless a container uses them: **one without a name built `FROM` apvm's, and a
 pinned `alpine` or `php` pulled by its digest and never tagged.** A tag keeps both. A build that
 starts in the same moment may fail for its missing image: run it again.
 

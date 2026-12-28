@@ -1,0 +1,13 @@
+images='' format=''
+for arg; do case $arg in
+    ancestor=*) images="$images ${arg#ancestor=} " ;;
+    label=dev.apvm.none) exit 0 ;;
+    '{{'*) format=$arg ;;
+esac; done
+while IFS='|' read -r id name label status age of; do
+    case $format in
+        '{{.ID}} {{.Names}} {{.State}} {{.RunningFor}}')
+            [ "$label" != yes ] || echo "$id $name $status $age" ;;
+        '') case $images in *" $of "*) echo "$id" ;; esac ;;
+    esac
+done <"$state/containers"

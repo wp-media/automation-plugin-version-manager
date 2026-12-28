@@ -293,7 +293,7 @@ container clean
   {container: {dry_run: bool, engine, context, address, other_engine,
                images_removed: [Image], containers_removed: [name], volumes_removed: [name],
                bytes_freed,
-               kept: [{kind: "image"|"container", name, reason, message}]}}
+               kept: [{kind: "image"|"container"|"volume", name, reason, message}]}}
 Image
   {tag, kind: "base"|"php"|"nameless"|"download", php: "7.4"|null, bytes,
    created: time|null, current: bool, shared: bool}
@@ -315,7 +315,7 @@ Image
   `bytes_freed` leaves it out.
 - `kept[].reason`: `running`, `starting` (containers), `in_use`, `needed` (an image on it
   stays), `making`, `young` (under 10 minutes, may just be being made), `refused` (by the
-  engine). Things that stay do not fail the command. The user's own are not listed.
+  engine; the only one for a volume). Things that stay do not fail the command. The user's own are not listed.
 - With `dry_run: true` nothing was removed, and the rest is what would be.
 
 ## license

@@ -9,8 +9,11 @@
 //! - an argument that is not a plain object (or absent) is refused — an
 //!   array, a `Map`, a class instance, `Object.create(defaults)`: options
 //!   are read from own properties only, so inherited ones (a class's
-//!   getters, a prototype's defaults) would otherwise be silently ignored;
-//! - an unknown key is refused (a typo never falls back to a default);
+//!   getters, a prototype's defaults) would otherwise be silently ignored.
+//!   Only what somebody added to `Object.prototype` is ignored: it is in every
+//!   object, and no option of this call ([`Prototype`]);
+//! - an unknown key is refused (a typo never falls back to a default), also a
+//!   non-enumerable one; symbols are never options;
 //! - a field of the wrong type is refused;
 //! - for `clean()` and `open()`, a key that is present but `undefined` or
 //!   `null` is refused too: `{ project: process.env.UNSET }` must not mean
@@ -23,7 +26,8 @@
 //! values; deciding ([`check_object_type`], [`check_plain`], [`check_keys`],
 //! [`clean_request`], …) is pure and unit-tested.
 //!
-//! The site inventory bindings ([`crate::sites_input`]) reuse the reading
+//! `cleanContainers()` ([`crate::container_upkeep`]), just as destructive, is
+//! read the same way. The site inventory bindings ([`crate::sites_input`]) reuse the reading
 //! helpers for their records.
 
 use apvm_core::CleanRequest;
@@ -100,7 +104,8 @@ pub fn read_object<'env>(
     Ok(Some(object))
 }
 
-/// `value` as a plain object with its [`own_keys`], which the caller checks:
+/// `value` as a plain object with all its own string keys, never inherited
+/// ones, which the caller checks:
 /// `Ok(None)` when absent (`undefined` or `null`).
 ///
 /// # Errors
@@ -121,24 +126,17 @@ pub fn read_plain<'env>(
         return Ok(None);
     }
     let object = value.coerce_to_object().map_err(|e| e.to_string())?;
-    let (prototype, grandparent) = prototype_kinds(&object).map_err(|e| e.to_string())?;
-    check_plain(prototype, grandparent, what)?;
-    let keys = own_keys(&object).map_err(|e| e.to_string())?;
+    let prototype = prototype_of(&object).map_err(|e| e.to_string())?;
+    check_plain(prototype, what)?;
+    let keys = own_string_keys(&object, KeyFilter::AllProperties).map_err(|e| e.to_string())?;
     Ok(Some((object, keys)))
 }
 
-/// The own enumerable string keys of `object`, the ones options are read
-/// from. Never inherited ones: an enumerable property someone added to
-/// `Object.prototype` is not an option of every call (and `Object::keys`,
-/// which walks the prototype chain, would report it as an unknown one).
-pub fn own_keys(object: &Object<'_>) -> napi::Result<Vec<String>> {
-    own_string_keys(object, KeyFilter::Enumerable)
-}
-
 /// The own string keys of `object` that pass `filter` (symbol keys are
-/// never options or record fields): [`own_keys`] with `Enumerable`; the
-/// site inventory's records also look at every own key
-/// (`AllProperties`), to refuse non-enumerable ones.
+/// never options or record fields). Never inherited ones: a property someone
+/// added to `Object.prototype` is not an option of every call (and
+/// `Object::keys`, which walks the prototype chain, would report it as an
+/// unknown one).
 pub fn own_string_keys(object: &Object<'_>, filter: KeyFilter) -> napi::Result<Vec<String>> {
     let names = object.get_all_property_names(
         KeyCollectionMode::OwnOnly,
@@ -156,18 +154,39 @@ pub fn own_string_keys(object: &Object<'_>, filter: KeyFilter) -> napi::Result<V
     Ok(keys)
 }
 
-/// The types of `object`'s prototype and of that prototype's own prototype
-/// (`Null` when the first is `null`), for [`check_plain`].
-pub fn prototype_kinds(object: &Object<'_>) -> napi::Result<(ValueType, ValueType)> {
+/// What an object inherits from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prototype {
+    /// Nothing: `Object.create(null)`.
+    None,
+    /// The `Object.prototype` of any realm: an object literal.
+    Root,
+    /// Any other object, which may hold options: a class instance, a `Map`,
+    /// `Object.create(defaults)`, also with `defaults` that inherit nothing.
+    Other,
+}
+
+/// What `object` inherits from.
+///
+/// # Errors
+///
+/// What the object threw (a `Proxy` trap).
+pub fn prototype_of(object: &Object<'_>) -> napi::Result<Prototype> {
     let prototype = object.get_prototype()?;
-    let kind = prototype.get_type()?;
-    let grandparent = match kind {
-        ValueType::Object | ValueType::Function => {
-            prototype.coerce_to_object()?.get_prototype()?.get_type()?
-        }
-        _ => ValueType::Null,
-    };
-    Ok((kind, grandparent))
+    if prototype.get_type()? == ValueType::Null {
+        return Ok(Prototype::None);
+    }
+    let prototype = prototype.coerce_to_object()?;
+    // Another realm's is not identical to this one's. It alone inherits
+    // nothing and has this method of its own; `defaults` made with
+    // `Object.create(null)`, or the prototype of a class that extends `null`,
+    // inherit nothing either
+    let is_root = prototype.get_prototype()?.get_type()? == ValueType::Null;
+    Ok(if is_root && prototype.has_own_property("isPrototypeOf")? {
+        Prototype::Root
+    } else {
+        Prototype::Other
+    })
 }
 
 /// `key` of `object`: absent, empty (`undefined` / `null`), or its value
@@ -290,30 +309,21 @@ pub fn check_object_type(kind: ValueType, is_array: bool, what: &str) -> Result<
     }
 }
 
-/// Refuse an object that is not plain. A plain object — an object literal,
-/// `JSON.parse` output, `Object.create(null)`, from any realm — has a `null`
-/// prototype or one whose own prototype is `null` (`Object.prototype`).
-/// Anything else (a class instance, a `Map`, `Object.create(defaults)`)
+/// Refuse an object that is not plain. A plain object is an object literal,
+/// `JSON.parse` output or `Object.create(null)`, from any realm. Anything else
 /// may carry options the own-property reading would silently ignore.
 ///
 /// # Errors
 ///
 /// A message naming `what` and the fix.
-pub fn check_plain(prototype: ValueType, grandparent: ValueType, what: &str) -> Result<(), String> {
-    if is_plain(prototype, grandparent) {
-        return Ok(());
+pub fn check_plain(prototype: Prototype, what: &str) -> Result<(), String> {
+    match prototype {
+        Prototype::None | Prototype::Root => Ok(()),
+        Prototype::Other => Err(format!(
+            "{what} must be a plain object, got one with a prototype of its own (a class \
+             instance, a Map, Object.create(...)); copy its options into an object literal"
+        )),
     }
-    Err(format!(
-        "{what} must be a plain object, got one with a prototype of its own (a class \
-         instance, a Map, Object.create(...)); copy its options into an object literal"
-    ))
-}
-
-/// Whether an object whose prototype has type `prototype`, and that
-/// prototype's own prototype type `grandparent`, is plain (see
-/// [`check_plain`]).
-pub fn is_plain(prototype: ValueType, grandparent: ValueType) -> bool {
-    prototype == ValueType::Null || grandparent == ValueType::Null
 }
 
 /// Refuse any key outside `allowed`.
@@ -388,7 +398,11 @@ pub fn cache_dir(field: Field<String>) -> Result<Option<String>, String> {
 }
 
 /// A field that may be omitted but, when present, must hold a value.
-fn required<T>(field: Field<T>, key: &str, what: &str) -> Result<Option<T>, String> {
+///
+/// # Errors
+///
+/// A message naming `what` and `key` for one with `undefined` or `null`.
+pub fn required<T>(field: Field<T>, key: &str, what: &str) -> Result<Option<T>, String> {
     match field {
         Field::Absent => Ok(None),
         Field::Value(value) => Ok(Some(value)),
@@ -470,18 +484,11 @@ mod tests {
 
     #[test]
     fn only_plain_objects_are_read() {
-        use ValueType::{Function, Null, Object};
-        // `{}` (prototype `Object.prototype`, whose prototype is null) and
-        // `Object.create(null)`.
-        assert_eq!(check_plain(Object, Null, "x"), Ok(()));
-        assert_eq!(check_plain(Null, Null, "x"), Ok(()));
-        // A class instance, a Map, `Object.create(defaults)` (prototype with
-        // its own prototype), `Object.create(fn)`.
-        for (prototype, grandparent) in [(Object, Object), (Function, Object)] {
-            let err = check_plain(prototype, grandparent, "x").unwrap_err();
-            assert!(err.starts_with("x must be a plain object"), "{err}");
-            assert!(err.contains("object literal"), "{err}");
-        }
+        assert_eq!(check_plain(Prototype::Root, "x"), Ok(()));
+        assert_eq!(check_plain(Prototype::None, "x"), Ok(()));
+        let err = check_plain(Prototype::Other, "x").unwrap_err();
+        assert!(err.starts_with("x must be a plain object"), "{err}");
+        assert!(err.contains("object literal"), "{err}");
     }
 
     #[test]

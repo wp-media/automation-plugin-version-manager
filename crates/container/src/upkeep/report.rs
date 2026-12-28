@@ -75,6 +75,21 @@ pub struct Image {
     pub shared: bool,
 }
 
+impl Status {
+    /// The size of all images.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        size(&self.images)
+    }
+}
+
+/// The size of images together. What an engine tells is not trusted to add up:
+/// it stops at the highest number.
+fn size<'a>(images: impl IntoIterator<Item = &'a Image>) -> u64 {
+    let sizes = images.into_iter().map(|image| image.bytes);
+    sizes.fold(0, u64::saturating_add)
+}
+
 /// apvm's images in an engine, by name: what
 /// [`engine_with_images`](super::engine_with_images) found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,18 +116,51 @@ pub struct Cleaned {
     pub kept: Vec<Kept>,
 }
 
+impl Cleaned {
+    /// The space that this frees: the images that went, without those that an
+    /// image of the user's has too.
+    #[must_use]
+    pub fn bytes_freed(&self) -> u64 {
+        size(self.images.iter().filter(|image| !image.shared))
+    }
+}
+
+/// What apvm has in an engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thing {
+    /// An image.
+    Image,
+    /// A container.
+    Container,
+    /// A volume that lost its container.
+    Volume,
+}
+
+impl Thing {
+    /// Its name for programs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Container => "container",
+            Self::Volume => "volume",
+        }
+    }
+}
+
 /// Something of apvm's that [`clean`](super::clean) left alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
-    /// The name of the image or the container.
+    /// What it is.
+    pub kind: Thing,
+    /// Its name.
     pub name: String,
-    /// Whether it is a container.
-    pub is_container: bool,
     /// Why it stays.
     pub why: Why,
 }
 
-/// Why something stays.
+/// Why something stays. Not `non_exhaustive`: the front ends list every reason,
+/// and must not miss a new one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Why {
     /// A container that runs.
@@ -156,5 +204,57 @@ impl Why {
             Self::Young => "young",
             Self::Refused { .. } => "refused",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image of this size.
+    fn image(bytes: u64, shared: bool) -> Image {
+        Image {
+            name: "sha256:0f".into(),
+            purpose: Purpose::Nameless,
+            bytes,
+            created: None,
+            current: false,
+            shared,
+        }
+    }
+
+    /// The sums of a status and of a clean-up with these images.
+    fn sums(images: &[Image]) -> (u64, u64) {
+        let status = Status {
+            engine: Err(crate::Error::InsideContainer),
+            images: images.to_vec(),
+            leftover_containers: 0,
+            leftover_volumes: 0,
+        };
+        let cleaned = Cleaned {
+            engine: Used {
+                kind: Kind::Docker,
+                context: Some(Shown::line("prod")),
+                address: None,
+                other: None,
+            },
+            images: images.to_vec(),
+            containers: Vec::new(),
+            volumes: Vec::new(),
+            kept: Vec::new(),
+        };
+        (status.bytes(), cleaned.bytes_freed())
+    }
+
+    #[test]
+    fn all_images_have_a_size_and_only_those_not_shared_free_it() {
+        assert_eq!(sums(&[]), (0, 0));
+        assert_eq!(sums(&[image(5, false), image(7, true)]), (12, 5));
+    }
+
+    #[test]
+    fn sizes_that_are_too_much_stop_at_the_highest_number() {
+        let images = [image(u64::MAX, false), image(1, false), image(1, true)];
+        assert_eq!(sums(&images), (u64::MAX, u64::MAX));
     }
 }

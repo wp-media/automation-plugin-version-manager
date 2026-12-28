@@ -53,7 +53,7 @@ use napi::{Env, ValueType};
 use napi::bindgen_prelude::KeyFilter;
 
 use crate::cache_input::{
-    Field, is_plain, own_string_keys, prototype_kinds, raw_field, type_name, wrong_type,
+    Field, Prototype, own_string_keys, prototype_of, raw_field, type_name, wrong_type,
 };
 use crate::error::clear_pending_exception;
 
@@ -396,8 +396,8 @@ fn plain_record<'env>(value: Unknown<'env>, record: &str) -> Result<Object<'env>
     let is_array = kind == ValueType::Object && value.is_array().map_err(|e| e.to_string())?;
     check_record_type(kind, is_array, record)?;
     let object = value.coerce_to_object().map_err(|e| e.to_string())?;
-    let (prototype, grandparent) = prototype_kinds(&object).map_err(|e| e.to_string())?;
-    check_plain_record(prototype, grandparent, record)?;
+    let prototype = prototype_of(&object).map_err(|e| e.to_string())?;
+    check_plain_record(prototype, record)?;
     Ok(object)
 }
 
@@ -751,18 +751,14 @@ pub fn check_record_type(kind: ValueType, is_array: bool, record: &str) -> Resul
 /// # Errors
 ///
 /// A message naming `record` and the fix.
-pub fn check_plain_record(
-    prototype: ValueType,
-    grandparent: ValueType,
-    record: &str,
-) -> Result<(), String> {
-    if is_plain(prototype, grandparent) {
-        return Ok(());
+pub fn check_plain_record(prototype: Prototype, record: &str) -> Result<(), String> {
+    match prototype {
+        Prototype::None | Prototype::Root => Ok(()),
+        Prototype::Other => Err(format!(
+            "{record} must be a plain object, got one with a prototype of its own (a class \
+             instance, a Map, Object.create(...)); copy its fields into an object literal"
+        )),
     }
-    Err(format!(
-        "{record} must be a plain object, got one with a prototype of its own (a class \
-         instance, a Map, Object.create(...)); copy its fields into an object literal"
-    ))
 }
 
 /// Refuse any key outside `allowed`.
@@ -946,10 +942,9 @@ mod tests {
 
     #[test]
     fn only_plain_records_are_accepted() {
-        use ValueType::{Null, Object};
-        assert_eq!(check_plain_record(Object, Null, "x"), Ok(()));
-        assert_eq!(check_plain_record(Null, Null, "x"), Ok(()));
-        let err = check_plain_record(Object, Object, "upsertServer() `ssh`").unwrap_err();
+        assert_eq!(check_plain_record(Prototype::Root, "x"), Ok(()));
+        assert_eq!(check_plain_record(Prototype::None, "x"), Ok(()));
+        let err = check_plain_record(Prototype::Other, "upsertServer() `ssh`").unwrap_err();
         assert!(
             err.starts_with("upsertServer() `ssh` must be a plain object"),
             "{err}"

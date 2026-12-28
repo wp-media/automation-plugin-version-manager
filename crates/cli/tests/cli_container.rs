@@ -153,6 +153,22 @@ fn a_podman_on_another_machine_is_named_without_its_user() {
 }
 
 #[test]
+fn a_volume_that_the_engine_does_not_remove_is_told_with_its_words() {
+    let sandbox = Sandbox::new();
+    let fake = engine_with_images(&sandbox, "docker");
+    fake.refuse_volumes();
+    let text = told(&sandbox, &["container", "clean"]);
+    let first = "Removed 5 image(s) (495.9 MiB), 2 leftover container(s) and 0 leftover volume(s) from docker.\n";
+    assert!(text.starts_with(first), "{text}");
+    let kept = format!(
+        "  Left 1 item(s) in place:\n    - volume {VOLUME}: the engine did not remove it: \
+         Error response from daemon: remove {VOLUME}: device or resource busy\n"
+    );
+    assert!(text.ends_with(&kept), "{text}");
+    assert!(fake.has_volume());
+}
+
+#[test]
 fn what_a_running_build_needs_stays_and_is_told_why() {
     let sandbox = Sandbox::new();
     let fake = engine_at_work(&sandbox, "docker");

@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P5.1–P5.4, P6.1a, P7.1 and P7.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P5, P6.1a, P7.1 and P7.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -140,7 +140,8 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 
 - `Apvm.create({ container?: boolean, containerEngine?: 'docker' | 'podman' })`: that instance's defaults (it never reads `config.json`, as today). `container?: boolean | null` in the options of `build`, `warmCache`, `installBuild`, and in the last argument of `buildFromPr`, `buildFromBranch`, `buildFromTag`, `buildFromCommit` (not `downloadRelease*`). `buildFrom*()` refuses any other key there, and a call that builds refuses `containerEngine`: neither may end in a build elsewhere than meant.
 - **Inside a container** the instance default behaves like the CLI's config: it builds there (`output.container` is `null`). Only the option of one call is refused (E1).
-- `output.container: { php: string | null, engine: string | null } | null`. `BuildPhase.PrepareContainer`. Event `container_image` with `image: { engine, download, peak, kept }`, in bytes. `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun })`.
+- `output.container: { php: string | null, engine: string | null } | null`. `BuildPhase.PrepareContainer`. Event `container_image` with `image: { engine, download, peak, kept }`, in bytes.
+- `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun?: boolean })`: §2.1's `apvm container status` and `clean`, for the engine of that instance (`containerEngine`). The status resolves without an engine too (`problem`), the clean-up rejects (`ContainerUnavailable`; for E1 and E2 with a text of its own, as in the CLI). Any other option, and a `dryRun` that is no boolean, rejects with `InvalidArg`: a misspelled one must not remove anything.
 - `err.code`: `ContainerUnavailable` (E1–E4, E14–E16), `ContainerFailed` (the rest), with `err.reason` and `err.engine`. `AbortSignal`, `process.exit()` and a worker's end stop the container (F13).
 - **No advice** in results, events or errors: README and type comments say when a container is the better choice.
 
@@ -497,6 +498,7 @@ Order, at most three workers:
 - **Not seen:** a build between finding its image and starting its container, or one that downloads the PHP for an old base. It fails and works when run again.
 - **Six questions for `status`, about three more for a plan:** a remote engine may take seconds for each, and all have 30 s. Images are inspected in one call.
 - **A remote Podman** (the default connection, `CONTAINER_CONNECTION`) is named by `Engine::locate` (F59); `find` does not ask, so P3.3's phase text does not name it. Not solved: with a connection that needs the SSH agent, `find` fails, as it does not know the address yet and takes the agent away.
+- **What the engine does not remove** is in `kept`, a volume too: one that got a container meanwhile is not listed as lost any more, but the engine's refusal names it.
 - Sizes: each image without the one it stands on, by their layers; `shared` if an image of the user's with apvm's label has all of its layers. `status` lists downloads of an interrupted making and images without a name too.
 - **One engine is looked at,** the one builds would use; the other one is named if it is installed. For the other: `container-engine`.
 - **Tests:** the CLI's `Sandbox` puts a `docker` and a `podman` that fail before the system's and points `DOCKER_HOST`, `CONTAINER_HOST` and `CONTAINERS_CONF` nowhere (F62), as `__tests__/setup.ts` does for vitest; `cli/tests/common/engine.rs` and `FakeEngine::store` are an engine with images. Real engine: `container/tests/upkeep_e2e.rs`, two downloads, in CI.
@@ -555,8 +557,9 @@ Order, at most three workers:
 - `installBuild`'s run log tells of the container since P5.2, by `BuildPackageRequest::log_line`.
 - **Tests:** `__tests__/container.test.ts`; its stage, `container-lab.ts`, has the fake engine's answers of `core/src/build/container/tests.rs` once more, as JavaScript cannot use them. What a call asks for is shown there by a Docker that does not run. **Never give a test `createWithTokenResolution()` without a token:** it takes the user's `gh` login, and `backwpup` is then cloned and built. Inside a container: Rust tests with the fact injected.
 
-### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · XS · easy · Depends: P2.4, P5.4 · ∥ P5.2, P5.3
-- `napi/src/{apvm.rs,types.rs}`, `napi/README.md`, `__tests__/container.test.ts`: `upkeep.rs` as P2.4's JSON has it, in camel case. Tests: images, no engine, dry run.
+### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · done · ∥ P5.2, P5.3
+- `napi/src/container_upkeep.rs`: views of `upkeep.rs`'s results with the fields of P2.4's JSON in camel case and its words; a field or reason added there is added here too, with its type and in the README. So that none is missed, `Why`, `Thing` and `apvm_container::Error` are not `non_exhaustive`, and the tests of the napi crate match on them without a wildcard.
+- **Tests:** `__tests__/container.test.ts`. The answers of a fake engine with a store are files, `tests/support/fake-engine-store/`, which `FakeEngine::store` and `container-lab.ts` share; those of one that builds are still there twice (P5.4).
 
 ### P6.1a — CI: the crate's tests with real engines · done · ∥ all
 - `.github/workflows/ci.yml`, job `container` on `ubuntu-24.04` (x64), matrix `docker`, `podman`: `engine_e2e`, `image_e2e`, `run_e2e`, `upkeep_e2e` of `crates/container/tests`. What it does to the runner is in `tests/e2e/container/ci.sh` (`prepare`, `test`, `logs`), which can be run on any throwaway machine (`APVM_E2E_THROWAWAY=1`).
