@@ -3,7 +3,10 @@
 use apvm_process::test_support::{during, jump, must_end, runtime};
 use tempfile::TempDir;
 
+use super::images::time;
 use super::*;
+use crate::Php;
+use crate::image::recipe;
 use crate::test_support::FakeEngine;
 
 /// The age of an image that is not young.
