@@ -1667,6 +1667,8 @@ pub(crate) mod env_tests {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            // One that is ignored runs only if it was asked for
+            .arg("--include-ignored")
             .envs(env)
             .env(CHILD_ENV, "1");
         let output = child.output().unwrap();

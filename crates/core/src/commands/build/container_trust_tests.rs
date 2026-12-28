@@ -21,7 +21,7 @@ use crate::process::test_support::{must_end, runtime};
 
 /// The ways to code that is not in the project's repository.
 #[derive(Debug, Clone, Copy)]
-enum From {
+pub(super) enum From {
     /// A PR whose head is in another repository.
     Fork,
     /// `--repo`.
@@ -31,14 +31,14 @@ enum From {
 }
 
 /// All of them.
-const EVERY: [From; 3] = [From::Fork, From::LocalRepo, From::OtherRepo];
+pub(super) const EVERY: [From; 3] = [From::Fork, From::LocalRepo, From::OtherRepo];
 
 /// A build of `main`, or of PR 7 on top of it.
-struct Asked {
+pub(super) struct Asked {
     /// The request, on the system and without an approval.
-    request: BuildRequest,
+    pub(super) request: BuildRequest,
     /// The commit it builds.
-    commit: String,
+    pub(super) commit: String,
 }
 
 impl From {
@@ -49,7 +49,7 @@ impl From {
     /// * `stage` - Its GitHub and its repository are changed
     /// * `owner` - Whose code it is: `test` is the project's owner, whom a
     ///   build trusts
-    fn asked(self, stage: &mut Stage, owner: &str) -> Asked {
+    pub(super) fn asked(self, stage: &mut Stage, owner: &str) -> Asked {
         const DATE: &str = "2025-04-01T10:00:00";
         let origin = stage.origin.path().to_path_buf();
         let commit = stage.commit();
@@ -109,7 +109,7 @@ impl From {
 }
 
 /// `request` in a container of Podman.
-fn in_podman(request: BuildRequest) -> BuildRequest {
+pub(super) fn in_podman(request: BuildRequest) -> BuildRequest {
     request.container(Some(ContainerRequest::new().engine(Some(Kind::Podman))))
 }
 
@@ -133,7 +133,7 @@ fn test(name: &str, check: impl AsyncFnOnce(&mut Stage) + Send + 'static) {
 }
 
 /// Lets the user's settings add a folder and a device to every container.
-fn add_mounts(stage: &Stage) {
+pub(super) fn add_mounts(stage: &Stage) {
     let more = "9 8 0:1 /home/me /mine rw - ext4 /dev/sda1 rw\n/dev/fuse\n";
     let mounts = format!("{}\n{more}", PODMAN_MOUNTS.trim_end());
     std::fs::write(stage.docker_dir.join("mounts"), mounts).unwrap();

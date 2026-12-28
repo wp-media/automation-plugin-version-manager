@@ -4,6 +4,7 @@ mod auth;
 mod command;
 mod github_repo;
 mod local;
+pub(crate) mod private;
 mod remote;
 mod repository;
 mod resolver;

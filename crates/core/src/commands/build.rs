@@ -3139,6 +3139,9 @@ mod container_tests;
 #[cfg(all(test, unix))]
 mod container_trust_tests;
 
+#[cfg(all(test, unix))]
+mod container_library_tests;
+
 #[cfg(test)]
 mod platform_tests;
 

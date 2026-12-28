@@ -47,8 +47,8 @@ pub struct BuildLimits {
     /// - `clone`, `check out`;
     /// - the builder's own name of a step: each tool install, setup or build
     ///   command;
-    /// - of a build in a container also `pack the sources`,
-    ///   `Making the container image`, `copy the sources into the container`,
+    /// - of a build in a container also `Fetching the private libraries`,
+    ///   `pack the sources`, `Making the container image`, `copy the sources into the container`,
     ///   `copy the zips out of the container` and `check the zips`. Finding the
     ///   engine, starting and ending the container have limits of their own,
     ///   about a minute each;
@@ -75,6 +75,9 @@ pub(crate) mod step {
     /// One question whether another build makes the same artifacts. Never in
     /// an error: without an answer the build goes on.
     pub(crate) const CLAIM: &str = "look for another build";
+    /// All private libraries of a container build, together. Also the label of
+    /// the step that is reported.
+    pub(crate) const FETCH_LIBRARIES: &str = "Fetching the private libraries";
     /// The sources of a container build, as a tar.
     pub(crate) const PACK: &str = "pack the sources";
     /// Downloads included. Also the label of the step that is reported.
