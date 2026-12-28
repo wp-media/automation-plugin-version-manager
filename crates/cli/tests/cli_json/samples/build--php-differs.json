@@ -36,7 +36,7 @@
     },
     {
       "kind": "container_advice",
-      "message": "To build with PHP 7.4, add --container once docker answers (it is installed, but does not answer now)."
+      "message": "To build with PHP 7.4, add --container (docker is installed, but gave no usable answer in time: check that it runs)."
     }
   ]
 }

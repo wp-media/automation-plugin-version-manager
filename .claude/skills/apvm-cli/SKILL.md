@@ -220,10 +220,16 @@ plugin's lowest one, and when build tools are missing.
   log), once per build at most, for the first of: untrusted code (`Safer: add --container. The scripts then
   run in a container and …`: in the question, after the refusal without a terminal, before the
   commands with `--trust-fork`); another PHP (`To build with PHP 7.4, add --container (docker is ready).`);
-  Windows (`On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and
+  WP Rocket on Windows (`On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and
   Linux make, add --container …`). Imagify cannot be built on Windows itself: after that error `Add --container
-  (docker is ready).` Else `… once docker answers (it is installed, but does not answer now)` or `install
-  Docker or Podman and add --container`. Never with `--no-container`, inside a container, or with an unknown
+  (docker is ready).` For untrusted `backwpup` code it adds `They also get the 3 private libraries …`. Without a
+  usable engine: `add --container (docker is installed, but gave no usable answer in time: check that it
+  runs)`, `install Docker, or Podman 4.0 or later, and add --container`, or, for an engine chosen in
+  `container-engine`, `install podman 4.0 or later, or choose no engine (apvm config unset
+  container-engine), and add --container`; if `docker` works with another engine, `… let docker work with
+  Docker (DOCKER_HOST, docker context) …`. The look (1 s at most) asks the engine the settings name,
+  also a remote one. Of `backwpup` the advice can fail when followed: a token that cannot read the
+  private libraries, versions before 4.1.1. Never with `--no-container`, inside a container, or with an unknown
   `container-engine`. It stops nothing: follow it by running the command again with `--container`.
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 

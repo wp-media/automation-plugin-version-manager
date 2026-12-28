@@ -5,12 +5,13 @@
 //!
 //! A container is recommended once per build at most, for the first of these
 //! reasons: code of others ([`safer`]), another PHP than the plugin's lowest
-//! one, Windows ([`recommendation`]). A build that is refused gets it with the
+//! one, a plugin with a way of its own on Windows ([`recommendation`]). A build that is refused gets it with the
 //! refusal ([`on_refusal`]). Whether it may be recommended at all, and which
 //! engine there is, the [`Advisor`] knows.
 
 use apvm_core::build::progress::BuildEvent;
-use apvm_core::container::Presence;
+use apvm_core::container::{Kind, Presence};
+use apvm_core::projects::{Project, ProjectRegistry};
 use apvm_core::{Advisor, Error, PhpDiffers, SystemBuild};
 
 use super::json::BuildNotes;
@@ -72,13 +73,18 @@ pub fn log_lines(told: &BuildNotes) -> Vec<String> {
 ///
 /// * `error` - Why it was refused
 /// * `advisor` - Whether a container may be recommended, and its engine
+/// * `is_it` - Tells the plugin's project
 ///
 /// # Returns
 ///
 /// `None` for any error but the refusal of code of others and of a platform
 /// that cannot build the plugin, and for a build in a container.
-pub async fn on_refusal(error: &Error, advisor: &Advisor) -> Option<String> {
-    let advice = match error {
+pub async fn on_refusal(
+    error: &Error,
+    advisor: &Advisor,
+    is_it: impl Fn(&Project) -> bool,
+) -> Option<String> {
+    let is_untrusted = match error {
         Error::ForkNotApproved {
             in_container: false,
             ..
@@ -90,11 +96,16 @@ pub async fn on_refusal(error: &Error, advisor: &Advisor) -> Option<String> {
         | Error::SourceRepoNotTrusted {
             in_container: false,
             ..
-        } => safer,
-        Error::PlatformUnsupported { .. } => the_way_out,
+        } => true,
+        Error::PlatformUnsupported { .. } => false,
         _ => return None,
     };
-    advisor.presence().await.map(advice)
+    let presence = advisor.presence().await?;
+    Some(if is_untrusted {
+        safer(presence, is_it)
+    } else {
+        the_way_out(presence)
+    })
 }
 
 /// The sentences about building `plugin` on this system, in the order they are
@@ -132,10 +143,10 @@ fn recommendation(plugin: &str, system: &SystemBuild) -> Option<String> {
     let presence = system.presence?;
     let add = add_container(presence);
     if system.untrusted {
-        Some(safer(presence))
+        Some(safer(presence, |project| project.name == plugin))
     } else if let Some(php) = system.php.and_then(|php| php.container) {
         Some(format!("To build with PHP {php}, {add}."))
-    } else if system.on_windows {
+    } else if system.windows_way {
         Some(format!(
             "On Windows apvm packages {plugin} in a way of its own. For the build that macOS and \
              Linux make, {add}."
@@ -145,17 +156,44 @@ fn recommendation(plugin: &str, system: &SystemBuild) -> Option<String> {
     }
 }
 
-/// The advice for code of others.
+/// The advice for code of others. Who follows it for a plugin with private
+/// libraries gives them to that code, so it says that too.
 ///
 /// # Arguments
 ///
 /// * `presence` - The engine there is
-fn safer(presence: Presence) -> String {
+/// * `is_it` - Tells the plugin's project
+fn safer(presence: Presence, is_it: impl Fn(&Project) -> bool) -> String {
     let add = match presence {
         Presence::Usable(_) => "add --container".to_string(),
-        Presence::Silent(_) | Presence::Absent => add_container(presence),
+        _ => add_container(presence),
     };
-    format!("Safer: {add}. {WHY_SAFER}")
+    let libraries = private_libraries(is_it).map_or_else(String::new, |libraries| {
+        format!(" They also get {libraries}.")
+    });
+    format!("Safer: {add}. {WHY_SAFER}{libraries}")
+}
+
+/// What code of others gets in a container besides itself, as the end of a
+/// sentence: `the 3 private libraries backwpup needs, …`.
+///
+/// # Arguments
+///
+/// * `is_it` - Tells the plugin's project
+///
+/// # Returns
+///
+/// `None` for a plugin without private libraries, or one apvm does not know.
+pub fn private_libraries(is_it: impl Fn(&Project) -> bool) -> Option<String> {
+    let known = ProjectRegistry::with_known_projects();
+    let project = known.list().find(|project| is_it(project))?;
+    let count = project.builder.private_libraries().len();
+    (count > 0).then(|| {
+        format!(
+            "the {count} private libraries {} needs, with their history, and could send them out",
+            project.name
+        )
+    })
 }
 
 /// The advice for a plugin that this platform cannot build: how to follow the
@@ -170,8 +208,9 @@ fn the_way_out(presence: Presence) -> String {
     format!("{}{rest}.", first.to_uppercase())
 }
 
-/// How to get a build in a container, as part of a sentence. It names the
-/// engine, and never repeats what that said.
+/// How to get a build in a container, as part of a sentence that whoever
+/// follows it gets one with. It names the engine, and never repeats what that
+/// said. Of a silent one it is not known whether it is stopped or only slow.
 ///
 /// # Arguments
 ///
@@ -180,9 +219,44 @@ fn add_container(presence: Presence) -> String {
     match presence {
         Presence::Usable(engine) => format!("add --container ({engine} is ready)"),
         Presence::Silent(engine) => format!(
-            "add --container once {engine} answers (it is installed, but does not answer now)"
+            "add --container ({engine} is installed, but gave no usable answer in time: check \
+             that it runs)"
         ),
-        Presence::Absent => "install Docker or Podman and add --container".to_string(),
+        Presence::Absent { wanted } => {
+            let install = match wanted {
+                None => "Docker, or Podman 4.0 or later",
+                Some(Kind::Docker) => "docker",
+                Some(Kind::Podman) => "podman 4.0 or later",
+            };
+            format!(
+                "install {install},{} and add --container",
+                or_no_engine(wanted)
+            )
+        }
+        Presence::Foreign { wanted } => {
+            let install = match wanted {
+                None => "install Podman 4.0 or later, or ",
+                Some(_) => "",
+            };
+            format!(
+                "{install}let docker work with Docker (DOCKER_HOST, docker context),{} and add \
+                 --container",
+                or_no_engine(wanted)
+            )
+        }
+    }
+}
+
+/// The other way out for who chose an engine: another one may be usable. Part of
+/// a sentence, after a comma.
+///
+/// # Arguments
+///
+/// * `wanted` - The chosen engine; `None`: nothing to say
+fn or_no_engine(wanted: Option<Kind>) -> &'static str {
+    match wanted {
+        Some(_) => " or choose no engine (apvm config unset container-engine),",
+        None => "",
     }
 }
 
@@ -256,19 +330,47 @@ mod tests {
         BuildEvent::SystemBuild(system)
     }
 
-    /// The three states of an engine, with how each is added to a sentence.
-    const ENGINES: [(Presence, &str); 3] = [
+    /// What there may be of an engine, with how each is added to a sentence. A
+    /// chosen one is named, with the way out of that choice.
+    const ENGINES: [(Presence, &str); 7] = [
         (
             Presence::Usable(Kind::Docker),
             "add --container (docker is ready).",
         ),
         (
             Presence::Silent(Kind::Podman),
-            "add --container once podman answers (it is installed, but does not answer now).",
+            "add --container (podman is installed, but gave no usable answer in time: check that \
+             it runs).",
         ),
         (
-            Presence::Absent,
-            "install Docker or Podman and add --container.",
+            Presence::Absent { wanted: None },
+            "install Docker, or Podman 4.0 or later, and add --container.",
+        ),
+        (
+            Presence::Absent {
+                wanted: Some(Kind::Docker),
+            },
+            "install docker, or choose no engine (apvm config unset container-engine), and add \
+             --container.",
+        ),
+        (
+            Presence::Absent {
+                wanted: Some(Kind::Podman),
+            },
+            "install podman 4.0 or later, or choose no engine (apvm config unset \
+             container-engine), and add --container.",
+        ),
+        (
+            Presence::Foreign { wanted: None },
+            "install Podman 4.0 or later, or let docker work with Docker (DOCKER_HOST, docker \
+             context), and add --container.",
+        ),
+        (
+            Presence::Foreign {
+                wanted: Some(Kind::Docker),
+            },
+            "let docker work with Docker (DOCKER_HOST, docker context), or choose no engine \
+             (apvm config unset container-engine), and add --container.",
         ),
     ];
 
@@ -296,18 +398,18 @@ mod tests {
             (Some(((7, 4), (7, 2), None)), None),
             (Some(((8, 3), (8, 9), None)), None),
         ];
-        for on_windows in [false, true] {
+        for windows_way in [false, true] {
             for untrusted in [false, true] {
                 for (versions, in_container) in phps {
                     let mut system = SystemBuild::default();
-                    system.on_windows = on_windows;
+                    system.windows_way = windows_way;
                     system.untrusted = untrusted;
                     system.php = versions.and_then(|(used, lowest, pinned)| {
                         PhpDiffers::between(php(used), php(lowest), pinned.map(php))
                     });
                     assert_eq!(system.php.is_some(), versions.is_some());
                     let warned = usize::from(versions.is_some());
-                    let case = format!("{on_windows} {untrusted} {versions:?}");
+                    let case = format!("{windows_way} {untrusted} {versions:?}");
 
                     // It may not be recommended: only the warning
                     for is_advised in [false, true] {
@@ -327,7 +429,7 @@ mod tests {
                             ))
                         } else if let Some(php) = in_container {
                             Some(format!("To build with PHP {php}, {add}"))
-                        } else if on_windows {
+                        } else if windows_way {
                             Some(format!(
                                 "On Windows apvm packages wp-rocket in a way of its own. For the \
                                  build that macOS and Linux make, {add}"
@@ -349,6 +451,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn advice_for_code_of_others_tells_of_the_private_libraries_it_would_get() {
+        let mut system = SystemBuild::default();
+        system.untrusted = true;
+        system.presence = Some(Presence::Usable(Kind::Docker));
+        let line = " They also get the 3 private libraries backwpup needs, with their history, \
+                    and could send them out.";
+        for (plugin, end) in [
+            ("backwpup", line),
+            ("wp-rocket", ""),
+            ("imagify", ""),
+            ("nobody-knows-it", ""),
+        ] {
+            let told = recommendation(plugin, &system);
+            let expected = format!("Safer: add --container. {WHY_SAFER}{end}");
+            assert_eq!(told, Some(expected));
+        }
+        // Its own code does not have to be told
+        system.untrusted = false;
+        system.windows_way = true;
+        let told = recommendation("backwpup", &system).expect("advice");
+        assert!(!told.contains("libraries"), "{told}");
     }
 
     #[test]

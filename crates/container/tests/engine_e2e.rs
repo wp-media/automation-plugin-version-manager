@@ -114,12 +114,11 @@ async fn the_state_of_the_engine_is_told() {
             println!("{error}");
             assert_eq!(error.reason(), reason);
             // Starting one that no build would use helps nobody
-            let is_useless = ["notDocker", "tooOld"].contains(&error.reason());
-            let silent = error.engine().map(Presence::Silent);
-            let expected = if is_useless {
-                Some(Presence::Absent)
-            } else {
-                silent
+            let wanted = Some(kind);
+            let expected = match error.reason() {
+                "notDocker" => Some(Presence::Foreign { wanted }),
+                "tooOld" => Some(Presence::Absent { wanted }),
+                _ => error.engine().map(Presence::Silent),
             };
             assert_eq!(expected, Some(present));
         }

@@ -3960,7 +3960,7 @@ mod tests {
     fn requests_have_an_advisor_only_when_given_one() {
         let build = BuildRequest::new("p", "main", "/out");
         assert_eq!(build.advisor, None);
-        let advisor = Advisor::knowing(apvm_container::Presence::Absent);
+        let advisor = Advisor::knowing(apvm_container::Presence::Absent { wanted: None });
         let given = build.advise(Some(advisor.clone()));
         assert_eq!(given.advisor, Some(advisor.clone()));
         for given in [None, Some(advisor)] {

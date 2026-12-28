@@ -57,7 +57,10 @@ fn what_is_known_already_is_told_as_it_is() {
     for presence in [
         Presence::Usable(Podman),
         Presence::Silent(Docker),
-        Presence::Absent,
+        Presence::Absent { wanted: None },
+        Presence::Foreign {
+            wanted: Some(Docker),
+        },
     ] {
         assert_eq!(found(&Advisor::knowing(presence)), Some(presence));
     }
@@ -65,9 +68,10 @@ fn what_is_known_already_is_told_as_it_is() {
 
 #[test]
 fn only_one_with_the_same_look_is_equal() {
-    let one = Advisor::knowing(Presence::Absent);
+    let absent = Presence::Absent { wanted: None };
+    let one = Advisor::knowing(absent);
     assert_eq!(one, one.clone());
-    assert_ne!(one, Advisor::knowing(Presence::Absent));
+    assert_ne!(one, Advisor::knowing(absent));
     assert_ne!(one, Advisor::warn_only());
     assert_eq!(Advisor::warn_only(), Advisor::warn_only());
     let elsewhere = one.clone().on_windows(!cfg!(windows));

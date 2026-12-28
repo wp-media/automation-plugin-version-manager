@@ -559,6 +559,40 @@ fn another_php_is_followed_by_one_advice_and_the_cache_asks_no_engine() {
     assert!(!errors.contains("This system"), "{errors}");
 }
 
+/// With an engine that no build would use, the advice names the way out that
+/// there is, also of the choice in the config file.
+#[test]
+fn advice_without_a_usable_engine_can_be_followed() {
+    let lab = Lab::new();
+    needing_php_8(&lab);
+    let docker = lab.engine("docker");
+    docker.answer("version", "echo 'apvm-server Podman Engine;Conmon;Engine;'");
+    let podman = lab.engine("podman");
+    podman.answer("--version", "echo 'podman version 3.4.4'");
+    let unset = "or choose no engine (apvm config unset container-engine),";
+    let back = "let docker work with Docker (DOCKER_HOST, docker context),";
+    for (chosen, way) in [
+        (None, format!("install Podman 4.0 or later, or {back}")),
+        (
+            Some("podman"),
+            format!("install podman 4.0 or later, {unset}"),
+        ),
+        (Some("docker"), format!("{back} {unset}")),
+    ] {
+        if let Some(engine) = chosen {
+            lab.set("container-engine", engine);
+        }
+        let (_, errors) = lab.build(&["--no-cache"]);
+        let advice = format!("⚠ To build with PHP 8.0, {way} and add --container.\n");
+        assert_eq!(errors, format!("{OLDER_PHP}{advice}"), "{chosen:?}");
+    }
+
+    // Followed: Docker's program works with Docker again
+    docker.answer("version", "echo 'apvm-server Engine;containerd;runc;'");
+    let (text, _) = lab.build(&["--container"]);
+    assert!(text.contains("  Container: PHP 8.0 (docker)\n"), "{text}");
+}
+
 #[test]
 fn code_of_others_is_advised_once_before_it_runs_and_the_question_stays() {
     let lab = Lab::new();
@@ -622,15 +656,15 @@ fn code_of_others_is_advised_once_before_it_runs_and_the_question_stays() {
 /// Whatever stands in for an engine: the build goes on after a second, nothing
 /// it started is left, and none of its words is repeated.
 #[test]
-fn an_engine_that_hangs_or_babbles_does_not_answer_and_delays_nothing() {
+fn an_engine_that_hangs_or_babbles_is_not_called_ready_and_delays_nothing() {
     let lab = Lab::new();
     let docker = lab.engine("docker");
     let clone = clone_of(&lab);
     let approved: Vec<&str> = clone.iter().map(String::as_str).collect();
     let approved = [&approved[..], &["--trust-fork"]].concat();
     let advice = format!(
-        "⚠ Safer: add --container once docker answers (it is installed, but does not answer \
-         now). {TAIL}\n"
+        "⚠ Safer: add --container (docker is installed, but gave no usable answer in time: \
+         check that it runs). {TAIL}\n"
     );
     let pids = lab.sandbox.scratch().join("pids");
     let hangs = format!(

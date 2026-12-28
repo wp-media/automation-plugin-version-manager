@@ -12,7 +12,7 @@
     },
     {
       "kind": "container_advice",
-      "message": "Safer: add --container once docker answers (it is installed, but does not answer now). The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code."
+      "message": "Safer: add --container (docker is installed, but gave no usable answer in time: check that it runs). The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code."
     }
   ]
 }

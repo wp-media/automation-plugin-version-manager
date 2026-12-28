@@ -206,8 +206,8 @@ async fn tell_system(
 ) {
     let php = other_php(spec, runner).await;
     let untrusted = spec.strip_credentials;
-    let on_windows = advisor.is_on_windows();
-    let is_reason = untrusted || on_windows || php.is_some_and(|php| php.container.is_some());
+    let windows_way = advisor.is_on_windows() && spec.builder.has_windows_way();
+    let is_reason = untrusted || windows_way || php.is_some_and(|php| php.container.is_some());
     let presence = match is_reason {
         true => advisor.presence().await,
         false => None,
@@ -216,7 +216,7 @@ async fn tell_system(
         reporter.report(&BuildEvent::SystemBuild(SystemBuild {
             php,
             untrusted,
-            on_windows,
+            windows_way,
             presence,
         }));
     }
@@ -493,6 +493,7 @@ mod tests {
         default: Option<&'static str>,
         detected: Option<&'static str>,
         overrides: bool,
+        windows_way: bool,
         variants: Vec<BuildVariant>,
     }
 
@@ -503,6 +504,7 @@ mod tests {
                 default: None,
                 detected: None,
                 overrides: false,
+                windows_way: false,
                 variants: vec![],
             }
         }
@@ -532,6 +534,9 @@ mod tests {
         }
         fn main_file(&self) -> Option<&'static str> {
             Some("f")
+        }
+        fn has_windows_way(&self) -> bool {
+            self.windows_way
         }
         fn variants(&self) -> Vec<BuildVariant> {
             self.variants.clone()
@@ -763,12 +768,13 @@ mod tests {
             "a_system_build_tells_what_there_is_to_know_and_asks_for_an_engine_with_a_reason";
         in_child(module_path!(), name, |tools| {
             let php = |major, minor| PhpVersion { major, minor };
-            let run = |used: &str, untrusted: bool, advisor: &Advisor| {
+            let run = |used: &str, untrusted: bool, has_way: bool, advisor: &Advisor| {
                 tools.composer_with_php(used);
                 let workspace = workspace_with_source();
                 let main_file = "<?php\n/*\nPlugin Name: P\nRequires PHP: 7.2\n*/\n";
                 std::fs::write(workspace.repo_path().join("f"), main_file).unwrap();
-                let builder = FakeBuilder::new(VersionRequirement::Required);
+                let mut builder = FakeBuilder::new(VersionRequirement::Required);
+                builder.windows_way = has_way;
                 let mut spec = spec(&workspace, &builder, false);
                 spec.strip_credentials = untrusted;
                 spec.advisor = Some(advisor);
@@ -785,25 +791,31 @@ mod tests {
                 told.into_inner().unwrap()
             };
             let usable = Presence::Usable(Kind::Podman);
-            for on_windows in [false, true] {
+            // Windows is a reason only for a plugin with a way of its own there
+            for (on_windows, has_way) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let windows_way = on_windows && has_way;
                 for untrusted in [false, true] {
                     // The lowest PHP, one that a container has too, another
                     for (used, minor) in [("7.2.1", 2), ("7.4.1", 4), ("7.3.1", 3)] {
                         let php = PhpDiffers::between(php(7, minor), php(7, 2), None);
-                        let is_reason = untrusted || on_windows || minor == 3;
+                        let is_reason = untrusted || windows_way || minor == 3;
                         for presence in [Some(usable), None] {
                             let advisor =
                                 presence.map_or_else(Advisor::warn_only, Advisor::knowing);
-                            let told = run(used, untrusted, &advisor.on_windows(on_windows));
+                            let told =
+                                run(used, untrusted, has_way, &advisor.on_windows(on_windows));
                             let presence = presence.filter(|_| is_reason);
                             let is_told = php.is_some() || untrusted || presence.is_some();
                             let expected = is_told.then_some(SystemBuild {
                                 php,
                                 untrusted,
-                                on_windows,
+                                windows_way,
                                 presence,
                             });
-                            let case = format!("{on_windows} {untrusted} {used} {presence:?}");
+                            let case =
+                                format!("{on_windows} {has_way} {untrusted} {used} {presence:?}");
                             assert_eq!(told, Vec::from_iter(expected), "{case}");
                         }
                     }

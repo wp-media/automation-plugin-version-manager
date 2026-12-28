@@ -260,9 +260,10 @@ pub struct SystemBuild {
     pub php: Option<PhpDiffers>,
     /// The code is not trusted by its source: an approval let it run here.
     pub untrusted: bool,
-    /// This system is Windows, where a plugin is packaged in another way than
-    /// on macOS, on Linux and in a container.
-    pub on_windows: bool,
+    /// This system is Windows, where this plugin is packaged in another way than
+    /// on macOS, on Linux and in a container
+    /// ([`Builder::has_windows_way`](crate::build::plugins::Builder::has_windows_way)).
+    pub windows_way: bool,
     /// The engine for a container, where one can be recommended for any of
     /// these reasons; else `None`, and no engine was asked.
     pub presence: Option<Presence>,

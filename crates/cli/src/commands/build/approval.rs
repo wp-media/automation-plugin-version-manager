@@ -23,11 +23,11 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, IsTerminal};
 
-use apvm_core::projects::{Project, ProjectRegistry};
+use apvm_core::projects::Project;
 use apvm_core::{Advisor, Error, ForkApproval};
 use apvm_sites::printable;
 
-use super::advice::{CONTAINER_ADVICE, on_refusal};
+use super::advice::{CONTAINER_ADVICE, on_refusal, private_libraries};
 use super::container::advice;
 use super::json::BuildNotes;
 use crate::color::{self, Color};
@@ -407,18 +407,8 @@ fn what_runs(whose: &str, registry: &str, place: Place<'_>) -> String {
 ///
 /// * `registry` - The plugin's registry repository (`owner/repo`)
 fn gets_libraries(registry: &str) -> Option<String> {
-    let known = ProjectRegistry::with_known_projects();
-    let project = known
-        .list()
-        .find(|project| registry_name(project) == registry)?;
-    let count = project.builder.private_libraries().len();
-    (count > 0).then(|| {
-        format!(
-            "It also gets the {count} private libraries {} needs, with their history, and could \
-             send them out.",
-            project.name
-        )
-    })
+    let libraries = private_libraries(|project| registry_name(project) == registry)?;
+    Some(format!("It also gets {libraries}."))
 }
 
 /// What a refused fork PR is: the fields of [`Error::ForkNotApproved`].
@@ -481,7 +471,10 @@ where
     loop {
         let result = attempt(approval.clone(), first).await;
         let advice = match &result {
-            Err(error) => on_refusal(error, terms.advisor).await,
+            Err(error) => {
+                let is_it = |project: &Project| registry_name(project) == terms.registry;
+                on_refusal(error, terms.advisor, is_it).await
+            }
             Ok(_) => None,
         };
         if let (Some(told), Some(advice)) = (terms.told, &advice) {
@@ -1072,12 +1065,19 @@ mod tests {
             (Presence::Usable(Kind::Docker), "Safer: add --container."),
             (
                 Presence::Silent(Kind::Podman),
-                "Safer: add --container once podman answers (it is installed, but does not answer \
-                 now).",
+                "Safer: add --container (podman is installed, but gave no usable answer in time: \
+                 check that it runs).",
             ),
             (
-                Presence::Absent,
-                "Safer: install Docker or Podman and add --container.",
+                Presence::Absent { wanted: None },
+                "Safer: install Docker, or Podman 4.0 or later, and add --container.",
+            ),
+            (
+                Presence::Absent {
+                    wanted: Some(Kind::Podman),
+                },
+                "Safer: install podman 4.0 or later, or choose no engine (apvm config unset \
+                 container-engine), and add --container.",
             ),
         ] {
             let advisor = Advisor::knowing(presence);
@@ -1113,15 +1113,52 @@ mod tests {
         }
     }
 
+    /// Who follows the advice gives them to that code: in the question a line
+    /// more, and after the refusal.
+    #[tokio::test]
+    async fn the_advice_tells_of_the_private_libraries_that_the_code_would_get() {
+        let line = "They also get the 3 private libraries backwpup needs, with their history, and \
+                    could send them out.";
+        let advisor = Advisor::knowing(Presence::Usable(Kind::Docker));
+        for (registry, count) in [("wp-media/backwpup-pro", 1), (REGISTRY, 0)] {
+            for index in 0..3 {
+                for answer in [None, Some(false)] {
+                    let told = BuildNotes::default();
+                    let terms = Terms {
+                        told: Some(&told),
+                        registry,
+                        ..terms(false, &advisor)
+                    };
+                    let mut asked = String::new();
+                    let mut ask = |question: &str| {
+                        asked = question.to_string();
+                        Ok(answer)
+                    };
+                    let refuse = |_, _| async {
+                        Err::<(), _>(refusals(false).into_iter().nth(index).expect("three"))
+                    };
+                    let refused = run_approved(terms, &mut ask, refuse).await;
+                    let refused = refused.expect_err("refused").to_string();
+                    let end = format!("holds this code.\n   {line}\n   Commit: ");
+                    assert_eq!(asked.matches(&end).count(), count, "{asked}");
+                    let after = if answer.is_none() { count } else { 0 };
+                    assert_eq!(refused.matches(line).count(), after, "{refused}");
+                    let notes = told.take(true);
+                    assert_eq!(notes[0].message.ends_with(line), count == 1);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn without_a_known_commit_the_advice_follows_the_refusal() {
-        let advisor = Advisor::knowing(Presence::Absent);
+        let advisor = Advisor::knowing(Presence::Absent { wanted: None });
         let refusals: [&dyn Fn() -> Error; 2] = [&|| not_approved(None), &|| source_refused(None)];
         for refusal in refusals {
             let (result, asked, told) = run_advised(&advisor, refusal, Some(true)).await;
             let refused = result.expect_err("no commit to approve").to_string();
             assert!(
-                refused.contains("\nSafer: install Docker or Podman"),
+                refused.contains("\nSafer: install Docker, or Podman"),
                 "{refused}"
             );
             assert_eq!((asked.len(), told.len()), (0, 1));
@@ -1161,11 +1198,19 @@ mod tests {
             ),
             (
                 Presence::Silent(Kind::Docker),
-                "Add --container once docker answers (it is installed, but does not answer now).",
+                "Add --container (docker is installed, but gave no usable answer in time: check that \
+                 it runs).",
             ),
             (
-                Presence::Absent,
-                "Install Docker or Podman and add --container.",
+                Presence::Absent { wanted: None },
+                "Install Docker, or Podman 4.0 or later, and add --container.",
+            ),
+            (
+                Presence::Foreign {
+                    wanted: Some(Kind::Docker),
+                },
+                "Let docker work with Docker (DOCKER_HOST, docker context), or choose no engine \
+                 (apvm config unset container-engine), and add --container.",
             ),
         ] {
             let advisor = Advisor::knowing(presence);

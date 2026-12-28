@@ -645,7 +645,7 @@ impl InstallArgs {
                 if packager.in_container() != InContainer::Unknown
                     && let Err(error) = request.check_possible(registry)
                 {
-                    return Err(refused(error, packager.advisor()).await);
+                    return Err(refused(error, packager.advisor(), &request.project).await);
                 }
                 Some((source, packager, declared))
             }
@@ -731,8 +731,9 @@ impl InstallArgs {
 ///
 /// * `error` - Why it is not possible
 /// * `advisor` - Whether a container may be recommended, and its engine
-async fn refused(error: apvm_core::Error, advisor: &Advisor) -> Failure {
-    let advice = on_refusal(&error, advisor).await;
+/// * `plugin` - The plugin's name
+async fn refused(error: apvm_core::Error, advisor: &Advisor, plugin: &str) -> Failure {
+    let advice = on_refusal(&error, advisor, |project| project.name == plugin).await;
     let failure = Failure::from(error);
     match advice {
         Some(advice) => failure.advised(advice),

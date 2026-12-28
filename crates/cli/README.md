@@ -188,11 +188,25 @@ switches, asks or waits.
 | of [untrusted code](#git-reference-formats) | `Safer: add --container. The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code.` In the question; after the refusal when nobody can be asked; before the build commands with `--trust-fork` |
 | with [another PHP](#the-systems-php) than the plugin's lowest one | `To build with PHP 7.4, add --container (docker is ready).` After the warning |
 | on Windows, of Imagify, which cannot be built there | `Add --container (docker is ready).` After the error |
-| on Windows, of another plugin | `On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and Linux make, add --container (docker is ready).` |
+| on Windows, of WP Rocket, which is packaged in another way there | `On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and Linux make, add --container (docker is ready).` |
 
-- An engine that is installed but gives no answer: `add --container once docker answers (it is installed,
-  but does not answer now)`; none: `install Docker or Podman and add --container`. The look for one takes at
-  most a second, once per command, and only when there is something to recommend.
+- Of `backwpup`, untrusted code would also get private libraries, so the advice adds `They also get the 3
+  private libraries backwpup needs, with their history, and could send them out.`
+- **Without a usable engine** it says instead:
+  - installed, but stopped, slow or not yours to use: `add --container (docker is installed, but gave no usable
+    answer in time: check that it runs)`
+  - none, or a Podman before 4.0: `install Docker, or Podman 4.0 or later, and add --container`
+  - the one in `container-engine` is missing: `install podman 4.0 or later, or choose no engine (apvm config unset
+    container-engine), and add --container`
+  - `docker` works with another engine: `install Podman 4.0 or later, or let docker work with Docker (DOCKER_HOST,
+    docker context), and add --container`; with `docker` in `container-engine`: `let docker work with Docker (…), or
+    choose no engine (…), and add --container`
+- **The look for an engine** takes at most a second, once per command, and only when there is something to
+  recommend. It asks the engine your settings name (`DOCKER_HOST`, the context, `CONTAINER_HOST`), so it may connect
+  to another machine, or wake an engine that starts on demand (systemd's `docker.socket`, OrbStack).
+- **Of `backwpup` it can recommend what then fails:** if your GitHub token cannot read its private libraries (or there
+  is none), and for versions before 4.1.1, which have no container build. apvm does not check either
+  before it recommends.
 - **Not** with `--no-container`, for a plugin without such a build, where apvm runs in a container
   itself, or with an unknown `container-engine`. Nor when nothing is built (cache, release), but the
   question about a fork's PR comes before the look into the cache. About the PHP not

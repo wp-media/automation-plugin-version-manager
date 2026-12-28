@@ -721,8 +721,8 @@ fn a_platform_that_cannot_build_the_plugin_is_told_how_to_get_a_container() {
         ),
         (
             false,
-            |_, _| Advisor::knowing(Presence::Absent),
-            Some("Install Docker or Podman and add --container."),
+            |_, _| Advisor::knowing(Presence::Absent { wanted: None }),
+            Some("Install Docker, or Podman 4.0 or later, and add --container."),
         ),
         (true, ready, None),
     ] {

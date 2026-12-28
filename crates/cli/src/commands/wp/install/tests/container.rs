@@ -219,15 +219,16 @@ fn an_unreadable_config_file_stops_the_build_that_would_follow_it_but_no_plan() 
 #[test]
 fn a_container_is_recommended_for_a_known_plugin_unless_declined() {
     use apvm_core::container::Presence;
+    let absent = Presence::Absent { wanted: None };
     for (args, inside, presence) in [
-        (&["imagify", "develop"][..], false, Some(Presence::Absent)),
+        (&["imagify", "develop"][..], false, Some(absent)),
         (&["imagify", "develop"], true, None),
         (&["imagify", "develop", "--no-container"], false, None),
         (&["wp-rocket", "develop", "--container"], false, None),
     ] {
         let context = BuildContext {
             is_inside: if inside { || true } else { || false },
-            recommend: |_, _| Advisor::knowing(Presence::Absent),
+            recommend: |_, _| Advisor::knowing(Presence::Absent { wanted: None }),
             ..context_recording(&Rc::default())
         };
         let registry = ProjectRegistry::with_known_projects();

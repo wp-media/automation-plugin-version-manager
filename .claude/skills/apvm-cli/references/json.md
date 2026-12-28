@@ -146,7 +146,7 @@ The key is absent when there are none.
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
-| `container_advice` | `build`, `wp install` | a build on this system would better run in a container (`--container`), and whether an engine is ready, silent or missing: for untrusted code (also when the question said it, or the build was refused), after `php_differs`, on Windows. One per build |
+| `container_advice` | `build`, `wp install` | a build on this system would better run in a container (`--container`), and whether an engine is ready, silent or missing: for untrusted code (also when the question said it, or the build was refused), after `php_differs`, for WP Rocket and Imagify on Windows. One per build |
 | `container_image` | `build`, `wp install` | the image for builds in a container is made now, once: what is downloaded, needed and kept, by which engine |
 | `container_not_nested` | `build`, `wp install` | `container` is `true` in config, but apvm runs in a container itself, so it built there |
 | `config_unreadable` | `wp install` | the config file cannot be read or is not valid, so the build will be refused until it is repaired, with `--no-container` too. The plan goes on. Why is only on stderr, as it may quote a secret |
