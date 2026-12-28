@@ -38,7 +38,13 @@ pub const CLEAN_KEYS: &[&str] = &["olderThan", "project", "dryRun", "target"];
 /// Keys `gc()` and `verify()` accept.
 pub const CHECKSUM_KEYS: &[&str] = &["checksum"];
 /// Keys of an `ApvmConfig` (`open()` reads only `cacheDir`).
-pub const CONFIG_KEYS: &[&str] = &["cacheDir", "cacheEnabled", "githubToken"];
+pub const CONFIG_KEYS: &[&str] = &[
+    "cacheDir",
+    "cacheEnabled",
+    "githubToken",
+    "container",
+    "containerEngine",
+];
 
 /// One option as read from JS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,13 +86,31 @@ impl Default for CleanFields {
 ///
 /// # Errors
 ///
-/// A message naming `what` when `value` is not an object (or is an array),
-/// is not a plain object, or has a key outside `allowed`.
+/// Those of [`read_plain`], and a message naming `what` for a key outside
+/// `allowed`.
 pub fn read_object<'env>(
     value: Option<Unknown<'env>>,
     what: &str,
     allowed: &[&str],
 ) -> Result<Option<Object<'env>>, String> {
+    let Some((object, keys)) = read_plain(value, what)? else {
+        return Ok(None);
+    };
+    check_keys(&keys, allowed, what)?;
+    Ok(Some(object))
+}
+
+/// `value` as a plain object with its [`own_keys`], which the caller checks:
+/// `Ok(None)` when absent (`undefined` or `null`).
+///
+/// # Errors
+///
+/// A message naming `what` when `value` is not an object (or is an array), or
+/// is not a plain object.
+pub fn read_plain<'env>(
+    value: Option<Unknown<'env>>,
+    what: &str,
+) -> Result<Option<(Object<'env>, Vec<String>)>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -100,8 +124,7 @@ pub fn read_object<'env>(
     let (prototype, grandparent) = prototype_kinds(&object).map_err(|e| e.to_string())?;
     check_plain(prototype, grandparent, what)?;
     let keys = own_keys(&object).map_err(|e| e.to_string())?;
-    check_keys(&keys, allowed, what)?;
-    Ok(Some(object))
+    Ok(Some((object, keys)))
 }
 
 /// The own enumerable string keys of `object`, the ones options are read

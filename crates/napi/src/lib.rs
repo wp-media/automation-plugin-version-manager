@@ -10,6 +10,8 @@
 //! - **Progress callbacks**: Build progress events are delivered via a
 //!   thread-safe callback function, allowing real-time build monitoring.
 //! - **Cancellable**: `build()` and `warmCache()` take an `AbortSignal`.
+//! - **Containers**: with `container`, a build's commands run in a throwaway
+//!   container of Docker or Podman, with the plugin's lowest PHP.
 //! - **Type-safe**: Full TypeScript type definitions are generated automatically.
 //! - **Error-safe**: All Rust errors are converted to JavaScript exceptions
 //!   without crashing the Node.js process.
@@ -78,6 +80,7 @@ mod cache;
 mod cache_input;
 mod cache_types;
 mod config;
+mod container;
 mod error;
 mod intrinsics;
 mod license;
