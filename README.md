@@ -473,7 +473,7 @@ The CLI and NAPI bindings resolve a GitHub token from multiple sources, checked 
 4. **`gh auth token`** command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
 5. **gh CLI config file** — `~/.config/gh/hosts.yml`
 
-A token is **required** for private repositories (e.g., BackWPup, or a private `--from-repo` repository), except for `--repo` builds, which never use one. It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
+A token is **required** for private repositories (e.g., BackWPup, or a private `--from-repo` repository), except for `--repo` builds, which use one only for the private libraries of BackWPup [in a container](crates/cli/README.md#in-a-container). It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
 
 ### Debug Logging
 

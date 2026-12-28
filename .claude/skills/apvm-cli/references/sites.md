@@ -1516,9 +1516,9 @@ PLUGINS group): the zips', then the build's.
   `Source` line ends with `; in a container)`, or `; in a container unless it is a
   release)` for a version such as `backwpup 5.6.8`, which is only downloaded if it is one;
   `release:…` says nothing of a container and uses none. The run log's `build:` line ends
-  with ` container yes` or ` container unless-release`. Before any site (exit 1):
-  `backwpup cannot be built in a container yet. …` (`container_failed`), and
-  `--container` where apvm runs in a container itself (`container_unavailable`). Docker or
+  with ` container yes` or ` container unless-release`. Refused before any site (exit 1):
+  `--container` where apvm runs in a container itself (`container_unavailable`). For BackWPup's
+  private libraries, and what untrusted code of it is asked and warned about, see there. Docker or
   Podman is asked when the build starts, so not for `--dry-run` nor a cached build; when it
   cannot be used, the texts are `apvm build`'s, the line `Or use --no-container: …` for
   trusted code included, and no site is locked or changed. Ctrl-C ends the container too.

@@ -978,11 +978,11 @@ pub trait Builder: Send + Sync {
     /// too, once it is approved, with fewer branches. So this is a fixed list:
     /// one that the plugin's files named could ask for any private repository.
     ///
-    /// Only a Composer that runs with `COMPOSER_HOME=/work/composer` and
-    /// without `--prefer-dist` finds them. It clones them, so
-    /// [`container_commands`](Self::container_commands) must replace each in
-    /// `vendor` by its archive (`git archive`) before a zip is made: a clone has
-    /// its `.git` and the files that `export-ignore` keeps out of an archive.
+    /// Only a Composer that runs with `COMPOSER_HOME=/work/composer` finds them.
+    /// It installs the archives that `composer.lock` names, as on a system with a
+    /// token; a checkout whose `composer.lock` does not name them is refused. With
+    /// `--prefer-source` it clones: then `vendor` also has a `.git` with the
+    /// history, which the commands must keep out of the zip.
     ///
     /// # Default
     ///
@@ -1857,7 +1857,7 @@ mod tests {
         for (builder, supported) in [
             (&WpRocketBuilder as &dyn Builder, true),
             (&ImagifyBuilder, true),
-            (&BackWPupBuilder, false), // its private libraries are missing there
+            (&BackWPupBuilder, true),
         ] {
             assert_eq!(builder.supports_container(), supported);
             let zips = builder.container_artifacts(&context, "1.2.3", &[]);

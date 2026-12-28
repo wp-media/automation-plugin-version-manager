@@ -49,7 +49,7 @@ pub struct BuildContainerArgs {
     /// and tells what that costs before (`apvm container` shows and removes
     /// it). Cached apart from builds on this system; a cached one needs no
     /// Docker or Podman. A release is only downloaded, so it uses no container.
-    /// Not for backwpup yet, nor where apvm runs in a container itself.
+    /// Not where apvm runs in a container itself.
     ///
     /// Make it the default with `apvm config set container true`, and choose
     /// one of two engines with `apvm config set container-engine podman`.

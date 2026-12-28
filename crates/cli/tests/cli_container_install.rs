@@ -238,25 +238,11 @@ fn without_an_engine_no_site_is_touched_and_nothing_is_built_here_instead() {
 }
 
 #[test]
-fn what_has_no_container_build_is_refused_before_any_site_but_for_its_releases() {
+fn a_plan_says_where_it_is_built_if_it_is_no_release() {
     let Some(shop) = Shop::new() else { return };
     let docker = shop.engine("docker");
-    let pro = |git_ref| ["backwpup", git_ref, "--variants", "pro-en"];
-    let not_supported = "Error: backwpup cannot be built in a container yet. Leaving out the \
-        container builds it on this machine, with your permissions: only for code you trust\n";
-    let refused = |more: &[&str]| {
-        for dry in [&[][..], &["--dry-run"]] {
-            let out = shop.run(&[&pro("branch:develop"), more, dry].concat(), 1);
-            assert_eq!(stderr(&out), not_supported);
-            assert_eq!(stdout(&out), "");
-        }
-    };
-    refused(&["--container"]);
     shop.set("container", "true");
-    refused(&[]);
-    assert_eq!(shop.lab.wp_calls(), [""; 0], "a site was reached");
-    assert!(shop.lab.run_logs().is_empty(), "a run was logged");
-
+    let pro = |git_ref| ["backwpup", git_ref, "--variants", "pro-en"];
     // A release is only downloaded, and only the lookup tells what a version is
     let rocket = |git_ref| ["wp-rocket", git_ref, "--ver", "1.0"];
     let version = "; in a container unless it is a release)\n\n";
@@ -264,6 +250,7 @@ fn what_has_no_container_build_is_refused_before_any_site_but_for_its_releases()
         (pro("release:v5.6.8"), &[][..], ")\n\n", "no-cache no"),
         (pro("release:latest"), &["--container"], ")\n\n", "no"),
         (pro("5.6.8"), &[], version, " container unless-release"),
+        (pro("branch:develop"), &[], IN_CONTAINER, " container yes"),
         // apvm downloads no release of WP Rocket
         (rocket("v3.20.1"), &[], IN_CONTAINER, " container yes"),
     ] {
@@ -393,6 +380,53 @@ fn code_of_others_is_asked_about_as_for_a_container_and_yes_to_the_plan_is_no_an
     assert!(told.contains("; not cached; in a container)"), "{told}");
     assert_eq!(shop.places(), [true]);
     assert_eq!(shop.lab.wp_plugins(), "wp-rocket inactive\n");
+}
+
+/// The three private libraries of BackWPup: the question names them (T7), and
+/// so does a warning once the code is approved (T8), before they are fetched.
+#[test]
+fn code_of_others_for_backwpup_is_told_of_as_getting_its_private_libraries() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let main = "<?php\n/*\nPlugin Name: BackWPup\nRequires PHP: 7.4\n*/\n";
+    for (name, content) in [
+        ("backwpup.php", main),
+        ("composer.lock", r#"{"packages":[]}"#),
+    ] {
+        fs::write(shop.repo.join(name), content).expect("a file");
+    }
+    git(&shop.repo, &["add", "."]);
+    git(&shop.repo, &["commit", "-q", "-m", "BackWPup"]);
+    let origin = "https://github.com/jay/backwpup-pro";
+    git(&shop.repo, &["remote", "add", "origin", origin]);
+    let repo = shop.repo.to_str().expect("UTF-8");
+    let clone = ["backwpup", "HEAD", "--variants", "free", "--repo", repo];
+    let clone = [&clone[..], &["-y", "--container"]].concat();
+
+    let gets = "gets the 3 private libraries backwpup needs, with their history, and could send \
+        them out.";
+    let terminal = Terminal::with(b"").then_at("[y/N]", b"n\n");
+    let out = terminal.run_on(shop.command(&clone), Streams::ALL);
+    let told = terminal.told().replace("\r\n", "\n");
+    assert_eq!(out.status.code(), Some(1), "{told}");
+    let question = format!("you install it on.\n   It also {gets}\n   Commit: ");
+    assert!(told.contains(&question), "{told}");
+    assert_eq!(calls(&docker), 0, "no engine before a yes");
+
+    // Without a token none can be fetched
+    let out = shop.run(&[&clone[..], &["--trust-fork", "--json"]].concat(), 1);
+    let warning = format!("This code {gets}");
+    let errors = stderr(&out);
+    let warned = errors.find(&format!("⚠ {warning}\n")).expect("a warning");
+    let needs = "backwpup needs the private repository wp-media/backwpup-archiver, which apvm's \
+        GitHub token cannot read";
+    assert!(errors.find(needs).expect("an error") > warned, "{errors}");
+    let document = lab::json(&out);
+    assert_eq!(document["error"]["code"], "build_failed");
+    let notice = json!({"kind": "build", "message": warning});
+    let notices = document["notices"].as_array().expect("notices");
+    assert!(notices.contains(&notice), "{document}");
+    shop.assert_site_untouched();
 }
 
 #[test]

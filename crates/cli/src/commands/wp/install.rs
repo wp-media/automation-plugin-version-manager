@@ -277,9 +277,8 @@ const CONTAINER_LONG_HELP: &str = "With <PLUGIN>: run the plugin's build command
      your network and services on this machine. The sites get the zip they made: untrusted code \
      still asks first (see --trust-fork).\n\n\
      Docker or Podman is asked once the plan is confirmed; without one nothing is built and no \
-     site is changed. A cached build needs neither, and a release is only downloaded. Not for \
-     backwpup yet, nor where apvm runs in a container itself: refused before any site is \
-     reached.\n\n\
+     site is changed. A cached build needs neither, and a release is only downloaded. Not \
+     where apvm runs in a container itself: refused before any site is reached.\n\n\
      Make it the default with `apvm config set container true`, for `apvm build` too.";
 
 /// `--no-container`'s help in `wp install`.

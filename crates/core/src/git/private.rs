@@ -122,6 +122,48 @@ async fn fetch_from(url: &str, history: History, auth: &TokenAuth, into: &Path) 
     Ok(scratch.close()?)
 }
 
+/// Write the archive of a commit that GitHub gives for it: a zip with one folder,
+/// without what the library's `export-ignore` leaves out.
+///
+/// Nothing this machine or its user configured plays a part: line ends and
+/// attributes would change the files.
+///
+/// # Arguments
+///
+/// * `repo` - The bare repository ([`fetch`])
+/// * `commit` - The commit's full hash
+/// * `to` - The zip to write, an absolute path
+///
+/// # Errors
+///
+/// Git's words, as when `repo` does not have the commit.
+pub(crate) async fn archive(
+    repo: &Path,
+    commit: &str,
+    to: &Path,
+) -> std::result::Result<(), Shown> {
+    let mut git = super::tokio_command();
+    git.env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .args(["-c", "core.attributesFile=/dev/null"])
+        .args(["-c", "core.autocrlf=false", "-c", "core.eol=lf"])
+        .arg("-C")
+        .arg(repo)
+        .args(["--git-dir=.", "archive", "--format=zip"])
+        .args(["--prefix=library/", "--output"])
+        .arg(to)
+        .arg(commit);
+    let out = crate::process::output(&mut git)
+        .await
+        .map_err(|error| Shown::text(&error.to_string()))?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(Shown::text(&String::from_utf8_lossy(&out.stderr))),
+    }
+}
+
 /// Make an empty bare repository at `root`.
 ///
 /// # Errors

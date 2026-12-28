@@ -205,7 +205,8 @@ pub(crate) fn possible(project: &Project, inside: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::plugins::WpRocketBuilder;
+    use crate::build::plugins::{BuildArtifact, Builder, WpRocketBuilder};
+    use crate::build::{BuildContext, BuildStep};
     use crate::projects::ProjectRegistry;
 
     #[test]
@@ -230,9 +231,35 @@ mod tests {
         }
     }
 
+    /// A builder that says nothing about a container. All that apvm knows have
+    /// a container build.
+    struct Plain;
+
+    impl Builder for Plain {
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            Vec::new()
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            Vec::new()
+        }
+        fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn a_plugin_without_a_container_build_and_any_inside_a_container_is_refused() {
-        let registry = ProjectRegistry::with_known_projects();
+        let mut registry = ProjectRegistry::with_known_projects();
+        registry.register(Project {
+            name: "plain".to_string(),
+            repo_url: "https://github.com/o/plain.git".to_string(),
+            owner: "o".to_string(),
+            repo: "plain".to_string(),
+            default_branch: "main".to_string(),
+            is_private: false,
+            has_releases: false,
+            builder: Box::new(Plain),
+        });
         let outcome = |name, inside| match possible(registry.get(name).unwrap(), inside) {
             Ok(()) => "possible",
             Err(Error::Container { error, untrusted }) => {
@@ -244,7 +271,8 @@ mod tests {
         for (name, outside) in [
             ("wp-rocket", "possible"),
             ("imagify", "possible"),
-            ("backwpup", "notSupported"),
+            ("backwpup", "possible"),
+            ("plain", "notSupported"),
         ] {
             assert_eq!(outcome(name, false), outside, "{name}");
             assert_eq!(outcome(name, true), "insideContainer", "{name}");

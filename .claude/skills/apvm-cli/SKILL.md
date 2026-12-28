@@ -142,7 +142,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
 | `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Also in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
 | `--no-license`      | Leave the [default license](#wp-rocket-with-its-license---license) out of the zip, if one is set. Every plugin, `--warm-cache` too; **conflicts with `--license`**. Also in `apvm wp install`. |
-| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Not `backwpup` yet. Also in `apvm wp install`. See [below](#in-a-container---container). |
+| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Also in `apvm wp install`. See [below](#in-a-container---container). |
 | `--no-container`    | Build on this system though `container` is `true` in config. **Conflicts with `--container`.** Also in `apvm wp install`. |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
@@ -200,7 +200,19 @@ plugin's lowest one, and when build tools are missing.
   `Note: apvm runs in a container itself, so it builds here`.
 - An unknown name in config `container-engine` (by hand, or from a newer apvm) stops a build only
   when it needs an engine: not a release, nor one from the cache.
-- `backwpup`: `backwpup cannot be built in a container yet. …` (`container_failed`).
+- `backwpup` needs three private libraries: apvm fetches them with its GitHub token (also for
+  `--repo`), which stays outside. No token, or one that cannot read them: `backwpup needs the private
+  repository wp-media/…, which apvm's GitHub token cannot read: use a token that can`
+  (`build_failed`). Untrusted code gets them too: the question adds `It also gets the 3 private
+  libraries backwpup needs, with their history, and could send them out.`, and the build warns `⚠ This
+  code gets the 3 private libraries …` (`--json`: a `build` notice).
+- `build_failed` too without a usable `composer.lock` (`backwpup needs its composer.lock for a build
+  in a container, …`), or one that does not name GitHub's archive of a library (`backwpup's
+  composer.lock does not name GitHub's archive of inpsyde/…`): update that library with a Composer that
+  has a GitHub token. Versions before 4.1.1 need other private libraries: not in a container.
+- **On the system** Composer needs a GitHub token of its own for them (`composer config --global
+  github-oauth.github.com <TOKEN>`), as apvm does not hand its own to it; `--container` is the way
+  without it.
 - `apvm wp install <PLUGIN> <GIT_REF>` takes both options and the config the same way
   ([details](references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds)): a build that
   is not possible in a container touches no site.

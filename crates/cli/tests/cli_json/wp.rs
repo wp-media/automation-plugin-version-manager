@@ -7,7 +7,8 @@ use apvm_container::test_support::FakeEngine;
 use serde_json::{Value, json};
 
 use crate::build::{
-    OTHER_PHP, add_licensed, add_repository, needs_php, script_of, told, use_other_php,
+    OTHER_PHP, add_foreign_backwpup, add_licensed, add_repository, needs_php, script_of, told,
+    use_other_php,
 };
 use crate::common::key;
 use crate::common::terminal::Terminal;
@@ -68,6 +69,13 @@ fn cached_in_container() -> Option<Scene> {
     assert_exit(&scene.run("build", &args, Stderr::Open), 0);
     let docker = scene.sandbox().scratch().join("bin/docker");
     fs::remove_file(docker).expect("the engine");
+    Some(scene)
+}
+
+/// [`site`], and a BackWPup of others to build in a container.
+fn foreign_backwpup() -> Option<Scene> {
+    let scene = site()?;
+    add_foreign_backwpup(&scene, "1.0");
     Some(scene)
 }
 
@@ -205,17 +213,21 @@ pub const ROWS: &[Row] = &[
                 ..sample(stopped_engine, INSTALL_IN_CONTAINER)
             },
             Sample {
-                case: "container-not-supported",
-                exit: 1,
+                case: "container-private-libraries",
                 ..sample(
-                    site,
+                    foreign_backwpup,
                     &[
                         "-s",
                         "lab",
                         "backwpup",
-                        "branch:develop",
+                        "develop",
+                        "--repo",
+                        "<SCRATCH>/repo",
+                        "--trust-fork",
+                        "--ver",
+                        "1.0",
                         "--variants",
-                        "free",
+                        "pro-en",
                         "--container",
                     ],
                 )

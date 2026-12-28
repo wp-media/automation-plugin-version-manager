@@ -125,7 +125,7 @@ Docker (Desktop, OrbStack, Colima, Engine) or Podman, but no PHP, Composer or np
 The PHP in it is the lowest one the plugin supports (`Requires PHP` at the commit that
 is built), so the zip runs on all sites the plugin is made for. Everything else stays on
 the system: GitHub, the clone, your token, licenses, the cache, the delivery. All other
-options work as without it. WP Rocket and Imagify; `backwpup` is refused for now.
+options work as without it.
 
 ```text
 Building imagify from branch:develop
@@ -156,6 +156,14 @@ engine, but a build ends when less than 1 GiB is free.
 
 - **The image** is made on the first build, from pinned images of Alpine and PHP, and told with its
   cost before the first byte. [`apvm container`](#container-command) shows and removes it.
+- **BackWPup** needs three private libraries. apvm fetches them on your system with its GitHub token,
+  also for a `--repo` build, and copies them in with their history; the token stays outside, and
+  Composer needs none of its own (on the system it does: `composer config --global
+  github-oauth.github.com <TOKEN>`, as apvm does not hand its own to it). Without a token that can read
+  them the build fails and names the repository; it also fails without a `composer.lock` that names
+  GitHub's archive of each of them. Versions before 4.1.1 need other private libraries and cannot be
+  built in a container. Untrusted code gets their default branches and tags only, and could send them out:
+  the question says so, and a `⚠` line when the build starts.
 - **Cache:** builds in a container and on the system are kept apart: neither is ever served for the
   other. A cached one asks no engine (`Container: yes`: the cache knows no more).
 - **A release is only downloaded:** no container, engine or image for `release:…`, nor for a bare
@@ -174,8 +182,8 @@ engine, but a build ends when less than 1 GiB is free.
   `; in a container unless it is a release`; the run log's `build:` line with ` container yes` or
   ` container unless-release`. A config file that cannot be read stops the build, not the plan: a warning
   before it says why (`--json`: `config_unreadable`), and without either option it says `; not known
-  whether in a container` (log: ` container unknown`). What has no container build is refused before any site is reached;
-  the engine is asked when the build starts, and without a usable one no site is changed.
+  whether in a container` (log: ` container unknown`). apvm in a container itself refuses `--container` before any site is
+  reached; the engine is asked when the build starts, and without a usable one no site is changed.
 
 With `--json`: `container` is `{"php": "7.4", "engine": "docker"}`, both `null` from the cache, or
 `null` for a build on the system; the notices are `container_image` and `container_not_nested`; errors
@@ -310,7 +318,8 @@ is ever built.
 `pr:`/`release:` are refused. `<DIR>` may be any directory inside the clone
 (relative to the current directory); its repository's root is used and shown:
 `Reference: branch 'feature-x' @ abc1234 (local: /src/wp-rocket)`. The clone is
-only read: the build runs in a private temp clone, without a GitHub token, and
+only read: the build runs in a private temp clone, without a GitHub token (but see
+[BackWPup in a container](#in-a-container)), and
 it must hold the plugin (`Local repository '<root>' is not a wp-rocket
 repository: wp-rocket.php missing at the built commit …` otherwise). Local
 builds are **never cached** (no lookup, reuse or store): the summary says
