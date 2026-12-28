@@ -459,6 +459,7 @@ fn a_whole_build_runs_in_order_and_delivers_the_zip() {
                     "--version",
                     "context",
                     "ps",
+                    "version",
                     "image ls",
                     "image ls",
                     // The old images

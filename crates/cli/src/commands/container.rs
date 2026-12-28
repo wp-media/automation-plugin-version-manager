@@ -179,7 +179,7 @@ fn engine_lines(used: &Used) -> String {
     if let Some(other) = used.other {
         // Docker is asked first: it is the other one only if it failed
         let silent = if other == Kind::Docker {
-            ", but does not answer"
+            ", but cannot be used"
         } else {
             ""
         };

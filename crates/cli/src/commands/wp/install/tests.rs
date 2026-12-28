@@ -786,7 +786,11 @@ mod local;
 
 /// A builder of plugin `embedded`, whose version comes only from its
 /// source (no known project has one).
-struct EmbeddedBuilder;
+#[derive(Default)]
+struct EmbeddedBuilder {
+    /// Whether it refuses this platform, as Imagify does Windows.
+    is_elsewhere: bool,
+}
 
 impl apvm_core::build::plugins::Builder for EmbeddedBuilder {
     fn version_requirement(&self) -> apvm_core::build::plugins::VersionRequirement {
@@ -794,6 +798,16 @@ impl apvm_core::build::plugins::Builder for EmbeddedBuilder {
     }
     fn plugin_slug(&self, _: Option<&str>) -> Option<&'static str> {
         Some("embedded")
+    }
+    fn ensure_platform_supported(&self) -> apvm_core::Result<()> {
+        if !self.is_elsewhere {
+            return Ok(());
+        }
+        Err(apvm_core::Error::PlatformUnsupported {
+            project: "embedded".into(),
+            platform: "here".into(),
+            reason: "Build it elsewhere.".into(),
+        })
     }
     fn setup_commands(&self) -> Vec<apvm_core::build::progress::BuildStep> {
         Vec::new()
@@ -819,6 +833,12 @@ impl apvm_core::build::plugins::Builder for EmbeddedBuilder {
 /// The run notes of `install -s shop <args>` and what preparing it printed,
 /// with the known projects and `embedded` ([`EmbeddedBuilder`]).
 fn notes_of(args: &[&str]) -> (RunNotes, Recorder) {
+    let (notes, recorder) = prepare_with(EmbeddedBuilder::default(), args);
+    (notes.expect("prepared"), recorder)
+}
+
+/// [`notes_of`] with a builder for `embedded`, or why it was refused.
+fn prepare_with(builder: EmbeddedBuilder, args: &[&str]) -> (Result<RunNotes, Failure>, Recorder) {
     let mut registry = ProjectRegistry::with_known_projects();
     registry.register(apvm_core::projects::Project {
         name: "embedded".into(),
@@ -828,7 +848,7 @@ fn notes_of(args: &[&str]) -> (RunNotes, Recorder) {
         default_branch: "develop".into(),
         is_private: false,
         has_releases: false,
-        builder: Box::new(EmbeddedBuilder),
+        builder: Box::new(builder),
     });
     let args = parse(&[&["-s", "shop"], args].concat()).expect("parses");
     let source = args.build.as_ref().expect("a build");
@@ -849,7 +869,24 @@ fn notes_of(args: &[&str]) -> (RunNotes, Recorder) {
             console,
         ))
     });
-    (prepared.expect("prepared").1, recorder)
+    (prepared.map(|(_, notes)| notes), recorder)
+}
+
+#[test]
+fn a_build_this_platform_cannot_do_is_refused_before_anything_is_shown() {
+    for args in [
+        &["embedded", "develop"][..],
+        &["embedded", "1.2.3", "--dry-run"],
+    ] {
+        let builder = EmbeddedBuilder { is_elsewhere: true };
+        let (refused, recorder) = prepare_with(builder, args);
+        let refused = refused.expect_err("refused").to_string();
+        assert!(
+            refused.contains("Building 'embedded' is not supported on here.\nBuild it elsewhere."),
+            "{refused}"
+        );
+        assert_eq!((recorder.out.as_str(), recorder.err.as_str()), ("", ""));
+    }
 }
 
 #[test]
@@ -874,7 +911,7 @@ fn an_ignored_version_joins_the_run_warnings() {
     // Not given, or used by the builder: nothing to say.
     for args in [
         &["embedded", "develop"][..],
-        &["imagify", "develop", "--ver", "2.2.7"],
+        &["wp-rocket", "develop", "--ver", "3.17"],
     ] {
         let (notes, recorder) = notes_of(args);
         assert_eq!(notes.warnings, [], "{args:?}");

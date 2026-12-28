@@ -2756,9 +2756,13 @@ impl<'a> BuildCommand<'a> {
 
         // Validate that the project supports releases
         if !target.has_releases {
+            // What it advises instead has to be possible
+            let on_system = request.container.is_none();
+            let unsupported = on_system.then(|| builder.ensure_platform_supported().err());
             return Err(Error::ReleasesNotAvailable {
                 project: project_info.name.clone(),
                 tag: tag.to_string(),
+                unsupported: unsupported.flatten().map(|error| error.to_string()),
             });
         }
 

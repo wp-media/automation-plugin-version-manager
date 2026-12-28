@@ -77,6 +77,21 @@ const CONTEXT: [&str; 4] = [
 /// around Docker may print others.
 const CONTEXT_MARK: &str = "apvm-context ";
 
+/// Asks Docker's program which engine it works with, by the names of its parts:
+/// `Engine;containerd;runc;docker-init;`, but `Podman Engine;Conmon;…` for the
+/// service of a Podman, which `--version` does not show.
+const SERVER: [&str; 3] = [
+    "version",
+    "--format",
+    "apvm-server {{range .Server.Components}}{{.Name}};{{end}}",
+];
+
+/// Starts the one line of the answer to [`SERVER`] that counts.
+const SERVER_MARK: &str = "apvm-server ";
+
+/// The first Podman with all options of `isolation` in [`crate::run`].
+const OLDEST_PODMAN: u32 = 4;
+
 /// The cheapest question only a running engine that this user may use can
 /// answer: no container has this label.
 const ANSWERS: [&str; 4] = ["ps", "-q", "--filter", "label=dev.apvm.none"];
@@ -86,8 +101,8 @@ const ANSWERS: [&str; 4] = ["ps", "-q", "--filter", "label=dev.apvm.none"];
 pub enum Kind {
     /// Docker, and what serves its program: Docker Desktop, OrbStack, Colima.
     Docker,
-    /// Podman, also when its program is called `docker` (package
-    /// `podman-docker`).
+    /// Podman by its own program, also when that is called `docker` (package
+    /// `podman-docker`). Never by Docker's: see [`Error::NotDocker`].
     Podman,
 }
 
@@ -113,14 +128,28 @@ impl Kind {
     /// * `name` - The engine the program is named after
     /// * `version` - Its stdout
     fn of(name: Self, version: &[u8]) -> Self {
+        Self::told(version).map_or(name, |(kind, _)| kind)
+    }
+
+    /// The engine and the version in the answer to `--version`: see
+    /// [`Self::of`].
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - Its stdout
+    ///
+    /// # Returns
+    ///
+    /// `None` if no line has them.
+    fn told(version: &[u8]) -> Option<(Self, String)> {
         let version = String::from_utf8_lossy(version).to_lowercase();
-        let said = |line: &str| {
-            let (program, _) = line.trim_start().split_once(" version ")?;
+        version.lines().find_map(|line| {
+            let (program, number) = line.trim().split_once(" version ")?;
             // `podman-remote` too
             let named = |kind: &Self| program.split('-').next() == Some(kind.name());
-            Self::ALL.into_iter().find(named)
-        };
-        version.lines().find_map(said).unwrap_or(name)
+            let kind = Self::ALL.into_iter().find(named)?;
+            Some((kind, number.to_string()))
+        })
     }
 }
 
@@ -139,7 +168,8 @@ pub enum Presence {
     /// This one is installed, but not usable now: it is stopped, hangs, is
     /// broken, or this user may not use it.
     Silent(Kind),
-    /// None is installed.
+    /// None is installed that a build could use: also when there is only a
+    /// Podman that is too old, or a Docker that works with another engine.
     Absent,
 }
 
@@ -192,8 +222,10 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::NoEngine`] when none is installed. When none can be used,
-    /// [`Error::NoPermission`] or [`Error::NotRunning`] about the first one
-    /// that is installed.
+    /// [`Error::NoPermission`], [`Error::NotRunning`], [`Error::NotDocker`] or
+    /// [`Error::TooOld`] about the first one that is installed. But when
+    /// Docker's program works with another engine, about Podman if that is
+    /// installed: its own program is the way out then.
     pub async fn find(wanted: Option<Kind>, credentials: &[&str]) -> Result<Self> {
         Search::from_env(credentials).find(wanted).await
     }
@@ -292,18 +324,19 @@ impl Engine {
         scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
     }
 
-    /// Finds out which engine the program is, where it listens, and whether
-    /// it can be used.
+    /// Finds out which engine the program is, where it listens, whether it can
+    /// be used, and for Docker's which engine answers it.
     ///
     /// # Arguments
     ///
-    /// * `named` - Which Podman the environment names, if any
+    /// * `podman_address` - The address the environment gives Podman
     /// * `deadline` - When it is given up
     ///
     /// # Errors
     ///
-    /// [`Error::NoPermission`], [`Error::NotRunning`].
-    async fn probe(mut self, named: &Named, deadline: Instant) -> Result<Self> {
+    /// [`Error::NoPermission`], [`Error::NotRunning`], [`Error::NotDocker`],
+    /// [`Error::TooOld`].
+    async fn probe(mut self, podman_address: Option<&str>, deadline: Instant) -> Result<Self> {
         let version = self.ask(&["--version"], deadline).await?;
         self.kind = Kind::of(self.kind, &version.stdout);
         match self.kind {
@@ -316,20 +349,33 @@ impl Engine {
                 }
             }
             Kind::Podman => {
-                // It would work with another engine than the user named
-                if let Some(detail) = named.is_ignored_by(&version.stdout) {
-                    let engine = self.kind;
-                    return Err(Error::NotRunning { engine, detail });
-                }
-                self.address = named.address.as_deref().map(Shown::line);
+                refuse_old_podman(&version)?;
+                self.address = podman_address.map(Shown::line);
             }
         }
-        let answer = self.ask(&ANSWERS, deadline).await?;
-        if answer.status.success() {
-            Ok(self)
-        } else {
-            Err(refused(self.kind, message(&answer)))
+        self.answer(&ANSWERS, deadline).await?;
+        if self.kind == Kind::Docker {
+            let server = self.answer(&SERVER, deadline).await?;
+            refuse_other_server(&server)?;
         }
+        Ok(self)
+    }
+
+    /// The stdout of a question that only a running engine can answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `args`, `deadline` - As for [`Self::ask`]
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPermission`], [`Error::NotRunning`].
+    async fn answer(&self, args: &[&str], deadline: Instant) -> Result<String> {
+        let answer = self.ask(args, deadline).await?;
+        if !answer.status.success() {
+            return Err(refused(self.kind, message(&answer)));
+        }
+        Ok(String::from_utf8_lossy(&answer.stdout).into_owned())
     }
 
     /// Runs the program with `args` to its end.
@@ -358,55 +404,13 @@ impl Engine {
     }
 }
 
-/// The Podman that the environment names: as a rule on another machine.
-#[derive(Debug, Default)]
-struct Named {
-    /// Its address ([`PODMAN_ADDRESS`]).
-    address: Option<String>,
-    /// The name of its connection ([`PODMAN_CONNECTION`]).
-    connection: Option<String>,
-}
-
-impl Named {
-    /// Whether the installed Podman takes no notice of this: before 4.0 it
-    /// works with this machine all the same.
-    ///
-    /// # Arguments
-    ///
-    /// * `version` - The stdout of its `--version`
-    ///
-    /// # Returns
-    ///
-    /// What to tell the user then.
-    fn is_ignored_by(&self, version: &[u8]) -> Option<Shown> {
-        let names = [
-            (PODMAN_CONNECTION, &self.connection),
-            (PODMAN_ADDRESS, &self.address),
-        ];
-        let is_set = |value: &str| !value.is_empty();
-        let mut set = names
-            .iter()
-            .filter(|(_, value)| value.as_deref().is_some_and(is_set));
-        let (name, _) = set.next()?;
-        let version = String::from_utf8_lossy(version);
-        let number = |line: &str| Some(line.split_once(" version ")?.1.trim().to_string());
-        let number = version.lines().find_map(number)?;
-        let major: u32 = number.split('.').next()?.parse().ok()?;
-        (major < 4).then(|| {
-            Shown::line(&format!(
-                "Podman {number} ignores {name}, which names another one: that needs Podman 4"
-            ))
-        })
-    }
-}
-
 /// Where engines are looked for, and what of the environment matters to them.
 /// Read in one place, so that tests need not change their own environment.
 struct Search<'a> {
     /// The folders with programs (`PATH`).
     path: Option<OsString>,
-    /// Which Podman the environment names.
-    podman: Named,
+    /// Podman's address ([`PODMAN_ADDRESS`]).
+    podman_address: Option<String>,
     /// Names of variables no engine gets.
     credentials: &'a [&'a str],
     /// How long [`Self::presence`] may take: [`PRESENCE_LIMIT`] but in tests.
@@ -422,10 +426,7 @@ impl<'a> Search<'a> {
     fn from_env(credentials: &'a [&'a str]) -> Self {
         Self {
             path: std::env::var_os("PATH"),
-            podman: Named {
-                address: std::env::var(PODMAN_ADDRESS).ok(),
-                connection: std::env::var(PODMAN_CONNECTION).ok(),
-            },
+            podman_address: std::env::var(PODMAN_ADDRESS).ok(),
             credentials,
             presence_limit: PRESENCE_LIMIT,
         }
@@ -462,15 +463,19 @@ impl<'a> Search<'a> {
 
     /// [`Engine::find`]: one after the other.
     async fn find(&self, wanted: Option<Kind>) -> Result<Engine> {
-        let mut first_error = None;
+        let mut reason = None;
         for engine in self.candidates(wanted) {
             let deadline = Instant::now() + FIND_LIMIT;
-            match engine.probe(&self.podman, deadline).await {
+            match engine.probe(self.podman_address.as_deref(), deadline).await {
                 Ok(engine) => return Ok(engine),
-                Err(error) => _ = first_error.get_or_insert(error),
+                // The first one counts, unless the next one is its way out
+                Err(error) => match reason {
+                    None | Some(Error::NotDocker { .. }) => reason = Some(error),
+                    Some(_) => {}
+                },
             }
         }
-        Err(first_error.unwrap_or(Error::NoEngine { wanted }))
+        Err(reason.unwrap_or(Error::NoEngine { wanted }))
     }
 
     /// [`presence()`]: the second engine is asked when the first one failed or
@@ -480,8 +485,9 @@ impl<'a> Search<'a> {
         let deadline = Instant::now() + self.presence_limit;
         let ask = async |engine: Engine| {
             let named = engine.kind;
-            match engine.probe(&self.podman, deadline).await {
+            match engine.probe(self.podman_address.as_deref(), deadline).await {
                 Ok(engine) => Presence::Usable(engine.kind),
+                Err(Error::NotDocker { .. } | Error::TooOld { .. }) => Presence::Absent,
                 Err(error) => Presence::Silent(error.engine().unwrap_or(named)),
             }
         };
@@ -499,7 +505,7 @@ impl<'a> Search<'a> {
             Err(_) => tokio::join!(first, ask(second)),
         };
         match (first, second) {
-            (Presence::Silent(_), Presence::Usable(_)) => second,
+            (Presence::Silent(_), Presence::Usable(_)) | (Presence::Absent, _) => second,
             _ => first,
         }
     }
@@ -552,6 +558,65 @@ fn address_of(answer: &str, wanted: Option<&str>) -> Option<Shown> {
         is_it.then(|| Shown::line(address))
     };
     answer.lines().find_map(address)
+}
+
+/// Refuses a Podman before 4.0, whoever named it: it lacks options that keep a
+/// container apart from its machine (`--unsetenv-all`), and works with this
+/// machine even if the environment names another one.
+///
+/// # Arguments
+///
+/// * `version` - Its answer to `--version`
+///
+/// # Errors
+///
+/// [`Error::TooOld`]; [`Error::NotRunning`] when it does not tell its version.
+fn refuse_old_podman(version: &Output) -> Result<()> {
+    let told = Kind::told(&version.stdout).map(|(_, number)| number);
+    let major = told
+        .as_deref()
+        .and_then(|number| number.split('.').next()?.parse::<u32>().ok());
+    match (told, major) {
+        (_, Some(major)) if major >= OLDEST_PODMAN => Ok(()),
+        (Some(number), Some(_)) => Err(Error::TooOld {
+            version: Shown::line(&number),
+        }),
+        _ => Err(Error::NotRunning {
+            engine: Kind::Podman,
+            detail: Shown::text(&format!("its version is not known: {}", message(version))),
+        }),
+    }
+}
+
+/// Refuses Docker's program when it works with another engine, such as the
+/// service of a Podman (`DOCKER_HOST`, Podman Desktop's "Docker compatibility"):
+/// that has settings of its own which only Podman's program has options against,
+/// and Docker's cannot even tell that they are there.
+///
+/// # Arguments
+///
+/// * `answer` - What it printed for [`SERVER`]
+///
+/// # Errors
+///
+/// [`Error::NotDocker`], also when it does not tell.
+fn refuse_other_server(answer: &str) -> Result<()> {
+    let line = answer
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(SERVER_MARK));
+    let parts: Vec<&str> = line
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let server = match parts[..] {
+        ["Engine", _, ..] => return Ok(()),
+        // For a server that names no parts Docker's program adds this one
+        ["Engine"] | [] => None,
+        [other, ..] => Some(Shown::line(other)),
+    };
+    Err(Error::NotDocker { server })
 }
 
 /// The error for an engine that answered with a failure.

@@ -19,6 +19,20 @@ pub fn engine(sandbox: &Sandbox, name: &str) -> FakeEngine {
     fake
 }
 
+/// [`engine`] for a `PATH` with nothing but `<SCRATCH>/bin`, where no other engine
+/// is: with the programs that its script needs.
+pub fn the_only_engine(sandbox: &Sandbox, name: &str) -> FakeEngine {
+    let fake = engine(sandbox, name);
+    for tool in ["env", "mkdir", "mv"] {
+        let folders = ["/usr/bin", "/bin"].map(std::path::Path::new);
+        let program = folders.iter().map(|folder| folder.join(tool));
+        let program = program.into_iter().find(|program| program.exists());
+        let link = sandbox.scratch().join("bin").join(tool);
+        std::os::unix::fs::symlink(program.expect("a tool"), link).expect("a link");
+    }
+    fake
+}
+
 /// The volume of [`engine_with_images`], named as Docker does.
 pub const VOLUME: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 

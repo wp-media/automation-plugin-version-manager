@@ -119,7 +119,7 @@ fn the_root_found_once_goes_to_the_build_and_the_run_log() {
     let args = parse(&[
         "-s",
         "shop",
-        "imagify",
+        "wp-rocket",
         "HEAD",
         "--repo",
         sub,
@@ -280,7 +280,7 @@ fn the_time_limits_go_to_the_build_and_the_run_log() {
             " build-timeout 2 h build-step-timeout 90 min",
         ),
     ] {
-        let args = parse(&[&["-s", "shop", "imagify", "develop"], options].concat());
+        let args = parse(&[&["-s", "shop", "wp-rocket", "develop"], options].concat());
         let args = args.expect("parses");
         let build = Some(context_recording(&Rc::default()));
         let prepared = block_on(args.prepared(&context, &registry, build));

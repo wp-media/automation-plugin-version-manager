@@ -311,7 +311,7 @@ async fn assert_stops(setup: &Setup, spec: &CheckedOut<'_>, text: &str) {
     let error = setup.build(spec, &[]).await.unwrap_err().to_string();
     assert!(error.starts_with(text), "{error}");
     assert!(!error.contains(TOKEN), "{error}");
-    assert_eq!(setup.calls(), ["--version", "context", "ps"]);
+    assert_eq!(setup.calls(), ["--version", "context", "ps", "version"]);
     assert_eq!(setup.workspace_names(), ["repo"]);
     assert_eq!(setup.delivered(), [""; 0]);
 }

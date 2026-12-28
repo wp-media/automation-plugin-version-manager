@@ -1816,6 +1816,11 @@ export declare enum JsBuildPhase {
   Clone = 'Clone',
   /** Checking out the target ref (branch, tag, PR, commit). */
   Checkout = 'Checkout',
+  /**
+   * Preparing the container of a build in one: making its image if it is
+   * missing, starting it, copying the sources in.
+   */
+  PrepareContainer = 'PrepareContainer',
   /** Verifying tool dependencies (npm, composer, etc.). */
   DependencyCheck = 'DependencyCheck',
   /** Running builder's pre-build hook. */

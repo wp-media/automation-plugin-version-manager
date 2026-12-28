@@ -68,12 +68,11 @@
 //!
 //! # Releases
 //!
-//! Imagify's project is registered with `has_releases = false`. Although the
-//! repository publishes GitHub Releases (git tags with notes), those releases
-//! do **not** carry downloadable ZIP assets — distribution goes to the
-//! WordPress.org SVN. A specific released version is therefore built from its
-//! tag (e.g. `tag:v2.3.0`) rather than downloaded, so this builder does not
-//! implement release-asset matching.
+//! Imagify's project is registered with `has_releases = false`: apvm does not
+//! download its GitHub Releases, as only a few of them carry a zip (11 of the
+//! newest 80 in December 2026) — distribution goes to the WordPress.org SVN. A
+//! released version is built from its tag instead (e.g. `tag:v2.3.0`), so this
+//! builder does not implement release-asset matching.
 
 use std::path::Path;
 
