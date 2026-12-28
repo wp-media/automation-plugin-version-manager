@@ -82,7 +82,7 @@ impl Placement {
     ///
     /// * `asked` - What the user wants for this build, if they said it. It
     ///   always decides: a container asked for inside of one is refused later
-    ///   ([`container_possible`]), not ignored
+    ///   ([`Error::Container`]), not ignored
     /// * `default` - Whether containers are the default
     /// * `inside` - Whether apvm runs in a container
     ///   ([`inside_container`](crate::container::inside_container))
