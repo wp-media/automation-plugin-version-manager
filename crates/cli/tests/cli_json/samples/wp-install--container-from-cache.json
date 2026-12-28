@@ -1,0 +1,159 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": true,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": true,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "imagify",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 0,
+              "action": "install",
+              "plugin": "imagify",
+              "command": "wp plugin install <LAB>/tmp/apvm.<RANDOM>/package-1.zip"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/imagify",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "files": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "open": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              }
+            },
+            "repairs": [],
+            "repair_allowed": true,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        }
+      ],
+      "warnings": [
+        {
+          "kind": "no_checksum_tool",
+          "message": "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
+        }
+      ]
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log",
+  "packages": [
+    {
+      "plugin": "imagify",
+      "variant": null,
+      "variant_known": null,
+      "version": "1.0",
+      "file": "imagify-1.0.zip",
+      "source": "build"
+    }
+  ],
+  "source": {
+    "plugin": "imagify",
+    "variants": [],
+    "input": "branch:develop",
+    "version": "1.0",
+    "cache": "when_possible",
+    "local": null,
+    "from_repo": null,
+    "license": null,
+    "container": "yes"
+  },
+  "build": {
+    "plugin": "imagify",
+    "reference": {
+      "input": "branch:develop",
+      "kind": "branch",
+      "value": "develop",
+      "description": "branch 'develop'",
+      "fork": null
+    },
+    "commit": "0db4e3471e4ff33ae7aeae9588f0487ebcaef7d6",
+    "commit_short": "0db4e34",
+    "branch": "develop",
+    "version": "1.0",
+    "version_override": null,
+    "variants": [],
+    "artifacts": [
+      {
+        "variant": null,
+        "filename": "imagify-1.0.zip",
+        "path": null,
+        "size": 190,
+        "origin": "cache"
+      }
+    ],
+    "local": null,
+    "from_repo": null,
+    "license": null,
+    "container": {
+      "php": null,
+      "engine": null
+    }
+  },
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code."
+    }
+  ]
+}

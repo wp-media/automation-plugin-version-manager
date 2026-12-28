@@ -56,7 +56,8 @@
 //! `container` runs the build's commands in a container, as `build()`'s; the
 //! instance's default counts too ([`ContainerDefaults`]). What rules it out
 //! without an engine is refused before any site ([`declared`]); the engine is
-//! asked when the build starts.
+//! asked when the build starts. The run log's `build:` line tells of it
+//! ([`BuildPackageRequest::log_line`]).
 //!
 //! `buildTimeoutMs` / `buildStepTimeoutMs` limit the build only, never the
 //! work on the sites ([`install_limits`]: `build()`'s range and defaults,
@@ -226,10 +227,10 @@ pub struct JsInstallBuildOptions {
     /// Run the build commands in a throwaway container instead of on this
     /// system, as `build()`'s `container`: what it protects, what it does not
     /// and what it costs is said there. Only the build runs in it: the
-    /// connections to the sites do not. A build that cannot run in one at all
-    /// (apvm runs in a container itself, `backwpup`) rejects before any site
-    /// is contacted, also with `dryRun`; the engine is looked for when the
-    /// build starts, after the plan, and no site has changed when that rejects.
+    /// connections to the sites do not. Where apvm runs in a container itself it
+    /// rejects before any site is contacted, also with `dryRun`; the engine is
+    /// looked for when the build starts, after the plan, and no site has changed
+    /// when that rejects.
     /// `null` is absent: the instance's default.
     pub container: Option<Either<bool, Null>>,
     /// The longest time for the whole build, in **milliseconds**, as

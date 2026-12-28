@@ -29,6 +29,10 @@ pub(crate) mod private_libraries;
 /// The date of the commits.
 const DATE: &str = "2026-01-02T03:04:05";
 
+/// A `composer.lock` without any package: enough for a plugin with private
+/// libraries.
+pub(crate) const LOCK: &str = r#"{"packages":[]}"#;
+
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// The label of every container: in the `run` of a build's.
@@ -280,6 +284,7 @@ impl Setup {
         };
         setup.write("p.php", main_file("Requires PHP: 7.4"));
         setup.write("made.zip", good_zip());
+        setup.write("composer.lock", LOCK);
         let repo = setup.workspace.repo_path();
         git(&repo, &["init", "--quiet", "--initial-branch=main"], DATE);
         git(&repo, &["add", "."], DATE);

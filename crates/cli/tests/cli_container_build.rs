@@ -17,28 +17,17 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 use apvm_container::test_support::FakeEngine;
-use apvm_process::test_support::running;
 
 use common::key::{self, KEY, find_key};
+use common::placed::{self, COST, WAY_OUT, calls, is_idle, until};
 use common::rocket::{self, DEVELOP};
 use common::terminal::{Streams, Terminal};
 use common::{APVM, Sandbox, assert_exit, git, spawn_retrying_busy, stderr, stdout};
 
-/// The longest wait for something to happen, on a busy machine.
-const PATIENCE: Duration = Duration::from_secs(60);
-
 /// The name of the zip of [`DEVELOP`].
 const ZIP: &str = "wp-rocket-3.23.5.zip";
-
-/// What is told before the image is made.
-const COST: &str = "Making the build image, once: about 90 MB to download, 370 MB of disk while \
-    it is made, 210 MB kept by docker (apvm container clean removes it)\n";
-
-/// The way out that only a build of trusted code is told.
-const WAY_OUT: &str = "Or use --no-container: it builds on this machine, with your permissions";
 
 /// The plugin's repository, its tools and an engine.
 struct Lab {
@@ -50,54 +39,27 @@ impl Lab {
     /// A plugin for PHP 7.4, of which nothing was built yet.
     fn new() -> Self {
         let sandbox = Sandbox::new();
-        let repo = rocket::add_repository(&sandbox);
-        let main = repo.join("wp-rocket.php");
-        let source = fs::read_to_string(&main).expect("the plugin");
-        let source = source.replacen(" */\n", " * Requires PHP: 7.4\n */\n", 1);
-        fs::write(main, source).expect("the plugin");
-        git(&repo, &["commit", "-q", "-a", "-m", "PHP 7.4"]);
-
         let license = ("licence-data.php", rocket::EMPTY_LICENSE);
         let main = "<?php\n/*\nPlugin Name: WP Rocket\nVersion: 3.23.5\n*/\n";
         let zip = lab::zip_of("wp-rocket", &[("wp-rocket.php", main), license]);
-        let scratch = sandbox.scratch().to_path_buf();
-        fs::write(scratch.join("made.zip"), zip).expect("a zip");
-        let scratch = scratch.display();
-        // `rsync -av <from>/ <to>/ …`, `zip -r <file> …`
-        rocket::add_tool(&sandbox, "rsync", "cp -R \"$2.\" \"$3\"");
-        let copy = format!("cp '{scratch}/made.zip' \"$2\"");
-        rocket::add_tool(&sandbox, "zip", &copy);
-        // Waits for half a minute at most, whatever becomes of its test
-        let composer = format!(
-            "case \"$*\" in *--version*) echo 'PHP version 7.4.33 (php)'; exit 0 ;; esac\n\
-             echo \"$HOME|$(ls | tr '\\n' ' ')|${{GITHUB_TOKEN:-none}}\" >>'{scratch}/steps'\n\
-             i=0; while [ -e '{scratch}/stall' ] && [ $i -lt 600 ]; do\n\
-             sleep 0.05; i=$((i + 1)); done\n\
-             if [ -e '{scratch}/fail' ]; then echo 'no such package' >&2; exit 2; fi"
-        );
-        rocket::add_tool(&sandbox, "composer", &composer);
+        let repo = placed::add_build(&sandbox, &zip);
         Self { sandbox, repo }
     }
 
     /// Install an engine that builds.
     fn engine(&self, name: &str) -> FakeEngine {
-        let engine = FakeEngine::install(&self.sandbox.scratch().join("bin"), name);
-        engine.builds();
-        engine
+        placed::add_engine(&self.sandbox, name)
     }
 
     /// Make the mark `name` for the stand-in of Composer.
     fn mark(&self, name: &str) -> PathBuf {
-        let mark = self.sandbox.scratch().join(name);
-        fs::write(&mark, "").expect("a mark");
-        mark
+        placed::mark(&self.sandbox, name)
     }
 
     /// `apvm <args>`, ready to run.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_for(Path::new(APVM));
-        let tools = self.sandbox.scratch().join("bin");
-        let path = format!("{}:{}", tools.display(), self.sandbox.path());
+        let path = placed::path(&self.sandbox);
         command.args(args).env("PATH", path);
         command
     }
@@ -148,42 +110,13 @@ impl Lab {
     /// The runs of Composer so far: whether each was in a container, and the
     /// files beside it.
     fn steps(&self) -> Vec<(bool, String)> {
-        let steps = fs::read_to_string(self.sandbox.scratch().join("steps"));
-        let step = |line: &str| {
-            let mut cells = line.split('|');
-            let home = cells.next().expect("a home");
-            let files = cells.next().expect("files").to_string();
-            assert_eq!(cells.next(), Some("none"), "a token got in: {line}");
-            (home.ends_with("/work/home"), files)
-        };
-        steps.unwrap_or_default().lines().map(step).collect()
+        placed::steps(&self.sandbox)
     }
 
     /// Whether each step so far ran in a container.
     fn places(&self) -> Vec<bool> {
-        self.steps().into_iter().map(|(inside, _)| inside).collect()
+        placed::places(&self.sandbox)
     }
-}
-
-/// Wait until `happened`.
-#[track_caller]
-fn until(what: &str, happened: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !happened() {
-        assert!(start.elapsed() < PATIENCE, "never happened: {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Whether an engine has started containers, and none is left.
-fn is_idle(engine: &FakeEngine) -> bool {
-    let containers = engine.containers_processes();
-    !containers.is_empty() && !containers.iter().any(|pid| running(pid))
-}
-
-/// How often an engine was called.
-fn calls(engine: &FakeEngine) -> usize {
-    engine.calls().len()
 }
 
 #[test]
@@ -373,24 +306,20 @@ fn without_an_engine_nothing_is_built_here_instead() {
 }
 
 #[test]
-fn a_plugin_without_a_container_build_is_refused_but_for_its_releases() {
+fn a_release_is_downloaded_whatever_engine_is_configured() {
     let lab = Lab::new();
     let docker = lab.engine("docker");
-    let not_supported = "Error: backwpup cannot be built in a container yet. Leaving out the \
-        container builds it on this machine, with your permissions: only for code you trust\n";
     let refused = |args: &[&str]| {
         let out = lab.run(&[&["build", "backwpup"], args].concat());
         assert_exit(&out, 1);
         stderr(&out)
     };
-    assert_eq!(refused(&["branch:develop", "--container"]), not_supported);
+    // An engine that nobody knows. `set` makes the file's folder
     lab.set("container", "true");
-    assert_eq!(refused(&["branch:develop"]), not_supported);
-    // Nor does an engine that nobody knows matter to a download
     let unknown = r#"{"container": true, "container_engine": "nerdctl"}"#;
     fs::write(lab.sandbox.config_file(), unknown).expect("the file");
     // Its repository is private: without a token that is as far as it gets, and
-    // farther than the container. Whether `5.6.8` is a release nobody knows yet
+    // farther than the engine. Whether `5.6.8` is a release nobody knows yet
     for args in [
         &["release:v5.6.8"][..],
         &["release:latest", "--container"],

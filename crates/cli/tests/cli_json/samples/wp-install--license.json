@@ -115,7 +115,8 @@
     "cache": "when_possible",
     "local": null,
     "from_repo": null,
-    "license": "reseller"
+    "license": "reseller",
+    "container": "no"
   },
   "build": {
     "plugin": "wp-rocket",

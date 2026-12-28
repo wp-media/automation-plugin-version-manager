@@ -769,6 +769,57 @@ fn the_log_line_names_a_license_only_when_set() {
 }
 
 #[test]
+fn a_build_uses_the_container_asked_for_unless_it_is_a_release() {
+    use ContainerUse::{No, UnlessRelease, Yes};
+    let registry = ProjectRegistry::with_known_projects();
+    let clone = || Some(LocalSource::new("/r"));
+    let other = || Some(GitHubRepo::parse("o/r").unwrap());
+    for (project, git_ref, local, repo, expected) in [
+        ("backwpup", "pr:7", None, None, Yes),
+        ("backwpup", "tag:v5.6.8", None, None, Yes),
+        ("backwpup", "release:v5.6.8", None, None, No),
+        ("backwpup", " Release:latest", None, None, No),
+        ("backwpup", "5.6.8", None, None, UnlessRelease),
+        ("backwpup", " v5.6.8 ", None, None, UnlessRelease),
+        // A clone and another repository have none
+        ("backwpup", "5.6.8", clone(), None, Yes),
+        ("backwpup", "5.6.8", None, other(), Yes),
+        // apvm downloads none of theirs
+        ("wp-rocket", "3.24.5", None, None, Yes),
+        ("imagify", "2.2.7", None, None, Yes),
+        ("imagify", "release:v2.2.7", None, None, No),
+        ("of-somebody", "1.2.3", None, None, UnlessRelease),
+    ] {
+        let system = BuildPackageRequest::new(project, git_ref)
+            .local(local)
+            .from_repo(repo);
+        assert_eq!(system.container_use(&registry), No, "{project} {git_ref}");
+        let request = system.clone().container(Some(ContainerRequest::new()));
+        let found = request.container_use(&registry);
+        assert_eq!(found, expected, "{project} {git_ref}");
+        let logged = match expected {
+            No => "",
+            Yes => " container yes",
+            UnlessRelease => " container unless-release",
+        };
+        assert_eq!(
+            request.log_line(),
+            format!("{}{logged}", system.log_line()),
+            "{project} {git_ref}"
+        );
+    }
+    // After every other suffix
+    let full = BuildPackageRequest::new("wp-rocket", "pr:7")
+        .license(Some(reseller()))
+        .container(Some(ContainerRequest::new()));
+    let line = full.log_line();
+    assert!(
+        line.ends_with(" license 'reseller' container yes"),
+        "{line}"
+    );
+}
+
+#[test]
 fn the_log_line_names_another_repository_only_when_set() {
     let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
     let request = |repo: Option<&str>| {
@@ -1897,10 +1948,23 @@ async fn a_licensed_package_in_the_cache_is_refused_before_any_site_or_build() {
     }
 }
 
+/// A plugin with releases and no container build. All that apvm knows have one.
+fn without_container_build() -> Project {
+    let builder = Declaring {
+        variants: Vec::new(),
+        slug: Some("plain"),
+    };
+    Project {
+        has_releases: true,
+        ..project("plain", builder)
+    }
+}
+
 #[tokio::test]
 async fn install_build_refuses_a_plugin_without_a_container_build_before_any_site() {
     let dir = tempfile::tempdir().expect("dir");
-    let apvm = apvm(dir.path());
+    let mut apvm = apvm(dir.path());
+    apvm.registry.register(without_container_build());
     let manager = SiteManager::new(
         Inventory::new(),
         apvm.plugin_hints().expect("hints"),
@@ -1908,9 +1972,7 @@ async fn install_build_refuses_a_plugin_without_a_container_build_before_any_sit
     );
     // Its site is unknown: `Error::Sites` means that the planner ran.
     let install = async |git_ref: &str, container: Option<ContainerRequest>| {
-        let build = BuildPackageRequest::new("backwpup", git_ref)
-            .variants(vec!["free".into()])
-            .container(container);
+        let build = BuildPackageRequest::new("plain", git_ref).container(container);
         let request = InstallBuildRequest::new(build, Targets::new().with_sites(["shop"]));
         apvm.install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
             .await
@@ -1926,19 +1988,19 @@ async fn install_build_refuses_a_plugin_without_a_container_build_before_any_sit
 
 #[test]
 fn only_what_is_surely_built_is_checked_for_a_container() {
-    let registry = ProjectRegistry::with_known_projects();
+    let mut registry = ProjectRegistry::with_known_projects();
+    registry.register(without_container_build());
     let request = |project: &str, git_ref: &str| {
         BuildPackageRequest::new(project, git_ref).container(Some(ContainerRequest::new()))
     };
-    // Backwpup has releases, but no container build
     for git_ref in ["release:latest", "5.6.8", "v5.6.8"] {
-        let checked = request("backwpup", git_ref).check_possible(&registry);
+        let checked = request("plain", git_ref).check_possible(&registry);
         assert!(checked.is_ok(), "{git_ref}: {checked:?}");
     }
-    let local = request("backwpup", "5.6.8").local(Some(LocalSource::new("/src")));
-    let other = GitHubRepo::parse("jay/backwpup").expect("a name");
-    let other = request("backwpup", "5.6.8").from_repo(Some(other));
-    for build in [request("backwpup", "tag:v5.6.8"), local, other] {
+    let local = request("plain", "5.6.8").local(Some(LocalSource::new("/src")));
+    let other = GitHubRepo::parse("jay/plain").expect("a name");
+    let other = request("plain", "5.6.8").from_repo(Some(other));
+    for build in [request("plain", "tag:v5.6.8"), local, other] {
         let refused = build.check_possible(&registry).expect_err("a build");
         assert!(matches!(refused, Error::Container { .. }), "{refused:?}");
         let on_system = build.container(None).check_possible(&registry);

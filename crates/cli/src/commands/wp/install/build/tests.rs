@@ -47,9 +47,16 @@ fn context() -> BuildContext {
     BuildContext {
         licenses: PathBuf::from("no licenses"),
         cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
+        containers: Box::new(|| Ok(ContainerSettings::default())),
+        is_inside: || false,
         connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
         verbose: false,
     }
+}
+
+/// The `Source` line of `request`, whose place is known.
+fn source_text(request: &BuildPackageRequest) -> String {
+    super::source_text(request, InContainer::of(request))
 }
 
 #[test]
@@ -331,7 +338,10 @@ impl Packager for FakePackager {
             Finished::new("imagify", &build_of(zip), packages)
         });
         BuildRecord {
-            source: Some((&build_request(&source("imagify", "develop", None))).into()),
+            source: Some(Source::new(
+                &build_request(&source("imagify", "develop", None)),
+                InContainer::No,
+            )),
             notices: self.told.take(built.is_some()),
             finished,
         }
@@ -1486,6 +1496,34 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
 }
 
 mod document;
+mod nested;
+
+#[test]
+fn where_it_is_built_ends_the_source_line_and_says_whether_a_note_is_due() {
+    let source = source("wp-rocket", "develop", None);
+    let packager = || ApvmPackager::new(context(), &source, &OriginArgs::default(), false);
+    let plain = packager();
+    assert!(!plain.is_nested && plain.request().container.is_none());
+    let is_nested = Placed {
+        request: None,
+        is_nested: true,
+    };
+    let nested = packager().placed(is_nested, None);
+    assert!(nested.is_nested);
+    // It runs here, whatever the default is
+    assert_eq!(nested.request(), plain.request());
+
+    let container = Placed {
+        request: Some(apvm_core::ContainerRequest::new()),
+        is_nested: false,
+    };
+    let license = License::new("reseller", "qa@example.test", "fakekey1").expect("valid");
+    let request = packager().placed(container, None).license(Some(license));
+    let shown = "cache used when possible; license reseller; in a container)\n\n";
+    let text = source_text(request.request());
+    assert!(text.ends_with(shown), "{text}");
+}
+
 #[test]
 fn a_license_is_shown_and_logged_by_its_name_only() {
     let license = License::new("reseller", "qa@example.test", "fakekey1").expect("valid");

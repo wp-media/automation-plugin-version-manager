@@ -6,7 +6,8 @@
 
 use std::path::Path;
 
-use apvm_core::{BuildOutput, BuildPackageRequest};
+use apvm_core::projects::ProjectRegistry;
+use apvm_core::{BuildOutput, BuildPackageRequest, ContainerRequest, ContainerUse};
 use apvm_sites::ops::model::{OperationRequest, PackageSource};
 use apvm_sites::{Error, PluginPackage, VariantDetection};
 use serde::Serialize;
@@ -221,11 +222,18 @@ pub struct Source {
     /// The name of the license to put into the zip; `null` without
     /// `--license`.
     license: Option<String>,
+    /// Whether it is built in a container.
+    container: InContainer,
 }
 
-impl From<&BuildPackageRequest> for Source {
+impl Source {
     /// The view of `request`.
-    fn from(request: &BuildPackageRequest) -> Self {
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The build
+    /// * `container` - Whether it is in a container
+    pub fn new(request: &BuildPackageRequest, container: InContainer) -> Self {
         Self {
             plugin: request.project.clone(),
             variants: request.variants.clone(),
@@ -235,6 +243,7 @@ impl From<&BuildPackageRequest> for Source {
             local: local_origin(request).as_ref().map(Local::from),
             from_repo: request.from_repo.as_ref().map(|repo| repo.full_name()),
             license: (request.license.as_ref()).map(|license| license.name().to_string()),
+            container,
         }
     }
 }
@@ -273,6 +282,61 @@ impl CacheUse {
             Self::WhenPossible => "cache used when possible",
             Self::Bypassed => "cache bypassed",
             Self::Never => "not cached",
+        }
+    }
+}
+
+/// Whether a build runs in a container, as far as that is known before its
+/// reference is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InContainer {
+    /// It does.
+    Yes,
+    /// It does, unless the version given is a release, which is downloaded.
+    UnlessRelease,
+    /// It runs on this system, or a release is downloaded.
+    No,
+    /// Nobody knows: neither option was typed, and the config file, which may
+    /// make containers the default, cannot be read. The build is then refused.
+    Unknown,
+}
+
+impl InContainer {
+    /// Where `request` is built, by what apvm knows of its plugins.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The build
+    pub fn of(request: &BuildPackageRequest) -> Self {
+        match request.container_use(&ProjectRegistry::with_known_projects()) {
+            ContainerUse::Yes => Self::Yes,
+            ContainerUse::UnlessRelease => Self::UnlessRelease,
+            ContainerUse::No => Self::No,
+        }
+    }
+
+    /// The same for a `request` without a container, when it is not known
+    /// whether it should have one: only a release is sure to need none.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The build
+    pub fn undecided(request: &BuildPackageRequest) -> Self {
+        let in_one = request.clone().container(Some(ContainerRequest::new()));
+        match Self::of(&in_one) {
+            Self::No => Self::No,
+            Self::Yes | Self::UnlessRelease | Self::Unknown => Self::Unknown,
+        }
+    }
+
+    /// How the text output's `Source` line ends for it.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Yes => "; in a container",
+            Self::UnlessRelease => "; in a container unless it is a release",
+            Self::No => "",
+            Self::Unknown => "; not known whether in a container",
         }
     }
 }

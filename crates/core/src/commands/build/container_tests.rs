@@ -24,7 +24,7 @@ use super::cache_key_tests::in_words;
 use super::delivery_tests::RELEASE;
 use super::from_repo_tests::{pr_json, repo_json};
 use super::{BuildCommand, BuildOutput, BuildRequest, VersionLookup};
-use crate::build::container::tests::{main_file, working_docker, zip_of};
+use crate::build::container::tests::{LOCK, main_file, working_docker, zip_of};
 use crate::build::plugins::{
     BuildArtifact, BuildVariant, Builder, ContainerArtifact, PrivateLibrary, VersionRequirement,
 };
@@ -226,7 +226,8 @@ impl Stage {
         let origin = make_remote_repo();
         let zip = zip_of(&[("p/p.php", &main_file("Version: 1.0.0"))]);
         std::fs::write(origin.path().join("made.zip"), zip).unwrap();
-        git(origin.path(), &["add", "made.zip"], DATE);
+        std::fs::write(origin.path().join("composer.lock"), LOCK).unwrap();
+        git(origin.path(), &["add", "made.zip", "composer.lock"], DATE);
         commit_change(origin.path(), &main_file("Requires PHP: 8.1"), DATE);
         set_pull_head(origin.path(), 7, "of a fork");
         for tag in ["v3.0.0", "v4.0.0"] {

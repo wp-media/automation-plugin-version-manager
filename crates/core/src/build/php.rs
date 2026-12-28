@@ -124,7 +124,7 @@ pub(crate) fn pinned_php(builder: &dyn Builder, checkout: &Path) -> Option<PhpVe
 /// The first `most` bytes of `file`; `None` when it can't be read or is no
 /// regular file. A link is not followed, as it could lead out of the checkout,
 /// and a pipe could block forever.
-fn start_of(file: &Path, most: usize) -> Option<Vec<u8>> {
+pub(super) fn start_of(file: &Path, most: usize) -> Option<Vec<u8>> {
     if !file.symlink_metadata().ok()?.is_file() {
         return None;
     }

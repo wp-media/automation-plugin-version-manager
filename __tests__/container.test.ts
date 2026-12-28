@@ -24,17 +24,16 @@ import { stopAll } from './processes.js';
 import { FAKES, Lab, missingTool } from './sites-lab.js';
 
 // `container`: builds in a container from Node.js, never with a real engine
-// (setup.ts, barriers.test.ts). What needs none is tested on every system with
-// `backwpup`, which has no container build: so the refusal shows that a call
-// asked for one. The rest runs on the stage of container-lab.ts. The rule for
-// apvm in a container itself, and every error's reason: Rust tests
+// (setup.ts, barriers.test.ts). What is refused before anything is fetched is
+// tested on every system. The rest runs on the stage of container-lab.ts. The
+// rule for apvm in a container itself, and every error's reason: Rust tests
 // (crates/napi/src/{container,container_upkeep,error}.rs).
 //
 // `containerStatus()` and `cleanContainers()`, further down, have an engine with
 // images; what is apvm's there and what may go is tested in crates/container.
 //
-// No instance here may find a real token: with one, a `backwpup` call that is
-// not refused clones and builds the private plugin.
+// No instance outside the stage may find a token, not even a fake one: without,
+// a `backwpup` call ends at its private repository, before any network use.
 
 /** A rejection as JS sees it. */
 type Refusal = Error & Partial<Pick<JsContainerError, 'code' | 'reason' | 'engine'>>;
@@ -55,51 +54,7 @@ const OUT = join(tmpdir(), 'apvm-container-unused-output');
 /** What a call that builds says of `containerEngine`. */
 const ENGINE_OF_INSTANCE = '`containerEngine` is an option of the instance, not of one build';
 
-/** A call's `container` option. */
-type Asked = boolean | null | undefined;
-
-/** Every method that builds, on `backwpup`. */
-const METHODS: Record<string, (apvm: Apvm, container: Asked) => Promise<unknown>> = {
-  build: (apvm, container) => apvm.build({ project: 'backwpup', gitRef: 'pr:1', outputDir: OUT, container }),
-  warmCache: (apvm, container) => apvm.warmCache({ project: 'backwpup', gitRef: 'pr:1', container }),
-  buildFromPr: (apvm, container) =>
-    apvm.buildFromPr('backwpup', 1, OUT, undefined, undefined, undefined, { container }),
-  buildFromBranch: (apvm, container) =>
-    apvm.buildFromBranch('backwpup', 'develop', OUT, undefined, undefined, undefined, { container }),
-  buildFromTag: (apvm, container) =>
-    apvm.buildFromTag('backwpup', 'v1.0', OUT, undefined, undefined, undefined, { container }),
-  buildFromCommit: (apvm, container) =>
-    apvm.buildFromCommit('backwpup', 'abc1234', OUT, undefined, undefined, undefined, { container }),
-  installBuild: (apvm, container) =>
-    apvm.installBuild(apvm.sites(), { sites: ['nowhere'] }, { project: 'backwpup', gitRef: 'pr:1', variants: ['free'], container }),
-};
-
 describe('where a build runs', () => {
-  it.each(Object.entries(METHODS))('%s: its option decides, else the instance', async (_method, call) => {
-    const system = await Apvm.create({});
-    const contained = await Apvm.create({ container: true });
-    const isRefused = async (apvm: Apvm, asked: Asked): Promise<boolean> => {
-      const { code, reason, engine } = await refusal(call(apvm, asked));
-      if (code !== 'ContainerFailed') return false;
-      expect({ reason, engine }).toStrictEqual({ reason: 'notSupported', engine: null });
-      return true;
-    };
-    const seen: boolean[] = [];
-    for (const apvm of [system, contained]) {
-      for (const asked of [true, false, null, undefined]) seen.push(await isRefused(apvm, asked));
-    }
-    expect(seen).toStrictEqual([true, false, false, false, true, false, true, true]);
-  });
-
-  it('is a default of createWithTokenResolution() too', async () => {
-    // With a token, a fake one: without, it would take the one of this
-    // machine's user, and with that a call that is not refused builds the
-    // private plugin. So no other call is made on this instance.
-    const apvm = await Apvm.createWithTokenResolution({ container: true, githubToken: 'not-a-token' });
-    const { code, reason } = await refusal(METHODS.build(apvm, undefined));
-    expect([code, reason]).toStrictEqual(['ContainerFailed', 'notSupported']);
-  });
-
   it('takes the positional methods without their last argument, or with null, as before', async () => {
     const apvm = await Apvm.create({});
     const calls = [
@@ -126,14 +81,6 @@ describe('where a build runs', () => {
       expect(code).toBe('InvalidArg');
       expect(message).toMatch(/private/i);
     }
-  });
-
-  it('has a message without any option of the command line', async () => {
-    const apvm = await Apvm.create({});
-    const { message } = await refusal(METHODS.build(apvm, true));
-    expect(message).toBe(
-      'backwpup cannot be built in a container yet. Leaving out the container builds it on this machine, with your permissions: only for code you trust',
-    );
   });
 
   it('rejects an engine it does not know with InvalidArg, without repeating it', async () => {
@@ -200,9 +147,9 @@ describe('where a build runs', () => {
     const install = { project: 'backwpup', gitRef: 'pr:1', variants: ['free'], containerEngine };
     const refused = await refusal(apvm.installBuild(apvm.sites(), { sites: ['nowhere'] }, install as never));
     expect([refused.code, refused.message]).toStrictEqual(['InvalidArg', expect.stringContaining('containerEngine')]);
-    // Absent, as every option: refused later, for the container itself.
+    // Absent, as every option: refused later, for want of a token.
     const nothing = await refusal(apvm.build({ ...build, outputDir: OUT, containerEngine: null as never }));
-    expect(nothing.code).toBe('ContainerFailed');
+    expect([nothing.code, nothing.message]).toStrictEqual(['InvalidArg', expect.stringMatching(/private/i)]);
   });
 
   it('throws for another type, as other options do', async () => {
@@ -211,8 +158,9 @@ describe('where a build runs', () => {
       const container = wrong as never;
       expect(() => apvm.build({ project: 'backwpup', gitRef: 'pr:1', outputDir: OUT, container })).toThrow();
       expect(() => apvm.warmCache({ project: 'backwpup', gitRef: 'pr:1', container })).toThrow();
-      expect(() => METHODS.buildFromPr(apvm, container)).toThrow();
-      expect((await refusal(METHODS.installBuild(apvm, container))).code).toBe('InvalidArg');
+      expect(() => apvm.buildFromPr('backwpup', 1, OUT, undefined, undefined, undefined, { container })).toThrow();
+      const install = { project: 'backwpup', gitRef: 'pr:1', variants: ['free'], container };
+      expect((await refusal(apvm.installBuild(apvm.sites(), { sites: ['nowhere'] }, install))).code).toBe('InvalidArg');
       expect(() => Apvm.create({ container })).toThrow();
     }
   });
@@ -585,6 +533,53 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
 
   afterEach(() => removeBestEffort(dir, 'container.test'));
 
+  // Docker does not run: so a call that wants a container rejects, and one that
+  // does not builds. Not here: `installBuild` (below, in the lab), and
+  // `buildFromPr`, whose PR only GitHub knows. It fails the lints if it drops its
+  // options (an unused argument), and refuses wrong ones as the others (above).
+  it.each([
+    ['build', `apvm.build({ ...rocket, container })`],
+    ['warmCache', `apvm.warmCache({ project: 'wp-rocket', gitRef: 'branch:develop', container })`],
+    ['buildFromBranch', `apvm.buildFromBranch('wp-rocket', 'develop', outputDir, '1.0', undefined, undefined, { container })`],
+    ['buildFromTag', `apvm.buildFromTag('wp-rocket', 'v1.0', outputDir, '1.0', undefined, undefined, { container })`],
+    ['buildFromCommit', `apvm.buildFromCommit('wp-rocket', commit, outputDir, '1.0', undefined, undefined, { container })`],
+  ])('%s: its option decides, else the instance', (_method, call) => {
+    const { printed } = staged(
+      dir,
+      `
+      engine('docker').answer('ps', 'echo "Cannot connect to the Docker daemon" >&2; exit 1');
+      git('tag', 'v1.0');
+      const commit = String(git('rev-parse', 'HEAD')).trim();
+      const call = (apvm, container) => ${call};
+      const seen = [];
+      for (const apvm of [await Apvm.create({}), await Apvm.create({ container: true })]) {
+        for (const asked of [true, false, null, undefined]) {
+          const ended = await caught(call(apvm, asked));
+          seen.push(ended.reason ?? ended.message ?? ended);
+        }
+      }
+      console.log(JSON.stringify({ seen, steps: steps() }));
+    `,
+    );
+    const [no, yes] = ['resolved', 'notRunning'];
+    // Once: the others come from the cache.
+    expect(printed).toStrictEqual({ seen: [yes, no, no, no, yes, no, yes, yes], steps: ['system'] });
+  }, TEST_TIMEOUT_MS);
+
+  it('is a default of createWithTokenResolution() too, with a message for a caller of Node.js', () => {
+    const { printed } = staged(
+      dir,
+      `
+      engine('docker').answer('ps', 'echo "Cannot connect to the Docker daemon" >&2; exit 1');
+      // A fake token: without one it would look for the machine's own.
+      const apvm = await Apvm.createWithTokenResolution({ container: true, githubToken: 'not-a-token' });
+      const { reason, message } = await caught(apvm.build(rocket));
+      console.log(JSON.stringify({ reason, option: /--[a-z]/.test(message), steps: steps() }));
+    `,
+    );
+    expect(printed).toStrictEqual({ reason: 'notRunning', option: false, steps: [] });
+  }, TEST_TIMEOUT_MS);
+
   it('tells the image, is cached apart from the system, and leaves no container', () => {
     const { printed } = staged(
       dir,
@@ -914,15 +909,22 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
         const options = { project: 'wp-rocket', gitRef: 'branch:develop', version: '1.0' };
         const install = (more) => apvm.installBuild(manager, { sites: ['shop'] }, { ...options, ...more });
         const plan = await install({ dryRun: true });
+        // How the run log's line about the build ends
+        const logged = ({ log }) => fs.readFileSync(log, 'utf8').split('\\n')
+          .find((line) => line.includes(' build: ')).endsWith(' no-cache no container yes');
         const asked = docker.calls().length;
         docker.answer('ps', 'echo "Cannot connect" >&2; exit 1');
         const refused = await install({}).catch(({ code, reason, engine, log }) =>
           ({ code, reason, engine, log: fs.readFileSync(log, 'utf8').includes('failed: container_unavailable: docker is installed but does not answer') }));
+        // Asked of an instance whose default is the system.
+        const asking = await Apvm.create({});
+        const byOption = await caught(asking.installBuild(manager, { sites: ['shop'] }, { ...options, container: true }));
         docker.answer('ps', ':');
         const { report, build } = await install({});
         const again = await install({ container: false, ifInstalled: 'replace' });
         console.log(JSON.stringify({
-          plan: plan.dryRun, asked, refused, ok: report.ok, container: build.container,
+          plan: plan.dryRun, asked, refused, byOption: byOption.reason, ok: report.ok, container: build.container,
+          logged: [plan, report, again.report].map(logged),
           again: [again.report.ok, again.build.container], gone: await gone(docker), steps: steps(),
         }));
       `,
@@ -931,8 +933,10 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
         plan: true,
         asked: 0,
         refused: { code: 'ContainerUnavailable', reason: 'notRunning', engine: 'docker', log: true },
+        byOption: 'notRunning',
         ok: true,
         container: { php: '7.4', engine: 'docker' },
+        logged: [true, true, false],
         again: [true, null],
         gone: true,
         steps: ['container', 'system'],

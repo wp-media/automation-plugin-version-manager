@@ -323,11 +323,13 @@ pub trait Builder: Send + Sync {
     // leave each zip (default: none). `context` holds the container's paths.
     fn container_commands(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<BuildStep>;
     fn container_artifacts(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<ContainerArtifact>;
+    // What only private repositories have of its libraries (default: none).
+    fn private_libraries(&self) -> &'static [PrivateLibrary];
     // ... build hooks, dependency checks, etc.
 }
 ```
 
-A request with a [container](#builds-in-a-container) uses the three container methods. WP Rocket and Imagify support a container, BackWPup does not yet.
+A request with a [container](#builds-in-a-container) uses the three container methods. All three plugins support a container. `private_libraries` names what Composer needs from private repositories there: core fetches it on this machine with the token, which stays outside, and puts the archives that `composer.lock` names into Composer's cache. A checkout whose `composer.lock` does not name them is refused before an engine is asked (`Error::Build`).
 In a container WP Rocket runs its Unix commands on every host, and Imagify first removes the zips its sources
 came with and drops the development package `roave/security-advisories` from `composer.json`: with it Composer finds no solution for the plugin's lowest PHP.
 
@@ -412,7 +414,8 @@ given, cut at 256 characters, quoted and escaped), then ` repo '<owner/repo>'`
 only for another repository (as typed, quoted), then ` build-timeout <T>`
 and/or ` build-step-timeout <T>` only for a limit other than its default
 (`2 h`, `1500 ms`; `none` for no limit), then ` license '<name>'` only with a
-license (never its email or key).
+license (never its email or key), then ` container yes` or ` container unless-release`
+only with a container asked for (`container_use`).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
@@ -652,8 +655,9 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 - **Where to build** is one rule for all front ends, `Placement::choose(asked, default, inside)`: what the user asked for, else the default, which inside a container means the system (`SystemInsideContainer`: worth a note).
 - **Never on the system instead.** A plugin without a container build is refused, and an apvm that runs in a container itself (`Error::Container`): before any work, and by `install_build` before any site. A front end that runs the steps of an install itself calls `BuildPackageRequest::check_possible` before that, which also refuses a system build that this platform cannot do.
-- **A release that is downloaded is no build:** a container asked for changes nothing then, and neither that nor a platform the plugin cannot be built on (`PlatformUnsupported`) is a reason to refuse. `may_download_release` tells what may be one: `release:…`, and a version such as `5.6.8` if the project has releases. A version without a release is a build, so it is refused after that lookup; `install_build` then has planned, but changed no site.
+- **A release that is downloaded is no build:** a container asked for changes nothing then, and neither that nor a platform the plugin cannot be built on (`PlatformUnsupported`) is a reason to refuse. `may_download_release` tells what may be one, `BuildPackageRequest::container_use` the same for a plan and the log line: `release:…`, and a version such as `5.6.8` if the project has releases. A version without a release is a build, so it is refused after that lookup; `install_build` then has planned, but changed no site.
 - **Untrusted code needs the same approval** as on the system ([trust gate](#trust-gate-forkapproval)), asked for before the clone and before any engine, and is never cached. In there its scripts cannot read this machine's files, keys or token, but they reach the internet and your network, and the zip still holds that code. The refusals say so (`in_container` of `ForkNotApproved`, `LocalRepoNotTrusted` and `SourceRepoNotTrusted`, new in 3.10.0: patterns and literals outside the crate that name every field need it).
+- **Private libraries** (BackWPup has three) go in too, also for untrusted code once it is approved: then only their default branches and tags, after a `BuildEvent::Warning`. A `local` build uses the token for them, and only for them. `Error::Build` names a repository that the token cannot read.
 - **Podman's own settings** (`volumes`, `mounts`, `devices` in `containers.conf`; `mounts.conf`) can put something of this machine into every container. Untrusted code is then refused before its sources go in, whatever was approved (`Error::Container` with reason `hostMounts`); trusted code is built.
 - **An engine is asked once, and only when something is to be built:** never for what the cache or a release has.
 - **The cache keeps both kinds apart** by a mark at the end of the version, `3.24.5+apvm-container`: no hit, reuse or wait across them. It is seen in the folders of the cache only; results and events have the plain version. Such a version cannot be asked for (`is_safe_version`; `version_defect` says why), and one over 49 characters is built but not cached in a container (a `Warning`). What an earlier apvm cached serves the system only; an earlier apvm sees the marked entries as versions like others and never asks for one.

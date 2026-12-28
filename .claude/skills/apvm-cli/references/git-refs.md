@@ -143,7 +143,7 @@ apvm wp install -s <site> <plugin> HEAD --repo ~/src/plugin-fork      # or build
 - The clone must hold the same plugin (`… is not a <plugin> repository: <file>
   missing at the built commit` otherwise).
 - `wp install --repo` asks once the plan is confirmed, before any site is
-  changed (`-y` never approves it; no terminal: `not_approved`), and refuses
+  changed (`-y` never approves it; no terminal: `not_approved`), takes `--container`, and refuses
   a path that is no repository (`invalid_input`) before any site.
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 

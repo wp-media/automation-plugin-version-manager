@@ -1053,9 +1053,8 @@ pub struct BuildOptions<'a> {
     /// Cached apart from builds on this system; a cached one needs no engine.
     /// For a release that is downloaded it changes nothing. Rejects with
     /// `ContainerUnavailable` without a usable engine or where apvm runs in a
-    /// container itself, with `ContainerFailed` for `backwpup` (no container
-    /// build yet) and what else can go wrong (`JsContainerError`): it never
-    /// builds on this system instead.
+    /// container itself, with `ContainerFailed` for what else can go wrong
+    /// (`JsContainerError`): it never builds on this system instead.
     pub container: Option<Either<bool, Null>>,
 
     /// Not an option of a build: the engine is the instance's (`ApvmConfig`'s

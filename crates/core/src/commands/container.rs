@@ -138,8 +138,32 @@ pub fn may_download_release(
     local: Option<&LocalSource>,
     from_repo: Option<&GitHubRepo>,
 ) -> bool {
-    let is_version = project.has_releases && looks_like_version_tag(git_ref.trim());
+    may_be_release(project.has_releases, git_ref, local, from_repo)
+}
+
+/// [`may_download_release`], given whether the project `has_releases`.
+pub(crate) fn may_be_release(
+    has_releases: bool,
+    git_ref: &str,
+    local: Option<&LocalSource>,
+    from_repo: Option<&GitHubRepo>,
+) -> bool {
+    let is_version = has_releases && looks_like_version_tag(git_ref.trim());
     local.is_none() && from_repo.is_none() && (is_release_ref(git_ref) || is_version)
+}
+
+/// Whether a build runs in a container, as far as that is known before its
+/// reference is resolved
+/// ([`BuildPackageRequest::container_use`](crate::BuildPackageRequest::container_use)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerUse {
+    /// It does not: none was asked for, or a release is downloaded.
+    No,
+    /// It does, if it is built and not served from the cache.
+    Yes,
+    /// The same, unless the version named turns out to be a release, which is
+    /// downloaded ([`may_download_release`]).
+    UnlessRelease,
 }
 
 /// Check that a project can be built in a container here. Asks no engine: that
@@ -181,7 +205,8 @@ pub(crate) fn possible(project: &Project, inside: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::plugins::WpRocketBuilder;
+    use crate::build::plugins::{BuildArtifact, Builder, WpRocketBuilder};
+    use crate::build::{BuildContext, BuildStep};
     use crate::projects::ProjectRegistry;
 
     #[test]
@@ -206,9 +231,35 @@ mod tests {
         }
     }
 
+    /// A builder that says nothing about a container. All that apvm knows have
+    /// a container build.
+    struct Plain;
+
+    impl Builder for Plain {
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            Vec::new()
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            Vec::new()
+        }
+        fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn a_plugin_without_a_container_build_and_any_inside_a_container_is_refused() {
-        let registry = ProjectRegistry::with_known_projects();
+        let mut registry = ProjectRegistry::with_known_projects();
+        registry.register(Project {
+            name: "plain".to_string(),
+            repo_url: "https://github.com/o/plain.git".to_string(),
+            owner: "o".to_string(),
+            repo: "plain".to_string(),
+            default_branch: "main".to_string(),
+            is_private: false,
+            has_releases: false,
+            builder: Box::new(Plain),
+        });
         let outcome = |name, inside| match possible(registry.get(name).unwrap(), inside) {
             Ok(()) => "possible",
             Err(Error::Container { error, untrusted }) => {
@@ -220,7 +271,8 @@ mod tests {
         for (name, outside) in [
             ("wp-rocket", "possible"),
             ("imagify", "possible"),
-            ("backwpup", "notSupported"),
+            ("backwpup", "possible"),
+            ("plain", "notSupported"),
         ] {
             assert_eq!(outcome(name, false), outside, "{name}");
             assert_eq!(outcome(name, true), "insideContainer", "{name}");

@@ -3,25 +3,29 @@
 //! the sources, where git and Composer find them at their usual addresses.
 //!
 //! ```text
+//! /work/composer/cache/files/…  the archives `composer.lock` names ([`archives`])
 //! /work/private/<name>.git      the libraries, bare, with history
 //! /work/home/.gitconfig         sends git there instead of to github.com
-//! /work/composer/config.json    makes Composer clone them (COMPOSER_HOME)
 //! ```
 //!
-//! The plugin's own files do not change by that, but what Composer installs
-//! does: a clone also has the files that `.gitattributes` leaves out of an
-//! archive (`export-ignore`), and `installed.json` calls it `source`. The
-//! builder's commands have to undo that, or both get into the zip.
+//! Composer (`COMPOSER_HOME=/work/composer`) installs the archives, as on a
+//! system with a token: no history, none of the files that `.gitattributes`
+//! leaves out (`export-ignore`), and no other word in `installed.json`. A
+//! `composer.lock` that does not name them ends the build before it starts.
+//!
+//! The rest is for a Composer that looks for versions again, as BackWPup's gulp
+//! tasks make it do: it asks each repository for its branches and tags.
 //!
 //! No file holds the token or anything of this machine
 //! ([`crate::git::private`]).
 //!
 //! [`Builder::private_libraries`]: crate::build::plugins::Builder::private_libraries
 
+mod archives;
+
 use std::fs;
 use std::path::Path;
 
-use serde_json::json;
 use tempfile::TempDir;
 
 use super::WORK;
@@ -30,7 +34,10 @@ use crate::build::plugins::PrivateLibrary;
 use crate::error::{Error, Result};
 use crate::git::private::{FetchError, History, fetch};
 
-/// Fetch `libraries` into a new folder, laid out as in [`WORK`].
+pub(super) use archives::{Archive, named_by};
+
+/// Fetch `libraries` into a new folder, laid out as in [`WORK`], and make
+/// `archives` of them.
 ///
 /// One after the other: there are few, and small ones, and the first error is
 /// always the same one.
@@ -38,6 +45,7 @@ use crate::git::private::{FetchError, History, fetch};
 /// # Arguments
 ///
 /// * `libraries` - The plugin's libraries
+/// * `archives` - Those that the plugin wants ([`named_by`])
 /// * `plugin` - The plugin's name, for errors
 /// * `is_untrusted` - Whether the code that gets them is not trusted. Then it
 ///   gets the default branches and tags only, as other branches may hold what
@@ -51,10 +59,11 @@ use crate::git::private::{FetchError, History, fetch};
 ///
 /// # Errors
 ///
-/// [`Error::Build`] when one cannot be fetched; [`Error::Io`] when a file
-/// cannot be written.
+/// [`Error::Build`] when one cannot be fetched, or does not have the commit that
+/// the plugin wants; [`Error::Io`] when a file cannot be written.
 pub(super) async fn prepare(
     libraries: &[PrivateLibrary],
+    archives: &[Archive<'_>],
     plugin: &str,
     is_untrusted: bool,
     token: Option<&str>,
@@ -75,12 +84,8 @@ pub(super) async fn prepare(
             .await
             .map_err(|error| not_fetched(plugin, library.repo, &error))?;
     }
-    for (name, content) in [
-        ("home/.gitconfig", git_config(libraries)),
-        ("composer/config.json", composer_config(libraries)),
-    ] {
-        write(&root.join(name), &content)?;
-    }
+    write(&root.join("home/.gitconfig"), &git_config(libraries))?;
+    archives::make(archives, plugin, root).await?;
     Ok(folder)
 }
 
@@ -122,19 +127,6 @@ fn git_config(libraries: &[PrivateLibrary]) -> String {
         format!("[url \"{WORK}/{copy}\"]\n{}", addresses.collect::<String>())
     };
     libraries.iter().map(section).collect()
-}
-
-/// Composer's own configuration in the container. The libraries are cloned:
-/// as an archive (`dist`), Composer would ask GitHub for them.
-///
-/// Put together by hand, as `serde_json` sorts the names, and Composer takes
-/// the first pattern that fits: `*` must be the last one. What the plugin's
-/// `composer.json` prefers is added after ours, but replaces it for a package
-/// that it names exactly.
-fn composer_config(libraries: &[PrivateLibrary]) -> String {
-    let clone = |library: &PrivateLibrary| format!("{}:\"source\",", json!(library.package));
-    let clones: String = libraries.iter().map(clone).collect();
-    format!("{{\"config\":{{\"preferred-install\":{{{clones}\"*\":\"dist\"}}}}}}\n")
 }
 
 /// The error for a library that was not fetched.

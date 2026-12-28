@@ -22,12 +22,18 @@
 //! `free` installs to the `backwpup` plugin slug and both pro variants to
 //! `backwpup-pro`, told apart on a site by a marker file. Free and pro form a
 //! plugin family (see [`Builder::family_traits`]).
+//!
+//! # Private Libraries
+//!
+//! Composer installs three libraries that only private repositories have. On the
+//! system it needs a GitHub token of its own for them. For a build in a container
+//! apvm fetches them ([`Builder::private_libraries`]).
 
 use super::super::BuildContext;
 use super::super::progress::{BuildEvent, BuildStep, ProgressReporter};
 use super::{
-    BuildArtifact, BuildVariant, Builder, FamilyTraits, ToolDependency, VariantMarker,
-    VersionRequirement,
+    BuildArtifact, BuildVariant, Builder, ContainerArtifact, FamilyTraits, PrivateLibrary,
+    ToolDependency, VariantMarker, VersionRequirement,
 };
 use crate::Result;
 use std::path::Path;
@@ -57,6 +63,136 @@ const PRO_DE_NEEDLE: &str = "https://backwpup.de/";
 
 /// The license-server URL (`WC_API_URL`) only the pro-en build contains.
 const PRO_EN_NEEDLE: &str = "https://backwpup.com/";
+
+/// The pattern for the zips of any version and variant, in the repository.
+const ARTIFACT_GLOB: &str = "backwpup-*.zip";
+
+/// What Composer installs from private repositories, written as in BackWPup's
+/// `composer.json`.
+const PRIVATE_LIBRARIES: &[PrivateLibrary] = &[
+    PrivateLibrary {
+        package: "inpsyde/backwpup-archiver",
+        repo: "wp-media/backwpup-archiver",
+    },
+    PrivateLibrary {
+        package: "inpsyde/backwpup-restore-shared",
+        repo: "wp-media/backwpup-restore-shared",
+    },
+    PrivateLibrary {
+        package: "inpsyde/backwpup-shared",
+        repo: "wp-media/backwpup-shared",
+    },
+];
+
+/// The step that makes the container's Composer ask git, not GitHub's API, about
+/// the repositories in `composer.json`.
+///
+/// For `free` the gulp tasks make Composer look at every branch and tag of each.
+/// Without a token GitHub answers 60 questions an hour from one network, about
+/// one build's worth; then the build fails. git needs addresses
+/// that end in `.git`, as only those lead to the private libraries' copies. For
+/// GitHub both are the same, and `composer.json` is not in the zip. What
+/// `composer.lock` names is still installed from its archive.
+fn prepare_composer() -> BuildStep {
+    BuildStep::new(
+        "Preparing Composer",
+        "composer config --global use-github-api false && \
+         sed -E '/\\.git\"/!s|(\"url\": *\"https://github\\.com/[^/\"]+/[^/\"]+)\"|\\1.git\"|' \
+         composer.json >composer.new && mv composer.new composer.json",
+    )
+}
+
+/// Ends a build in a container if Composer cloned a private library: its files
+/// are then not those of a release, and its history is with them.
+fn refuse_clones() -> BuildStep {
+    let packages: Vec<_> = PRIVATE_LIBRARIES.iter().map(|lib| lib.package).collect();
+    BuildStep::new(
+        "Checking the private libraries",
+        format!(
+            "for library in {}; do if [ -e \"vendor/$library/.git\" ]; then \
+             echo \"Composer cloned $library instead of installing its archive\" >&2; \
+             exit 1; fi; done",
+            packages.join(" ")
+        ),
+    )
+}
+
+/// Ends a build in a container if a zip has the history of a private library,
+/// whatever the gulp tasks did, which run Composer again and pack a folder of
+/// their choice.
+fn refuse_history() -> BuildStep {
+    let packages: Vec<_> = PRIVATE_LIBRARIES.iter().map(|lib| lib.package).collect();
+    BuildStep::new(
+        "Checking the zips",
+        format!(
+            "for zip in {ARTIFACT_GLOB}; do if unzip -Z1 \"$zip\" | \
+             grep -E '(^|/)({})/\\.git(/|$)' >/dev/null; then \
+             echo \"$zip holds the history of a private library\" >&2; exit 1; fi; done",
+            packages.join("|")
+        ),
+    )
+}
+
+/// The variants to build: all of them if none is named.
+fn wanted<'a>(variants: &[&'a str]) -> Vec<&'a str> {
+    if variants.is_empty() {
+        vec![
+            BackWPupBuilder::VARIANT_FREE,
+            BackWPupBuilder::VARIANT_PRO_DE,
+            BackWPupBuilder::VARIANT_PRO_EN,
+        ]
+    } else {
+        variants.to_vec()
+    }
+}
+
+/// The pattern for the name of a variant's zip. The gulp tasks end it with the
+/// first 8 characters of the commit; `None` for an unknown variant.
+fn artifact_glob(variant: &str, version: &str) -> Option<String> {
+    let name = match variant {
+        BackWPupBuilder::VARIANT_FREE => "backwpup",
+        BackWPupBuilder::VARIANT_PRO_DE => "backwpup-pro-de",
+        BackWPupBuilder::VARIANT_PRO_EN => "backwpup-pro-en",
+        _ => return None,
+    };
+    Some(format!("{name}-{version}-*.zip"))
+}
+
+/// The steps that build the assets and then the zips.
+///
+/// # Arguments
+///
+/// * `gulp` - How gulp is started
+/// * `version` - The version being built
+/// * `variants` - The variants to build (empty = all)
+fn gulp_steps(gulp: &str, version: &str, variants: &[&str]) -> Vec<BuildStep> {
+    let mut steps = vec![
+        BuildStep::new("Building assets", format!("{gulp} buildAssets")),
+        BuildStep::new(
+            "Compiling Tailwind CSS",
+            "npx tailwindcss -i ./src/input.css -o ./assets/css/backwpup-admin.css",
+        ),
+    ];
+    let options = format!("--packageVersion=\"{version}\" --compressPath=.");
+    steps.extend(wanted(variants).into_iter().filter_map(|variant| {
+        let (label, command) = match variant {
+            BackWPupBuilder::VARIANT_FREE => {
+                ("Building Free variant", format!("{gulp} free {options}"))
+            }
+            BackWPupBuilder::VARIANT_PRO_DE => (
+                "Building Pro (German) variant",
+                format!("{gulp} pro {options} --language=de"),
+            ),
+            BackWPupBuilder::VARIANT_PRO_EN => (
+                "Building Pro (English) variant",
+                format!("{gulp} pro {options} --language=en"),
+            ),
+            _ => return None, // Unknown ones are refused before the build
+        };
+        Some(BuildStep::new(label, command))
+    }));
+    steps
+}
 
 impl Builder for BackWPupBuilder {
     // =========================================================================
@@ -175,7 +311,7 @@ impl Builder for BackWPupBuilder {
         reporter.report(&BuildEvent::StepStarted {
             step: BuildStep::new("Cleaning previous artifacts", "rm backwpup-*.zip"),
         });
-        let pattern = context.repo_dir().join("backwpup-*.zip");
+        let pattern = context.repo_dir().join(ARTIFACT_GLOB);
         let pattern_str = pattern.to_string_lossy();
 
         let entries = glob::glob(&pattern_str).map_err(|_| {
@@ -212,58 +348,7 @@ impl Builder for BackWPupBuilder {
         version: &str,
         variants: &[&str],
     ) -> Vec<BuildStep> {
-        // Determine which variants to build
-        let to_build: Vec<&str> = if variants.is_empty() {
-            // Build all variants if none specified
-            self.variants().iter().map(|v| v.id).collect()
-        } else {
-            variants.to_vec()
-        };
-
-        // Common asset build commands (always run first)
-        let mut commands = vec![
-            BuildStep::new("Building assets", "gulp buildAssets"),
-            BuildStep::new(
-                "Compiling Tailwind CSS",
-                "npx tailwindcss -i ./src/input.css -o ./assets/css/backwpup-admin.css",
-            ),
-        ];
-
-        // Add variant-specific commands
-        for variant in to_build {
-            match variant {
-                Self::VARIANT_FREE => {
-                    commands.push(BuildStep::new(
-                        "Building Free variant",
-                        format!(
-                            "gulp free --packageVersion=\"{}\" --compressPath=.",
-                            version
-                        ),
-                    ));
-                }
-                Self::VARIANT_PRO_DE => {
-                    commands.push(BuildStep::new(
-                        "Building Pro (German) variant",
-                        format!(
-                            "gulp pro --packageVersion=\"{}\" --compressPath=. --language=de",
-                            version
-                        ),
-                    ));
-                }
-                Self::VARIANT_PRO_EN => {
-                    commands.push(BuildStep::new(
-                        "Building Pro (English) variant",
-                        format!(
-                            "gulp pro --packageVersion=\"{}\" --compressPath=. --language=en",
-                            version
-                        ),
-                    ));
-                }
-                _ => {} // Unknown variants are ignored (already validated)
-            }
-        }
-
-        commands
+        gulp_steps("gulp", version, variants)
     }
 
     fn artifacts(
@@ -272,16 +357,6 @@ impl Builder for BackWPupBuilder {
         version: &str,
         variants: &[&str],
     ) -> crate::Result<Vec<BuildArtifact>> {
-        let to_build = if variants.is_empty() {
-            vec![
-                Self::VARIANT_FREE,
-                Self::VARIANT_PRO_DE,
-                Self::VARIANT_PRO_EN,
-            ]
-        } else {
-            variants.to_vec()
-        };
-
         // Actual build output format (includes 8-char commit hash):
         // - Free:   backwpup-{version}-{commit8}.zip
         // - Pro DE: backwpup-pro-de-{version}-{commit8}.zip
@@ -291,12 +366,9 @@ impl Builder for BackWPupBuilder {
         // pre_build_hook cleans all backwpup-*.zip, so only current build artifacts exist.
         let mut artifacts = Vec::new();
 
-        for variant in to_build {
-            let pattern = match variant {
-                Self::VARIANT_FREE => format!("backwpup-{}-*.zip", version),
-                Self::VARIANT_PRO_DE => format!("backwpup-pro-de-{}-*.zip", version),
-                Self::VARIANT_PRO_EN => format!("backwpup-pro-en-{}-*.zip", version),
-                _ => continue,
+        for variant in wanted(variants) {
+            let Some(pattern) = artifact_glob(variant, version) else {
+                continue;
             };
 
             let full_pattern = context.repo_dir().join(&pattern);
@@ -348,6 +420,70 @@ impl Builder for BackWPupBuilder {
         }
 
         Ok(artifacts)
+    }
+
+    // =========================================================================
+    // Builds in a Container
+    // =========================================================================
+
+    fn supports_container(&self) -> bool {
+        true
+    }
+
+    /// As on the system, after a step for the hook that is not called there
+    /// ([`pre_build_hook`](Self::pre_build_hook)), with these differences:
+    ///
+    /// - Every step has the Composer home with the archives of the private
+    ///   libraries, as the gulp tasks run Composer again
+    /// - Composer does not ask for PHP's extensions, of which the image lacks some
+    ///   (`mysqli`, `zip`): a site needs them, the build does not
+    /// - gulp is the plugin's own (`npx --no-install`); the image has none
+    /// - Two steps make sure that the private libraries' history, which is in the
+    ///   container, does not get into a zip
+    fn container_commands(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        variants: &[&str],
+    ) -> Vec<BuildStep> {
+        let home = format!("{}/composer", context.workspace_dir().display());
+        let clean = BuildStep::new(
+            "Cleaning previous artifacts",
+            format!("rm -f {ARTIFACT_GLOB}"),
+        );
+        let mut steps = vec![clean, prepare_composer()];
+        steps.extend(self.setup_commands());
+        steps.push(refuse_clones());
+        steps.extend(gulp_steps("npx --no-install gulp", version, variants));
+        steps.push(refuse_history());
+        for step in &mut steps {
+            step.command = format!(
+                "export COMPOSER_HOME={home} COMPOSER_IGNORE_PLATFORM_REQ='ext-*'; {}",
+                step.command
+            );
+        }
+        steps
+    }
+
+    /// The zips are where the gulp tasks write them, in the repository.
+    fn container_artifacts(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        variants: &[&str],
+    ) -> Vec<ContainerArtifact> {
+        let artifact = |variant| {
+            Some(ContainerArtifact {
+                variant_id: Some(String::from(variant)),
+                dir: context.repo_dir().display().to_string(),
+                glob: artifact_glob(variant, version)?,
+            })
+        };
+        wanted(variants).into_iter().filter_map(artifact).collect()
+    }
+
+    fn private_libraries(&self) -> &'static [PrivateLibrary] {
+        PRIVATE_LIBRARIES
     }
 
     // =========================================================================
@@ -726,6 +862,223 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("matched"));
         assert!(err.contains("2"));
+    }
+
+    // =========================================================================
+    // Builds in a Container
+    // =========================================================================
+
+    /// The paths in a container.
+    fn in_container() -> BuildContext {
+        BuildContext::new("/work/backwpup-pro".into(), "/work".into())
+    }
+
+    /// What every command in a container starts with.
+    const ENV: &str = "export COMPOSER_HOME=/work/composer COMPOSER_IGNORE_PLATFORM_REQ='ext-*'; ";
+
+    /// The commands of a build in a container, without [`ENV`] and the two
+    /// checks, which are where they belong.
+    fn container_commands(variants: &[&str]) -> Vec<String> {
+        let steps = builder().container_commands(&in_container(), "5.1.0", variants);
+        let command = |step: BuildStep| step.command.strip_prefix(ENV).expect("ENV").to_string();
+        let mut commands: Vec<_> = steps.into_iter().map(command).collect();
+        assert_eq!(commands.pop(), Some(refuse_history().command));
+        // Right after both installs
+        assert_eq!(commands.remove(4), refuse_clones().command);
+        commands
+    }
+
+    #[test]
+    fn a_container_build_of_each_variant_has_the_systems_commands_with_the_plugins_gulp() {
+        let gulp = "npx --no-install gulp";
+        let options = "--packageVersion=\"5.1.0\" --compressPath=.";
+        let free = format!("{gulp} free {options}");
+        let pro_de = format!("{gulp} pro {options} --language=de");
+        let pro_en = format!("{gulp} pro {options} --language=en");
+        for (variants, expected) in [
+            (&["free"][..], vec![&free]),
+            (&["pro-de"], vec![&pro_de]),
+            (&["pro-en"], vec![&pro_en]),
+            (&["pro-en", "free"], vec![&pro_en, &free]),
+            (&[], vec![&free, &pro_de, &pro_en]),
+        ] {
+            let commands = container_commands(variants);
+            assert_eq!(commands[0], "rm -f backwpup-*.zip");
+            assert!(commands[1].starts_with("composer config --global use-github-api false"));
+            let setup = builder().setup_commands();
+            assert_eq!(commands[2], setup[0].command);
+            assert_eq!(commands[3], setup[1].command);
+            assert_eq!(commands[4], format!("{gulp} buildAssets"));
+            let on_system = builder().build_commands(&in_container(), "5.1.0", variants);
+            assert_eq!(commands[5], on_system[1].command);
+            assert_eq!(commands[6..].iter().collect::<Vec<_>>(), expected);
+            // The same as on the system but for how gulp is started
+            let started = |step: BuildStep| step.command.replacen("gulp", gulp, 1);
+            let on_system: Vec<_> = on_system.into_iter().map(started).collect();
+            assert_eq!(commands[4..], on_system);
+        }
+    }
+
+    /// Runs the step before the first `composer install` over a `composer.json`.
+    #[cfg(unix)]
+    #[test]
+    fn a_container_build_completes_the_addresses_of_repositories_only() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("composer"),
+            "#!/bin/sh\necho \"$*\" >>asked\n",
+        )
+        .unwrap();
+        let command = format!(
+            "chmod +x composer; PATH=.:$PATH; {}",
+            prepare_composer().command
+        );
+        let json = |more: &str| {
+            format!(
+                r#"{{"homepage": "https://github.com/o/plugin",
+"repositories": [
+  {{"type": "vcs", "url": "https://github.com/wp-media/backwpup-shared{more}"}},
+  {{"type": "vcs", "url":"https://github.com/wp-media/my.lib{more}"}},
+  {{"type": "vcs", "url": "https://github.com/wp-media/done.git"}},
+  {{"type": "path", "url": "packages/assert"}},
+  {{"type": "composer", "url": "https://wpackagist.org"}},
+  {{"type": "package", "dist": {{"url": "https://github.com/o/r/archive/1.zip"}}}}
+]}}"#
+            )
+        };
+        let file = dir.path().join("composer.json");
+        std::fs::write(&file, json("")).unwrap();
+        // Twice: what is complete stays
+        for _ in 0..2 {
+            let ran = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(dir.path())
+                .status();
+            assert!(ran.unwrap().success());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), json(".git"));
+        }
+        let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap();
+        assert_eq!(asked, "config --global use-github-api false\n".repeat(2));
+    }
+
+    /// Whether `step` succeeds in `dir`, and what it says.
+    #[cfg(unix)]
+    fn run(step: &BuildStep, dir: &Path) -> (bool, String) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &step.command])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_container_build_ends_when_composer_cloned_a_private_library() {
+        for library in PRIVATE_LIBRARIES {
+            let dir = TempDir::new().unwrap();
+            let vendor = dir.path().join("vendor");
+            // Not there, installed, and another package's clone
+            assert_eq!(run(&refuse_clones(), dir.path()), (true, String::new()));
+            std::fs::create_dir_all(vendor.join(library.package)).unwrap();
+            std::fs::create_dir_all(vendor.join("o/public/.git")).unwrap();
+            assert_eq!(run(&refuse_clones(), dir.path()), (true, String::new()));
+
+            std::fs::create_dir(vendor.join(library.package).join(".git")).unwrap();
+            let said = format!(
+                "Composer cloned {} instead of installing its archive\n",
+                library.package
+            );
+            assert_eq!(run(&refuse_clones(), dir.path()), (false, said));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_container_build_ends_when_a_zip_has_the_history_of_a_private_library() {
+        use std::io::Write;
+        let write = |dir: &Path, zip: &str, names: &[String]| {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join(zip)).unwrap());
+            for name in names {
+                let options = zip::write::SimpleFileOptions::default();
+                zip.start_file(name.as_str(), options).unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        for library in PRIVATE_LIBRARIES {
+            let dir = TempDir::new().unwrap();
+            let inside = |name: &str| format!("backwpup/vendor/{}/{name}", library.package);
+            let fine = [
+                inside(".gitattributes"),
+                inside("src/a.php"),
+                "backwpup/vendor/o/public/.git/HEAD".to_string(),
+            ];
+            write(dir.path(), "backwpup-1.0-abcd1234.zip", &fine);
+            assert_eq!(run(&refuse_history(), dir.path()), (true, String::new()));
+
+            // Also in another zip than the first, and in another folder
+            let name = format!("backwpup-pro/lib/{}/.git/HEAD", library.package);
+            write(
+                dir.path(),
+                "backwpup-pro-en-1.0-abcd1234.zip",
+                std::slice::from_ref(&name),
+            );
+            let said = "backwpup-pro-en-1.0-abcd1234.zip holds the history of a private library\n";
+            let said = said.to_string();
+            assert_eq!(run(&refuse_history(), dir.path()), (false, said));
+        }
+    }
+
+    #[test]
+    fn a_container_build_leaves_the_zip_of_each_variant_in_the_repository() {
+        let artifact = |id: &str, glob: &str| ContainerArtifact {
+            variant_id: Some(id.to_string()),
+            dir: "/work/backwpup-pro".to_string(),
+            glob: glob.to_string(),
+        };
+        let free = artifact("free", "backwpup-5.1.0-*.zip");
+        let pro_de = artifact("pro-de", "backwpup-pro-de-5.1.0-*.zip");
+        let pro_en = artifact("pro-en", "backwpup-pro-en-5.1.0-*.zip");
+        for (variants, expected) in [
+            (&["free"][..], vec![&free]),
+            (&["pro-de"], vec![&pro_de]),
+            (&["pro-en"], vec![&pro_en]),
+            (&["pro-en", "free"], vec![&pro_en, &free]),
+            (&[], vec![&free, &pro_de, &pro_en]),
+        ] {
+            let found = builder().container_artifacts(&in_container(), "5.1.0", variants);
+            assert_eq!(found.iter().collect::<Vec<_>>(), expected, "{variants:?}");
+        }
+        // No pattern takes another variant's zip
+        let matches = |glob: &str, name: &str| glob::Pattern::new(glob).unwrap().matches(name);
+        for (zip, glob) in [
+            ("backwpup-5.1.0-abcd1234.zip", &free.glob),
+            ("backwpup-pro-de-5.1.0-abcd1234.zip", &pro_de.glob),
+            ("backwpup-pro-en-5.1.0-abcd1234.zip", &pro_en.glob),
+        ] {
+            for other in [&free.glob, &pro_de.glob, &pro_en.glob] {
+                assert_eq!(matches(other, zip), other == glob, "{other}: {zip}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_container_build_gets_the_three_private_libraries() {
+        assert!(builder().supports_container());
+        let libraries = builder().private_libraries();
+        let names: Vec<_> = libraries.iter().map(|l| (l.package, l.repo)).collect();
+        assert_eq!(
+            names,
+            [
+                ("inpsyde/backwpup-archiver", "wp-media/backwpup-archiver"),
+                (
+                    "inpsyde/backwpup-restore-shared",
+                    "wp-media/backwpup-restore-shared"
+                ),
+                ("inpsyde/backwpup-shared", "wp-media/backwpup-shared"),
+            ]
+        );
     }
 
     // =========================================================================

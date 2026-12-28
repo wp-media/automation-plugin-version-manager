@@ -43,7 +43,7 @@ use clap::{Args, Subcommand};
 
 use super::inventory::Failure;
 use super::license::Typed;
-pub use install::build::{BuildContext, CacheDir, Connect};
+pub use install::build::{BuildContext, CacheDir, Connect, Containers};
 pub use list::Context;
 
 /// Arguments for `apvm wp`.

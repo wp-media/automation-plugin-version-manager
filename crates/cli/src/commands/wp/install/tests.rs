@@ -31,7 +31,7 @@ struct Cli {
 }
 
 /// Parse `args` (after `install`).
-fn parse(args: &[&str]) -> Result<InstallArgs, clap::Error> {
+pub(super) fn parse(args: &[&str]) -> Result<InstallArgs, clap::Error> {
     let argv = std::iter::once("install").chain(args.iter().copied());
     Cli::try_parse_from(argv).map(|cli| cli.args)
 }
@@ -85,6 +85,8 @@ fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
         licenses: PathBuf::from("no licenses"),
         // Read only for a license.
         cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
+        containers: Box::new(|| Ok(ContainerSettings::default())),
+        is_inside: || false,
         connect: Box::new(move || {
             made.set(true);
             Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
@@ -545,6 +547,8 @@ fn clap_refuses_a_partial_build_source_and_build_options_without_one() {
         &["-v", "1.0"],
         &["--ver", "1.0"],
         &["--no-cache"],
+        &["--container"],
+        &["--no-container"],
     ] {
         let args: Vec<&str> = ["-s", "shop", "--zip", "a.zip"]
             .into_iter()
@@ -780,6 +784,7 @@ fn trust_forks_help_in_install_names_plugin_and_that_yes_never_approves() {
     );
 }
 
+mod container;
 mod from_repo;
 mod license;
 mod local;
@@ -852,7 +857,8 @@ fn prepare_with(builder: EmbeddedBuilder, args: &[&str]) -> (Result<RunNotes, Fa
     });
     let args = parse(&[&["-s", "shop"], args].concat()).expect("parses");
     let source = args.build.as_ref().expect("a build");
-    let request = build::build_request(source);
+    let context = context_recording(&Rc::default());
+    let packager = ApvmPackager::new(context, source, &args.origin, args.run.json);
     let hints = hints();
     let context = Context {
         inventory: Path::new("unused"),
@@ -864,7 +870,7 @@ fn prepare_with(builder: EmbeddedBuilder, args: &[&str]) -> (Result<RunNotes, Fa
         block_on(args.prepare(
             &context,
             &registry,
-            Some((source, &request)),
+            Some((source, &packager)),
             false,
             console,
         ))

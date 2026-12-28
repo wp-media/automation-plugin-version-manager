@@ -1,0 +1,177 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": true,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": true,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "backwpup-pro",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 0,
+              "action": "install",
+              "plugin": "backwpup-pro",
+              "command": "wp plugin install <LAB>/tmp/apvm.<RANDOM>/package-1.zip"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/backwpup-pro",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "files": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "open": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              }
+            },
+            "repairs": [],
+            "repair_allowed": true,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        }
+      ],
+      "warnings": [
+        {
+          "kind": "no_checksum_tool",
+          "message": "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
+        }
+      ]
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log",
+  "packages": [
+    {
+      "plugin": "backwpup-pro",
+      "variant": "pro-en",
+      "variant_known": true,
+      "version": "1.0",
+      "file": "backwpup-pro-en-1.0-abcd1234.zip",
+      "source": "build"
+    }
+  ],
+  "source": {
+    "plugin": "backwpup",
+    "variants": [
+      "pro-en"
+    ],
+    "input": "develop",
+    "version": "1.0",
+    "cache": "never",
+    "local": {
+      "repo_dir": "<SCRATCH>/repo",
+      "uncommitted": false
+    },
+    "from_repo": null,
+    "license": null,
+    "container": "yes"
+  },
+  "build": {
+    "plugin": "backwpup",
+    "reference": {
+      "input": "develop",
+      "kind": "branch",
+      "value": "develop",
+      "description": "branch 'develop'",
+      "fork": null
+    },
+    "commit": "59aeaab6a9d25327bab175bc5593afb579a837b9",
+    "commit_short": "59aeaab",
+    "branch": "develop",
+    "version": "1.0",
+    "version_override": null,
+    "variants": [
+      "pro-en"
+    ],
+    "artifacts": [
+      {
+        "variant": "pro-en",
+        "filename": "backwpup-pro-en-1.0-abcd1234.zip",
+        "path": null,
+        "size": 431,
+        "origin": "built"
+      }
+    ],
+    "local": {
+      "repo_dir": "<SCRATCH>/repo",
+      "uncommitted": false
+    },
+    "from_repo": null,
+    "license": null,
+    "container": {
+      "php": "7.4",
+      "engine": "docker"
+    }
+  },
+  "notices": [
+    {
+      "kind": "build",
+      "message": "This code gets the 3 private libraries backwpup needs, with their history, and could send them out."
+    },
+    {
+      "kind": "container_image",
+      "message": "Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by docker (apvm container clean removes it)"
+    },
+    {
+      "kind": "hint",
+      "message": "Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code."
+    }
+  ]
+}

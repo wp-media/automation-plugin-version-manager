@@ -1,4 +1,5 @@
-//! A build in a container, as `apvm build` asks for it and tells of it.
+//! A build in a container, as `apvm build` and `apvm wp install` ask for it and
+//! tell of it.
 //!
 //! The options ([`BuildContainerArgs`]) and the config file's settings decide
 //! where a build runs ([`BuildContainerArgs::place`]); the core does the rest.
@@ -30,7 +31,8 @@ const NOT_NESTED_TEXT: &str = "apvm runs in a container itself, so it builds her
 const BUILD_HERE: &str = "Or use --no-container: it builds on this machine, with your permissions";
 
 /// Where a build's commands run: the options `--container` and
-/// `--no-container`.
+/// `--no-container` of `apvm build` and `apvm wp install`, which has a help of
+/// its own for both.
 #[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildContainerArgs {
     /// Run the plugin's build commands in a throwaway container (Docker or
@@ -47,7 +49,7 @@ pub struct BuildContainerArgs {
     /// and tells what that costs before (`apvm container` shows and removes
     /// it). Cached apart from builds on this system; a cached one needs no
     /// Docker or Podman. A release is only downloaded, so it uses no container.
-    /// Not for backwpup yet, nor where apvm runs in a container itself.
+    /// Not where apvm runs in a container itself.
     ///
     /// Make it the default with `apvm config set container true`, and choose
     /// one of two engines with `apvm config set container-engine podman`.
@@ -71,6 +73,12 @@ pub struct Placed {
 }
 
 impl BuildContainerArgs {
+    /// Whether the config file has a say in where the build runs, or with which
+    /// engine: not after `--no-container`.
+    pub fn needs_settings(self) -> bool {
+        !self.no_container
+    }
+
     /// What was typed: `None` without either option.
     fn asked(self) -> Option<bool> {
         (self.container || self.no_container).then_some(self.container)
