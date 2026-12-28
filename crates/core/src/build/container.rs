@@ -35,6 +35,7 @@ use apvm_sites::ops::staging;
 use apvm_sites::package::{MAX_PACKAGE_BYTES, PackageWarning};
 use apvm_sites::{PluginHints, PluginPackage};
 
+use self::libraries::Archive;
 use super::context::BuildContext;
 use super::fs::naming;
 use super::php::{PhpVersion, lowest_php};
@@ -95,7 +96,8 @@ impl InContainer<'_> {
     /// - [`Error::Container`] when there is no container build of the plugin or
     ///   for its PHP, no usable engine, code of others beside something of this
     ///   machine, or it ends without usable zips
-    /// - [`Error::Build`] when a private library, or the commit of it that the
+    /// - [`Error::Build`] when `composer.lock` does not name the archives of the
+    ///   private libraries, when one of these, or the commit of it that the
     ///   plugin wants, cannot be fetched, or when a command fails, with its
     ///   messages
     /// - [`Error::BuildTimedOut`] when a step reaches its limit
@@ -105,6 +107,7 @@ impl InContainer<'_> {
         let context = context_in_container(self.runner.context.repo_dir());
         let expected = self.expected(&context)?;
         let php = self.php()?;
+        let archives = self.archives()?;
         let has_libraries = !self.builder.private_libraries().is_empty();
         let packed = match has_libraries {
             true => None,
@@ -116,7 +119,7 @@ impl InContainer<'_> {
         self.start_phase(BuildPhase::PrepareContainer, preparing(&engine, php));
         let sources = match packed {
             Some(sources) => sources,
-            None => self.sources_with_libraries().await?,
+            None => self.sources_with_libraries(&archives).await?,
         };
         let mut container = self.container(&engine, php).await?;
         let built = self
@@ -173,6 +176,16 @@ impl InContainer<'_> {
         php_for(self.plugin, lowest).map_err(|e| self.refused(e))
     }
 
+    /// The archives of the plugin's private libraries that its `composer.lock`
+    /// names ([`libraries::named_by`]). A plugin without any needs no such file.
+    fn archives(&self) -> Result<Vec<Archive<'static>>> {
+        let libraries = self.builder.private_libraries();
+        if libraries.is_empty() {
+            return Ok(Vec::new());
+        }
+        libraries::named_by(libraries, self.plugin, self.runner.context.repo_dir())
+    }
+
     /// The checkout as a tar ([`pack`]).
     ///
     /// # Arguments
@@ -187,7 +200,11 @@ impl InContainer<'_> {
     /// The checkout and the plugin's private libraries as a tar. Fetches them,
     /// after a warning if the code that gets them is not trusted. They are gone
     /// from the disk, but for the tar, when this ends.
-    async fn sources_with_libraries(&self) -> Result<File> {
+    ///
+    /// # Arguments
+    ///
+    /// * `archives` - The archives of them that Composer is to install
+    async fn sources_with_libraries(&self, archives: &[Archive<'_>]) -> Result<File> {
         let libraries = self.builder.private_libraries();
         let reporter = self.runner.reporter;
         if self.untrusted {
@@ -200,10 +217,10 @@ impl InContainer<'_> {
         let context = &self.runner.context;
         let fetched = libraries::prepare(
             libraries,
+            archives,
             self.plugin,
             self.untrusted,
             self.token,
-            context.repo_dir(),
             context.workspace_dir(),
         );
         let limit = self.runner.step_limit;

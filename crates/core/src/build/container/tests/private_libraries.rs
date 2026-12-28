@@ -1,6 +1,8 @@
 //! Builds of a plugin with private libraries, which come from a stand-in for
 //! github.com: the real git, sent to repositories of this machine.
 
+use serde_json::{Value, json};
+
 use super::*;
 use crate::git::testutil::{commit_change, files_containing, git_stdout, set_pull_head};
 
@@ -18,6 +20,24 @@ pub(crate) const LIBRARIES: &[PrivateLibrary] = &[
         repo: "apvm-stand-in/lib-more",
     },
 ];
+
+/// A `composer.lock` with `packages`.
+fn lock(packages: &[Value]) -> String {
+    json!({
+        // Of no composer.json: Composer only warns
+        "content-hash": "0123456789abcdef0123456789abcdef",
+        "packages": packages,
+        "packages-dev": [],
+        "aliases": [],
+        "minimum-stability": "stable",
+        "stability-flags": {"inpsyde/lib": 20},
+        "prefer-stable": false,
+        "prefer-lowest": false,
+        "platform": {},
+        "platform-dev": {},
+    })
+    .to_string()
+}
 
 /// What is told while they are fetched.
 const STEP: &str = "Fetching the private libraries";
@@ -91,6 +111,28 @@ exec git -c "url.file://{}/apvm-stand-in/.insteadOf=https://github.com/apvm-stan
             format!("{} {repo}", command.unwrap_or(&"?"))
         };
         lines(&self.file("asked")).into_iter().map(short).collect()
+    }
+
+    /// The library's entry in a `composer.lock`, as Composer writes it with a
+    /// token.
+    ///
+    /// # Arguments
+    ///
+    /// * `library` - One of [`LIBRARIES`]
+    /// * `version` - `dev-main` or `1.0`
+    fn locked(&self, library: &PrivateLibrary, version: &str) -> Value {
+        let PrivateLibrary { package, repo } = library;
+        let copy = self.repos.join(format!("{repo}.git"));
+        let name = version.trim_start_matches("dev-");
+        let commit = git_stdout(&copy, &["rev-parse", name]);
+        let zip = format!("https://api.github.com/repos/{repo}/zipball/{commit}");
+        json!({
+            "name": package,
+            "version": version,
+            "source": {"type": "git", "url": format!("git@github.com:{repo}.git"), "reference": commit},
+            "dist": {"type": "zip", "url": zip, "reference": commit, "shasum": ""},
+            "type": "library",
+        })
     }
 
     /// All questions for both libraries.
@@ -191,7 +233,7 @@ fn trusted_code_gets_every_branch_and_tag_after_the_engine_is_found() {
 fn nothing_the_user_configured_leaves_a_file_in_the_copies() {
     let name = "nothing_the_user_configured_leaves_a_file_in_the_copies";
     test(name, async |setup: Setup, _: GitHubStandIn| {
-        let list = "cd /work && find private home composer -type f | \
+        let list = "cd /work && find private home -type f | \
                     sed 's/pack-[0-9a-f]*/pack/' >names";
         let builder = needing([list, PACK]);
         setup.build(&setup.with_token(&builder), &[]).await.unwrap();
@@ -210,7 +252,7 @@ fn nothing_the_user_configured_leaves_a_file_in_the_copies() {
                 .map(|name| format!("private/{lib}.git/{name}"))
                 .collect::<Vec<_>>()
         };
-        let mut expected = vec!["composer/config.json".into(), "home/.gitconfig".into()];
+        let mut expected = vec!["home/.gitconfig".into()];
         expected.extend(of("lib-more"));
         expected.extend(of("lib"));
         assert_eq!(names, expected);
@@ -261,11 +303,6 @@ fn a_step_finds_them_at_their_usual_address() {
         setup.build(&setup.with_token(&builder), &[]).await.unwrap();
         assert_eq!(setup.written("next/f"), "not published");
         assert_eq!(setup.written("tag/f"), "one");
-        assert_eq!(
-            setup.written("composer/config.json"),
-            "{\"config\":{\"preferred-install\":{\"inpsyde/lib\":\"source\",\
-             \"inpsyde/lib-more\":\"source\",\"*\":\"dist\"}}}\n"
-        );
     });
 }
 
@@ -277,13 +314,10 @@ const CACHED: &str = "cd /work/composer/cache/files && find . -type f >/work/cac
 fn the_archive_the_lock_file_names_is_in_composers_cache() {
     let name = "the_archive_the_lock_file_names_is_in_composers_cache";
     test(name, async |setup: Setup, github: GitHubStandIn| {
-        let library = github.repos.join("apvm-stand-in/lib-more.git");
-        let commit = git_stdout(&library, &["rev-parse", "1.0"]);
-        let url = format!("https://api.github.com/repos/apvm-stand-in/lib-more/zipball/{commit}");
-        let dist = serde_json::json!({"type": "zip", "url": url, "reference": commit});
-        let package = serde_json::json!({"name": "inpsyde/lib-more", "dist": dist});
-        let lock = serde_json::json!({ "packages": [package] }).to_string();
-        setup.write("composer.lock", lock);
+        setup.write(
+            "composer.lock",
+            lock(&[github.locked(&LIBRARIES[1], "1.0")]),
+        );
         let builder = needing([CACHED, PACK]);
         setup.build(&setup.with_token(&builder), &[]).await.unwrap();
         let cached = setup.written("cached");
@@ -320,7 +354,7 @@ fn the_token_reaches_only_the_two_gits_and_nothing_of_this_machine_the_container
         }
         let workspace = setup.workspace.path().display().to_string();
         let origin = github.repos.display().to_string();
-        for folder in ["private", "home", "composer"] {
+        for folder in ["private", "home"] {
             for of_this_machine in [&workspace, &origin] {
                 let found = files_containing(&setup.work(folder), of_this_machine);
                 assert!(found.is_empty(), "{found:?}");
@@ -392,9 +426,43 @@ fn nothing_is_fetched_for_a_build_that_is_refused() {
 }
 
 #[test]
+fn a_lock_file_that_cannot_work_ends_the_build_before_an_engine_is_asked() {
+    let name = "a_lock_file_that_cannot_work_ends_the_build_before_an_engine_is_asked";
+    test(name, async |setup: Setup, github: GitHubStandIn| {
+        let mut cloned = github.locked(&LIBRARIES[0], "dev-main");
+        cloned.as_object_mut().unwrap().remove("dist");
+        let builder = needing([PACK]);
+        let spec = setup.with_token(&builder);
+        for (content, text) in [
+            (
+                Some(lock(&[cloned])),
+                "does not name GitHub's archive of inpsyde/lib ",
+            ),
+            (None, "but there is none: "),
+        ] {
+            match content {
+                Some(content) => setup.write("composer.lock", content),
+                None => {
+                    let file = setup.workspace.repo_path().join("composer.lock");
+                    std::fs::remove_file(file).unwrap();
+                }
+            }
+            let error = setup.build(&spec, &[]).await.unwrap_err();
+            assert_eq!(error_code(&error), "build_failed");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+        assert_eq!(setup.calls(), [""; 0]);
+        assert_eq!(setup.told(), [""; 0]);
+        assert_eq!(github.asked(), [""; 0]);
+    });
+}
+
+#[test]
 fn a_plugin_without_any_fetches_nothing() {
     let name = "a_plugin_without_any_fetches_nothing";
     test(name, async |setup: Setup, github: GitHubStandIn| {
+        // Nor does it need that file
+        std::fs::remove_file(setup.workspace.repo_path().join("composer.lock")).unwrap();
         let builder = Scripted::new(["ls -A /work >/work/names", PACK]);
         let mut spec = setup.with_token(&builder);
         spec.strip_credentials = true;
@@ -445,25 +513,26 @@ fn a_build_dropped_while_it_fetches_leaves_neither_git_nor_files() {
     });
 }
 
-/// Installs what `composer.json` wants, then once more from the lock file
-/// alone, and removes the history.
-const INSTALL: &str = "export COMPOSER_HOME=/work/composer; for lock in no yes; do \
-    composer install --no-interaction --no-progress || exit 1; test -f composer.lock && \
+/// Installs what `composer.lock` names, from the archives in Composer's cache: a
+/// Composer that names its files there differently fails here.
+const INSTALL: &str = "export COMPOSER_HOME=/work/composer; \
+    composer install --no-interaction --no-progress || exit 1; \
     grep -qx two vendor/inpsyde/lib/f && grep -qx one vendor/inpsyde/lib-more/f || exit 2; \
-    test \"$lock\" = yes || rm -rf vendor /work/composer/cache; done; \
-    rm -rf vendor/inpsyde/*/.git";
+    test \"$(grep -c '\"installation-source\": \"dist\"' vendor/composer/installed.json)\" = 2 || exit 3; \
+    ! ls -d vendor/inpsyde/*/.git || exit 4";
 
-/// Takes a branch that is not the default one.
-const OTHER_BRANCH: &str = "rm -rf vendor; COMPOSER_HOME=/work/composer composer require --no-interaction \
-                            --no-progress inpsyde/lib:dev-next && \
-                            grep -qx 'not published' vendor/inpsyde/lib/f";
+/// Finds a branch that is not the default one in the copy: as in BackWPup's build,
+/// Composer asks git about the repositories. There is no archive of it to install.
+const OTHER_BRANCH: &str = "export COMPOSER_HOME=/work/composer; \
+    composer config --global use-github-api false && \
+    composer require --no-install --no-interaction --no-progress inpsyde/lib:dev-next && \
+    grep -q '\"version\": \"dev-next\"' composer.lock";
 
 /// Fails if apvm's token is anywhere a step can read.
 const NO_TOKEN: &str = "! env | grep -qE 'fake-token|eC1hY2Nlc3MtdG9rZW46' && ! grep -rlE 'fake-token|eC1hY2Nlc3MtdG9rZW46' \
                         /work";
 
-/// Composer itself, in a real engine: see `build::container::real_tests`. It
-/// asks api.github.com for the stand-ins, which are not there.
+/// Composer itself, in a real engine: see `build::container::real_tests`.
 #[test]
 #[ignore = "needs APVM_E2E_CONTAINER, an engine and the internet"]
 fn composer_finds_them_in_a_real_container() {
@@ -476,21 +545,24 @@ fn composer_finds_them_in_a_real_container() {
         module_path!(),
         "composer_finds_them_in_a_real_container",
         |tools| {
-            let _github = GitHubStandIn::new(&tools);
+            let github = GitHubStandIn::new(&tools);
             let setup = Setup::new(&tools);
             // Out of the way of the real one
             std::fs::remove_file(tools.dir().join("docker")).unwrap();
             let repository = |library: &PrivateLibrary| {
-                let url = format!("https://github.com/{}", library.repo);
-                serde_json::json!({"type": "vcs", "url": url})
+                let url = format!("https://github.com/{}.git", library.repo);
+                json!({"type": "vcs", "url": url})
             };
             let repositories: Vec<_> = LIBRARIES.iter().map(repository).collect();
-            let composer = serde_json::json!({
+            let composer = json!({
                 "name": "apvm-stand-in/p",
                 "repositories": repositories,
                 "require": {"inpsyde/lib": "dev-main", "inpsyde/lib-more": "1.0"},
             });
             setup.write("composer.json", composer.to_string());
+            let locked = [("dev-main", 0), ("1.0", 1)];
+            let locked = locked.map(|(version, n)| github.locked(&LIBRARIES[n], version));
+            setup.write("composer.lock", lock(&locked));
             let runtime = runtime();
             for untrusted in [false, true] {
                 let builder = needing([INSTALL, NO_TOKEN, OTHER_BRANCH, PACK]);

@@ -65,26 +65,6 @@ fn other_addresses_stay_as_they_are() {
 }
 
 #[test]
-fn composer_clones_the_libraries_and_nothing_else() {
-    let config: serde_json::Value = serde_json::from_str(&composer_config(LIBRARIES)).unwrap();
-    assert_eq!(
-        config,
-        json!({"config": {"preferred-install": {
-            "inpsyde/lib": "source",
-            "inpsyde/lib-more": "source",
-            "*": "dist",
-        }}})
-    );
-}
-
-/// Composer takes the first pattern that fits.
-#[test]
-fn the_pattern_for_all_other_packages_comes_last() {
-    let config = composer_config(LIBRARIES);
-    assert!(config.trim_end().ends_with(r#""*":"dist"}}}"#), "{config}");
-}
-
-#[test]
 fn the_error_names_the_plugin_the_repository_and_what_to_do() {
     let text = |error| not_fetched("p", "a/lib", &error).to_string();
     let no_access = "Build error: p needs the private repository a/lib, which apvm's GitHub token \

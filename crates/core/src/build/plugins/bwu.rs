@@ -102,6 +102,37 @@ fn prepare_composer() -> BuildStep {
     )
 }
 
+/// Ends a build in a container if Composer cloned a private library: its files
+/// are then not those of a release, and its history is with them.
+fn refuse_clones() -> BuildStep {
+    let packages: Vec<_> = PRIVATE_LIBRARIES.iter().map(|lib| lib.package).collect();
+    BuildStep::new(
+        "Checking the private libraries",
+        format!(
+            "for library in {}; do if [ -e \"vendor/$library/.git\" ]; then \
+             echo \"Composer cloned $library instead of installing its archive\" >&2; \
+             exit 1; fi; done",
+            packages.join(" ")
+        ),
+    )
+}
+
+/// Ends a build in a container if a zip has the history of a private library,
+/// whatever the gulp tasks did, which run Composer again and pack a folder of
+/// their choice.
+fn refuse_history() -> BuildStep {
+    let packages: Vec<_> = PRIVATE_LIBRARIES.iter().map(|lib| lib.package).collect();
+    BuildStep::new(
+        "Checking the zips",
+        format!(
+            "for zip in {ARTIFACT_GLOB}; do if unzip -Z1 \"$zip\" | \
+             grep -E '(^|/)({})/\\.git(/|$)' >/dev/null; then \
+             echo \"$zip holds the history of a private library\" >&2; exit 1; fi; done",
+            packages.join("|")
+        ),
+    )
+}
+
 /// The variants to build: all of them if none is named.
 fn wanted<'a>(variants: &[&'a str]) -> Vec<&'a str> {
     if variants.is_empty() {
@@ -400,13 +431,15 @@ impl Builder for BackWPupBuilder {
     }
 
     /// As on the system, after a step for the hook that is not called there
-    /// ([`pre_build_hook`](Self::pre_build_hook)), with three differences:
+    /// ([`pre_build_hook`](Self::pre_build_hook)), with these differences:
     ///
     /// - Every step has the Composer home with the archives of the private
     ///   libraries, as the gulp tasks run Composer again
     /// - Composer does not ask for PHP's extensions, of which the image lacks some
     ///   (`mysqli`, `zip`): a site needs them, the build does not
     /// - gulp is the plugin's own (`npx --no-install`); the image has none
+    /// - Two steps make sure that the private libraries' history, which is in the
+    ///   container, does not get into a zip
     fn container_commands(
         &self,
         context: &BuildContext,
@@ -420,7 +453,9 @@ impl Builder for BackWPupBuilder {
         );
         let mut steps = vec![clean, prepare_composer()];
         steps.extend(self.setup_commands());
+        steps.push(refuse_clones());
         steps.extend(gulp_steps("npx --no-install gulp", version, variants));
+        steps.push(refuse_history());
         for step in &mut steps {
             step.command = format!(
                 "export COMPOSER_HOME={home} COMPOSER_IGNORE_PLATFORM_REQ='ext-*'; {}",
@@ -841,11 +876,16 @@ mod tests {
     /// What every command in a container starts with.
     const ENV: &str = "export COMPOSER_HOME=/work/composer COMPOSER_IGNORE_PLATFORM_REQ='ext-*'; ";
 
-    /// The commands of a build in a container, without [`ENV`].
+    /// The commands of a build in a container, without [`ENV`] and the two
+    /// checks, which are where they belong.
     fn container_commands(variants: &[&str]) -> Vec<String> {
         let steps = builder().container_commands(&in_container(), "5.1.0", variants);
         let command = |step: BuildStep| step.command.strip_prefix(ENV).expect("ENV").to_string();
-        steps.into_iter().map(command).collect()
+        let mut commands: Vec<_> = steps.into_iter().map(command).collect();
+        assert_eq!(commands.pop(), Some(refuse_history().command));
+        // Right after both installs
+        assert_eq!(commands.remove(4), refuse_clones().command);
+        commands
     }
 
     #[test]
@@ -919,6 +959,75 @@ mod tests {
         }
         let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap();
         assert_eq!(asked, "config --global use-github-api false\n".repeat(2));
+    }
+
+    /// Whether `step` succeeds in `dir`, and what it says.
+    #[cfg(unix)]
+    fn run(step: &BuildStep, dir: &Path) -> (bool, String) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &step.command])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_container_build_ends_when_composer_cloned_a_private_library() {
+        for library in PRIVATE_LIBRARIES {
+            let dir = TempDir::new().unwrap();
+            let vendor = dir.path().join("vendor");
+            // Not there, installed, and another package's clone
+            assert_eq!(run(&refuse_clones(), dir.path()), (true, String::new()));
+            std::fs::create_dir_all(vendor.join(library.package)).unwrap();
+            std::fs::create_dir_all(vendor.join("o/public/.git")).unwrap();
+            assert_eq!(run(&refuse_clones(), dir.path()), (true, String::new()));
+
+            std::fs::create_dir(vendor.join(library.package).join(".git")).unwrap();
+            let said = format!(
+                "Composer cloned {} instead of installing its archive\n",
+                library.package
+            );
+            assert_eq!(run(&refuse_clones(), dir.path()), (false, said));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_container_build_ends_when_a_zip_has_the_history_of_a_private_library() {
+        use std::io::Write;
+        let write = |dir: &Path, zip: &str, names: &[String]| {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join(zip)).unwrap());
+            for name in names {
+                let options = zip::write::SimpleFileOptions::default();
+                zip.start_file(name.as_str(), options).unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        for library in PRIVATE_LIBRARIES {
+            let dir = TempDir::new().unwrap();
+            let inside = |name: &str| format!("backwpup/vendor/{}/{name}", library.package);
+            let fine = [
+                inside(".gitattributes"),
+                inside("src/a.php"),
+                "backwpup/vendor/o/public/.git/HEAD".to_string(),
+            ];
+            write(dir.path(), "backwpup-1.0-abcd1234.zip", &fine);
+            assert_eq!(run(&refuse_history(), dir.path()), (true, String::new()));
+
+            // Also in another zip than the first, and in another folder
+            let name = format!("backwpup-pro/lib/{}/.git/HEAD", library.package);
+            write(
+                dir.path(),
+                "backwpup-pro-en-1.0-abcd1234.zip",
+                std::slice::from_ref(&name),
+            );
+            let said = "backwpup-pro-en-1.0-abcd1234.zip holds the history of a private library\n";
+            let said = said.to_string();
+            assert_eq!(run(&refuse_history(), dir.path()), (false, said));
+        }
     }
 
     #[test]

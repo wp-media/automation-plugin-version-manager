@@ -372,7 +372,11 @@ fn foreign_backwpup() -> Option<Scene> {
     let repo = scratch.join("repo");
     commit_all(
         &repo,
-        &[("backwpup.php", main), ("composer.json", "{}\n")],
+        &[
+            ("backwpup.php", main),
+            ("composer.json", "{}\n"),
+            ("composer.lock", "{\"packages\":[]}\n"),
+        ],
         "BackWPup",
     );
 

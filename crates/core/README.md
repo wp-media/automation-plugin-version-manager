@@ -329,7 +329,7 @@ pub trait Builder: Send + Sync {
 }
 ```
 
-A request with a [container](#builds-in-a-container) uses the three container methods. All three plugins support a container. `private_libraries` names what Composer needs from private repositories there: core fetches it on this machine with the token, which stays outside, and puts the archives that `composer.lock` names into Composer's cache.
+A request with a [container](#builds-in-a-container) uses the three container methods. All three plugins support a container. `private_libraries` names what Composer needs from private repositories there: core fetches it on this machine with the token, which stays outside, and puts the archives that `composer.lock` names into Composer's cache. A checkout whose `composer.lock` does not name them is refused before an engine is asked (`Error::Build`).
 In a container WP Rocket runs its Unix commands on every host, and Imagify first removes the zips its sources
 came with and drops the development package `roave/security-advisories` from `composer.json`: with it Composer finds no solution for the plugin's lowest PHP.
 

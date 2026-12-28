@@ -43,66 +43,136 @@ fn package(name: &str, repo: &str, commit: &str) -> Value {
     })
 }
 
-/// The packages whose archive a `composer.lock` with `packages` names.
-fn named(packages: &Value) -> Vec<&'static str> {
+/// [`named_by`] for a checkout that `prepare` makes.
+fn named_after(prepare: impl FnOnce(&Path)) -> Result<Vec<Archive<'static>>> {
+    let checkout = TempDir::new().unwrap();
+    prepare(&checkout.path().join("composer.lock"));
+    named_by(LIBRARIES, "p", checkout.path())
+}
+
+/// [`named_by`] for a `composer.lock` with `packages`.
+fn named(packages: &Value) -> Result<Vec<Archive<'static>>> {
     let lock = json!({ "packages": packages }).to_string();
-    let named = named_in(lock.as_bytes(), LIBRARIES);
-    assert!(named.iter().all(|archive| archive.commit == SHA));
-    named
-        .iter()
-        .map(|archive| archive.library.package)
-        .collect()
+    named_after(|file| fs::write(file, lock).unwrap())
+}
+
+/// The error of a refused `composer.lock`.
+fn refusal(named: Result<Vec<Archive<'static>>>) -> String {
+    named.unwrap_err().to_string()
 }
 
 #[test]
 fn each_library_of_the_lock_file_is_named_and_no_other_package() {
     let lib = package("inpsyde/lib", "apvm-stand-in/lib", SHA);
-    let more = package("inpsyde/lib-more", "apvm-stand-in/lib-more", SHA);
-    let other = package("inpsyde/other", "apvm-stand-in/other", SHA);
+    // Composer takes a name in any case
+    let more = package("Inpsyde/Lib-More", "apvm-stand-in/lib-more", SHA);
+    // Needs nothing of GitHub, so whatever it has is fine
+    let other = json!({"name": "inpsyde/other", "source": {"type": "git"}});
+    let packages = |packages: Value| {
+        let named = named(&packages).unwrap();
+        assert!(named.iter().all(|archive| archive.commit == SHA));
+        let names = named.iter().map(|archive| archive.library.package);
+        names.collect::<Vec<_>>()
+    };
     assert_eq!(
-        named(&json!([other, more, lib])),
-        ["inpsyde/lib-more", "inpsyde/lib"]
+        packages(json!([other, more, 1, {}, lib])),
+        ["inpsyde/lib", "inpsyde/lib-more"]
     );
-    assert_eq!(named(&json!([other])), [""; 0]);
+    // One that is not there is not installed
+    assert_eq!(packages(json!([other, lib])), ["inpsyde/lib"]);
+    assert_eq!(packages(json!([])), [""; 0]);
+    // Nor is one for development only
+    let lock = json!({"packages": [], "packages-dev": [{"name": "inpsyde/lib"}]}).to_string();
+    let named = named_after(|file| fs::write(file, lock).unwrap());
+    assert_eq!(named.unwrap(), []);
 }
 
 #[test]
-fn what_composer_would_not_take_from_its_cache_is_not_made() {
+fn a_library_without_an_archive_that_composer_takes_from_its_cache_is_refused() {
+    let text = "Build error: p's composer.lock does not name GitHub's archive of inpsyde/lib \
+                (dist, https://api.github.com/repos/apvm-stand-in/lib/zipball/<commit>), so a \
+                build in a container cannot install it: update the library with a Composer that \
+                has a GitHub token, and commit composer.lock";
     let lib = package("inpsyde/lib", "apvm-stand-in/lib", SHA);
     let with = |path: &str, value: Value| {
         let mut lib = lib.clone();
         *lib.pointer_mut(path).unwrap() = value;
         named(&json!([lib]))
     };
-    assert_eq!(with("/version", json!("2.0")), ["inpsyde/lib"], "control");
+    assert_eq!(with("/version", json!("2.0")).unwrap().len(), 1, "control");
+    assert_eq!(with("/dist/shasum", Value::Null).unwrap().len(), 1);
     // As without a token, when the lock file was made
-    assert_eq!(with("/dist", Value::Null), [""; 0]);
-    assert_eq!(with("/dist/type", json!("tar")), [""; 0]);
-    assert_eq!(with("/dist/url", json!("https://e.test/x.zip")), [""; 0]);
+    assert_eq!(refusal(with("/dist", Value::Null)), text);
+    assert_eq!(refusal(with("/dist/type", json!("tar"))), text);
+    assert_eq!(refusal(with("/dist/shasum", json!("a1"))), text);
     // Of another repository: its archive must not come from this one
     let other = format!("https://api.github.com/repos/a/lib/zipball/{SHA}");
-    assert_eq!(with("/dist/url", json!(other)), [""; 0]);
+    for url in ["https://e.test/x.zip", &other] {
+        assert_eq!(refusal(with("/dist/url", json!(url))), text);
+    }
     // Never an option of git, nor a branch
     for commit in ["--output=/x", "main", "", &SHA[1..]] {
         let mut lib = lib.clone();
         lib["dist"]["reference"] = json!(commit);
         let url = format!("https://api.github.com/repos/apvm-stand-in/lib/zipball/{commit}");
         lib["dist"]["url"] = json!(url);
-        assert_eq!(named(&json!([lib])), [""; 0], "{commit}");
+        assert_eq!(refusal(named(&json!([lib]))), text, "{commit}");
     }
 }
 
+/// So there are never more archives than libraries, whatever the file says.
 #[test]
-fn a_lock_file_that_is_none_names_nothing() {
-    for lock in [
-        "",
-        "{",
-        "[]",
-        "{}",
-        r#"{"packages":{}}"#,
-        r#"{"packages":[1,{}]}"#,
-    ] {
-        assert_eq!(named_in(lock.as_bytes(), LIBRARIES), [], "{lock}");
+fn a_library_that_is_there_twice_is_refused() {
+    let lib = package("inpsyde/lib", "apvm-stand-in/lib", SHA);
+    let other = package("INPSYDE/lib", "apvm-stand-in/lib", &SHA.replace('0', "1"));
+    for second in [&lib, &other] {
+        assert_eq!(
+            refusal(named(&json!([lib, second]))),
+            "Build error: p's composer.lock has inpsyde/lib more than once, so a build in a \
+             container cannot install it: update the library with a Composer that has a GitHub \
+             token, and commit composer.lock"
+        );
+    }
+}
+
+/// The error for a `composer.lock` with this problem.
+fn unusable(problem: &str) -> String {
+    format!(
+        "Build error: p needs its composer.lock for a build in a container, as that names the \
+         archives of its private libraries, but {problem}: commit the one that Composer writes"
+    )
+}
+
+#[test]
+fn without_a_file_that_is_a_lock_file_the_build_is_refused() {
+    assert_eq!(refusal(named_after(|_| ())), unusable("there is none"));
+    let folder = named_after(|file| fs::create_dir(file).unwrap());
+    assert_eq!(refusal(folder), unusable("it is not a regular file"));
+    let too_large = format!("{{\"packages\":[]{}}}", " ".repeat(COMPOSER_LOCK_BYTES));
+    for lock in ["", "{", "[]", "{}", r#"{"packages":{}}"#, &too_large] {
+        let named = named_after(|file| fs::write(file, lock).unwrap());
+        let text = unusable("it is no list of packages, or larger than 16 MiB");
+        assert_eq!(refusal(named), text, "{:.20}", lock);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_followed_and_a_file_that_cannot_be_read_is_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let elsewhere = TempDir::new().unwrap();
+    let real = elsewhere.path().join("real.lock");
+    fs::write(&real, r#"{"packages":[]}"#).unwrap();
+    let link = named_after(|file| symlink(&real, file).unwrap());
+    assert_eq!(refusal(link), unusable("it is not a regular file"));
+
+    let unreadable = named_after(|file| {
+        fs::copy(&real, file).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o0)).unwrap();
+    });
+    // Root reads it all the same
+    if let Err(error) = unreadable {
+        assert_eq!(error.to_string(), unusable("it cannot be read"));
     }
 }
 
@@ -176,7 +246,8 @@ impl Setup {
 
     /// Make the archives.
     async fn make(&self) -> Result<()> {
-        make(LIBRARIES, "p", self.checkout.path(), self.root.path()).await
+        let archives = named_by(LIBRARIES, "p", self.checkout.path())?;
+        make(&archives, "p", self.root.path()).await
     }
 
     /// The folder with the archives of the library.
@@ -237,12 +308,4 @@ async fn a_commit_that_the_copy_does_not_have_is_an_error_that_names_it() {
          (composer.lock), and no branch or tag that this build gets has it: fatal: "
     );
     assert!(error.starts_with(&text), "{error}");
-}
-
-#[tokio::test]
-async fn without_a_lock_file_nothing_is_made() {
-    let setup = Setup::new();
-    fs::remove_file(setup.checkout.path().join("composer.lock")).unwrap();
-    setup.make().await.unwrap();
-    assert!(setup.made().is_empty());
 }

@@ -979,10 +979,10 @@ pub trait Builder: Send + Sync {
     /// one that the plugin's files named could ask for any private repository.
     ///
     /// Only a Composer that runs with `COMPOSER_HOME=/work/composer` finds them.
-    /// With `--prefer-dist` it installs the archives that `composer.lock` names,
-    /// as on a system with a token. Without that option, or for a library whose
-    /// archive is not named there, it clones: then `vendor` also has a `.git` and
-    /// the files that `export-ignore` keeps out of an archive.
+    /// It installs the archives that `composer.lock` names, as on a system with a
+    /// token; a checkout whose `composer.lock` does not name them is refused. With
+    /// `--prefer-source` it clones: then `vendor` also has a `.git` with the
+    /// history, which the commands must keep out of the zip.
     ///
     /// # Default
     ///
