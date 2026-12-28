@@ -97,7 +97,7 @@ impl PhpDiffers {
 /// # Returns
 ///
 /// `None` when the file or the header is missing or unreadable, or the header
-/// is no version such as `7.4`.
+/// asks for none ([`parse_header`]).
 pub(crate) fn lowest_php(builder: &dyn Builder, checkout: &Path) -> Option<PhpVersion> {
     let file = checkout.join(builder.main_file()?);
     let headers = PluginHeaders::parse(&start_of(&file, HEADER_BYTES)?)?;
@@ -134,13 +134,48 @@ fn start_of(file: &Path, most: usize) -> Option<Vec<u8>> {
     Some(start)
 }
 
-/// The version a `Requires PHP` header names: only `7.4` and `7.4.33` count,
-/// so anything else a plugin may write there is never repeated as a version.
+/// The lowest PHP that WordPress takes for a `Requires PHP` header. It gives
+/// the value to PHP's `version_compare`: `8` is 8.0, `8.1+` and `8.1 or later`
+/// are 8.1, and one that does not start with a digit, such as `>=8.1`, lets
+/// every PHP pass. Only numbers are taken, so nothing else a plugin may write
+/// there is ever repeated.
+///
+/// Source: <https://developer.wordpress.org/reference/functions/is_php_version_compatible/>,
+/// <https://www.php.net/version_compare>
 ///
 /// # Arguments
 ///
-/// * `value` - The header's value
+/// * `value` - The header's value, without space around it
+///
+/// # Returns
+///
+/// `None` when every PHP passes, or a number is absurd.
 fn parse_header(value: &str) -> Option<PhpVersion> {
+    /// What `version_compare` takes for a dot.
+    const DOTS: [char; 4] = ['.', '-', '_', '+'];
+    let (major, rest) = split_digits(value);
+    let (minor, _) = split_digits(rest.trim_start_matches(DOTS));
+    let major = major.parse().ok().filter(|&major| major > 0)?;
+    let minor = if minor.is_empty() {
+        0
+    } else {
+        minor.parse().ok()?
+    };
+    Some(PhpVersion { major, minor })
+}
+
+/// The digits that `text` starts with, and the rest.
+fn split_digits(text: &str) -> (&str, &str) {
+    let end = text.find(|c: char| !c.is_ascii_digit());
+    text.split_at(end.unwrap_or(text.len()))
+}
+
+/// A plain version, `7.4` or `7.4.33`, and nothing else.
+///
+/// # Arguments
+///
+/// * `value` - The text
+fn parse_plain(value: &str) -> Option<PhpVersion> {
     let mut parts = value.split('.');
     let version = major_minor(&mut parts)?;
     let has_patch_or_ends = parts.next().is_none_or(|patch| number(patch).is_some());
@@ -161,7 +196,7 @@ fn parse_composer_json(json: &[u8]) -> Option<PhpVersion> {
     let json: Value = serde_json::from_slice(json).ok()?;
     let pinned = json.pointer("/config/platform/php")?.as_str()?;
     let only_major = number(pinned).map(|major| PhpVersion { major, minor: 0 });
-    only_major.or_else(|| parse_header(pinned))
+    only_major.or_else(|| parse_plain(pinned))
 }
 
 /// The PHP named by what `composer --version` or `php --version` printed: the
@@ -204,26 +239,44 @@ mod tests {
     }
 
     #[test]
-    fn a_header_counts_only_when_it_is_a_plain_version() {
+    fn a_header_asks_for_what_wordpress_makes_of_it() {
+        // The lowest PHP that `version_compare` of PHP 8.3 lets pass, but for
+        // the absurd numbers
         for (value, expected) in [
             ("7.4", Some(php(7, 4))),
             ("7.4.33", Some(php(7, 4))),
             ("8.0", Some(php(8, 0))),
             ("10.12", Some(php(10, 12))),
-            ("7", None),
-            ("7.", None),
-            (".4", None),
-            ("7.4.", None),
-            ("7.4.x", None),
-            ("7.4.1.2", None),
-            (">=7.4", None),
+            ("08.01", Some(php(8, 1))),
+            ("8", Some(php(8, 0))),
+            ("8.", Some(php(8, 0))),
+            ("8.x", Some(php(8, 0))),
+            ("8x1", Some(php(8, 0))),
+            ("8 or 9", Some(php(8, 0))),
+            ("8,1", Some(php(8, 0))),
+            ("8.1.", Some(php(8, 1))),
+            ("8.1+", Some(php(8, 1))),
+            ("8-1", Some(php(8, 1))),
+            ("8..1", Some(php(8, 1))),
+            ("8.1.x", Some(php(8, 1))),
+            ("8.1RC1", Some(php(8, 1))),
+            ("7.4.1.2", Some(php(7, 4))),
+            ("7.4 or later", Some(php(7, 4))),
+            ("7.4; rm -rf /", Some(php(7, 4))),
+            // Every PHP passes
+            (">=8.1", None),
+            ("^8.1", None),
             ("+7.4", None),
-            ("7.4 or later", None),
-            ("7.4; rm -rf /", None),
+            ("v8.1", None),
+            ("PHP 8.1", None),
+            (".4", None),
             ("$(id).4", None),
             ("\u{0667}.4", None),
-            ("99999999999.4", None),
+            ("new", None),
+            ("0", None),
             ("", None),
+            ("99999999999.4", None),
+            ("8.99999999999", None),
         ] {
             assert_eq!(parse_header(value), expected, "{value:?}");
         }
@@ -300,6 +353,7 @@ mod tests {
             (r#"{"config":{"platform":{"php":["7.4"]}}}"#, None),
             (r#"{"config":{"platform":{"php":""}}}"#, None),
             (r#"{"config":{"platform":{"php":"7.4.*"}}}"#, None),
+            (r#"{"config":{"platform":{"php":"8.1+"}}}"#, None),
             (r#"{"config":{"platform":{"php":">=7.4"}}}"#, None),
             (r#"{"config":{"platform":{"ext-zip":"7.4"}}}"#, None),
             (r#"{"config":{"platform":"7.4"}}"#, None),
@@ -381,6 +435,7 @@ mod tests {
             for (line, expected) in [
                 (" * Requires PHP: 7.4\n", Some(php(7, 4))),
                 (" * Requires PHP: 8.2\r\n", Some(php(8, 2))),
+                (" * Requires PHP: 8 \n", Some(php(8, 0))),
                 (" * Requires PHP: new\n", None),
                 ("", None),
             ] {
