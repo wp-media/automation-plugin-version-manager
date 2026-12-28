@@ -867,7 +867,7 @@ fn a_token_a_script_prints_is_shown_and_logged_nowhere() {
     // What the base64 of `x-access-token:<token>` starts with.
     let sent = "eC1hY2Nlc3MtdG9rZW46";
     let repo = repo.to_str().expect("UTF-8");
-    let path = format!("{}/bin:/usr/bin:/bin", sandbox.scratch().display());
+    let path = sandbox.path_after(&sandbox.scratch().join("bin"));
     let source = ["imagify", "HEAD", "--repo", repo];
     let install = [&["wp", "install", "-s", "lab", "-y"], &source[..]].concat();
     let mut shown = Vec::new();

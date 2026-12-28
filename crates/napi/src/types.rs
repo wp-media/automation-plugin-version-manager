@@ -23,6 +23,7 @@ use std::time::Duration;
 use napi::bindgen_prelude::{Either, Null, Object};
 use napi_derive::napi;
 
+use crate::container::{JsContainerOrigin, JsImageCost};
 use crate::sites_input::{js_number, whole_number};
 
 // =============================================================================
@@ -545,6 +546,11 @@ pub struct JsBuildOutput {
     /// The name of the license in the delivered zip (`license`). The zip
     /// then holds that license's key: do not share it. `null` without one.
     pub license: Either<String, Null>,
+    /// Set when the artifacts were built in a container (`container`): what is
+    /// known of it. `null` for a build on this system, a release that was
+    /// downloaded, and an instance's default where apvm runs in a container
+    /// itself.
+    pub container: Either<JsContainerOrigin, Null>,
 }
 
 impl From<apvm_core::BuildOutput> for JsBuildOutput {
@@ -566,6 +572,9 @@ impl From<apvm_core::BuildOutput> for JsBuildOutput {
             local: output.local.as_ref().map(JsLocalOrigin::from),
             from_repo: output.from_repo.map_or(Either::B(Null), Either::A),
             license: output.license.map_or(Either::B(Null), Either::A),
+            container: output
+                .container
+                .map_or(Either::B(Null), |origin| Either::A(origin.into())),
         }
     }
 }
@@ -590,6 +599,7 @@ impl From<apvm_core::BuildOutput> for JsBuildOutput {
 /// | `step_completed`   | `step`                                        |
 /// | `command_output`   | `stream`, `line`                              |
 /// | `warning`          | `message`                                     |
+/// | `container_image`  | `image`                                       |
 /// | `build_succeeded`  | `artifacts` (list of file paths)              |
 /// | `build_failed`     | `reason`                                      |
 ///
@@ -630,7 +640,8 @@ pub struct JsBuildEvent {
     ///
     /// One of: `"reference_resolved"`, `"phase_started"`, `"phase_completed"`,
     /// `"step_started"`, `"step_completed"`, `"command_output"`, `"warning"`,
-    /// `"build_succeeded"`, `"build_failed"`.
+    /// `"container_image"`, `"build_succeeded"`, `"build_failed"`. A later
+    /// version may add more: ignore one you do not know.
     #[napi(js_name = "type")]
     pub kind: String,
 
@@ -663,6 +674,12 @@ pub struct JsBuildEvent {
     /// display *what* is being built as soon as it is known, before the
     /// clone/download.
     pub resolved_ref: Option<JsResolvedRef>,
+
+    /// What making the image of a container build costs (present for
+    /// `container_image` events): sent before the first byte is downloaded,
+    /// and only when something is missing. Then a step makes it. Nothing asks:
+    /// abort the call's `signal` to stop it.
+    pub image: Option<JsImageCost>,
 }
 
 impl JsBuildEvent {
@@ -687,6 +704,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: Some(JsResolvedRef::from(resolved)),
+                image: None,
             },
             apvm_core::BuildEvent::PhaseStarted { phase, message } => Self {
                 kind: "phase_started".to_string(),
@@ -698,6 +716,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::PhaseCompleted { phase } => Self {
                 kind: "phase_completed".to_string(),
@@ -709,6 +728,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::StepStarted { step } => Self {
                 kind: "step_started".to_string(),
@@ -720,6 +740,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::StepCompleted { step } => Self {
                 kind: "step_completed".to_string(),
@@ -731,6 +752,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::CommandOutput { stream, line } => Self {
                 kind: "command_output".to_string(),
@@ -742,6 +764,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::Warning(msg) => Self {
                 kind: "warning".to_string(),
@@ -753,6 +776,7 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::BuildSucceeded { artifacts } => Self {
                 kind: "build_succeeded".to_string(),
@@ -769,6 +793,7 @@ impl JsBuildEvent {
                 ),
                 reason: None,
                 resolved_ref: None,
+                image: None,
             },
             apvm_core::BuildEvent::BuildFailed { reason } => Self {
                 kind: "build_failed".to_string(),
@@ -780,11 +805,22 @@ impl JsBuildEvent {
                 artifacts: None,
                 reason: Some(reason.clone()),
                 resolved_ref: None,
+                image: None,
+            },
+            apvm_core::BuildEvent::ContainerImage(cost) => Self {
+                kind: "container_image".to_string(),
+                phase: None,
+                message: None,
+                step: None,
+                stream: None,
+                line: None,
+                artifacts: None,
+                reason: None,
+                resolved_ref: None,
+                image: Some(JsImageCost::from(cost)),
             },
             // Advice for a person at a terminal. The addon never asks for it.
             apvm_core::BuildEvent::SystemBuild(_) => return None,
-            // No call of the addon can ask for a container yet.
-            apvm_core::BuildEvent::ContainerImage(_) => return None,
         })
     }
 }
@@ -807,7 +843,8 @@ impl JsBuildEvent {
 /// The build commands run with the PHP of this system. Built with a newer one
 /// than the lowest the plugin supports, the zip may fail on sites with an older
 /// PHP, unless the plugin's `composer.json` pins that lowest one
-/// (`config.platform.php`). Nothing here tells so (the CLI does).
+/// (`config.platform.php`). Nothing here tells so (the CLI does). A build in a
+/// container (`container`) runs with the lowest one.
 ///
 /// # TypeScript
 ///
@@ -989,6 +1026,44 @@ pub struct BuildOptions<'a> {
     /// default.
     pub step_timeout_ms: Option<Either<f64, Null>>,
 
+    /// Run the build commands in a throwaway container (Docker or Podman)
+    /// instead of on this system: `true`, or `false` to build on this system
+    /// whatever the instance's default (`ApvmConfig`'s `container`). `null` is
+    /// absent: that default.
+    ///
+    /// Use it for code of others, when this system's PHP is not the lowest the
+    /// plugin supports, and on Windows, where `imagify` is built no other way
+    /// and the others are packaged in a way of their own.
+    ///
+    /// - **What it protects:** the scripts cannot read this machine's files,
+    ///   environment and keys, nor apvm's token, licenses and cache. Nothing of
+    ///   this machine is mounted, and only the sources of the built commit go
+    ///   in.
+    /// - **What it does not:** they reach the internet, your network and
+    ///   services on this machine, and can send the sources away. The zip holds
+    ///   what they made. So code of others still needs `approvedForkCommit` or
+    ///   `trustFork`.
+    /// - **PHP:** always the lowest the plugin supports, from its main file at
+    ///   the built commit (`output.container.php`).
+    /// - **Disk:** the first build makes an image: about 90 MB to download, 370
+    ///   MB while it is made, 210 MB kept (`container_image` event, with the
+    ///   numbers). `apvm container clean` (CLI) removes it. Memory: 4 GiB at
+    ///   most.
+    ///
+    /// Cached apart from builds on this system; a cached one needs no engine.
+    /// For a release that is downloaded it changes nothing. Rejects with
+    /// `ContainerUnavailable` without a usable engine or where apvm runs in a
+    /// container itself, with `ContainerFailed` for what else can go wrong
+    /// (`JsContainerError`): it never builds on this system instead.
+    pub container: Option<Either<bool, Null>>,
+
+    /// Not an option of a build: the engine is the instance's (`ApvmConfig`'s
+    /// `containerEngine`). Any value but `null` rejects with `InvalidArg`,
+    /// instead of using another engine. Typed `never`, so TypeScript refuses
+    /// every value.
+    #[napi(ts_type = "never")]
+    pub container_engine: Option<Either<String, Null>>,
+
     /// Any `AbortSignal`: cancels the build when it aborts. The build's
     /// processes are killed, its temporary workspace is removed, and the promise rejects with
     /// `BuildCancelled`. An abort before the promise settles always does,
@@ -1130,6 +1205,16 @@ pub struct WarmOptions<'a> {
     /// `BuildOptions`' (default 1800000, 30 min); writing to the cache is
     /// one more step. `null` is the default.
     pub step_timeout_ms: Option<Either<f64, Null>>,
+
+    /// Warm with a build in a container, as `BuildOptions`' `container`. Only
+    /// builds with the same choice are served from it. `null` is absent.
+    pub container: Option<Either<bool, Null>>,
+
+    /// Not an option of a warm: the engine is the instance's (`ApvmConfig`'s
+    /// `containerEngine`). Any value but `null` rejects with `InvalidArg`,
+    /// instead of using another engine. Typed `never`, as `fromRepo`.
+    #[napi(ts_type = "never")]
+    pub container_engine: Option<Either<String, Null>>,
 
     /// Any `AbortSignal`: cancels the warm when it aborts, as `BuildOptions`'. A cache write
     /// under way ends on its own: what it stored is complete, or absent.
@@ -1877,6 +1962,7 @@ mod tests {
             && event.artifacts.is_none()
             && event.reason.is_none()
             && event.resolved_ref.is_none()
+            && event.image.is_none()
     }
 
     #[test]
@@ -2090,6 +2176,7 @@ mod tests {
                 },
                 "build_failed",
             ),
+            (BuildEvent::ContainerImage(image_cost()), "container_image"),
         ];
         for (event, kind) in cases {
             let js = JsBuildEvent::of(&event).expect(kind);
@@ -2157,6 +2244,13 @@ mod tests {
                     assert_eq!(js.reason.as_deref(), Some("boom"));
                     JsBuildEvent { reason: None, ..js }
                 }
+                "container_image" => {
+                    let cost = js.image.as_ref().expect("a cost");
+                    assert_eq!(cost.engine, "docker");
+                    let bytes = (cost.download, cost.peak, cost.kept);
+                    assert_eq!(bytes, (90e6, 370e6, 210e6));
+                    JsBuildEvent { image: None, ..js }
+                }
                 other => panic!("unexpected kind {other}"),
             };
             assert!(
@@ -2172,14 +2266,26 @@ mod tests {
         assert!(JsBuildEvent::of(&event).is_none());
     }
 
-    #[test]
-    fn the_cost_of_an_image_is_no_event_for_javascript_yet() {
-        let event = BuildEvent::ContainerImage(apvm_core::container::image::Cost {
+    /// What an image costs that is made for the first time.
+    fn image_cost() -> apvm_core::container::image::Cost {
+        apvm_core::container::image::Cost {
             engine: apvm_core::container::Kind::Docker,
-            download: 1,
-            peak: 2,
-            kept: 1,
-        });
-        assert!(JsBuildEvent::of(&event).is_none());
+            download: 90_000_000,
+            peak: 370_000_000,
+            kept: 210_000_000,
+        }
+    }
+
+    #[test]
+    fn build_output_names_its_container_or_null() {
+        let system = JsBuildOutput::from(output(branch_ref(), Vec::new()));
+        assert!(matches!(system.container, Either::B(Null)));
+        // From the cache: there was one, and no more is known
+        let mut cached = output(branch_ref(), Vec::new());
+        cached.container = Some(apvm_core::ContainerOrigin::default());
+        let Either::A(origin) = JsBuildOutput::from(cached).container else {
+            panic!("a container");
+        };
+        assert_eq!((origin.php, origin.engine), (None, None));
     }
 }

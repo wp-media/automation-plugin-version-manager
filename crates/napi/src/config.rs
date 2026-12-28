@@ -43,6 +43,8 @@ use crate::error::clear_pending_exception;
 ///   cacheDir: '/var/lib/apvm/cache',
 ///   cacheEnabled: true,
 ///   githubToken: 'ghp_xxxxxxxxxxxx',
+///   container: true,
+///   containerEngine: 'podman',
 /// };
 /// ```
 #[derive(Default)]
@@ -76,6 +78,23 @@ pub struct ApvmConfig {
     /// The token needs the `repo` scope for private repositories. An empty
     /// string means no token.
     pub github_token: Option<String>,
+
+    /// Whether this instance's builds run in a throwaway container (Docker or
+    /// Podman) unless a call says otherwise with its own `container`. Defaults
+    /// to `false`. What it protects and when to use it: `BuildOptions`'
+    /// `container`.
+    ///
+    /// Without a usable engine a build rejects with `ContainerUnavailable`; it
+    /// never runs on the system instead. Only where apvm runs in a container
+    /// itself does this default build there, in that container
+    /// (`output.container` is `null`). apvm's own config file
+    /// (`apvm config set container`) is never read here.
+    pub container: Option<bool>,
+
+    /// The only engine that container builds use. Omitted: the first that can
+    /// be used, Docker before Podman. Another name rejects with `InvalidArg`.
+    #[napi(ts_type = "'docker' | 'podman'")]
+    pub container_engine: Option<String>,
 }
 
 /// Resolve the default cache directory: `~/.apvm/cache`.
@@ -253,6 +272,7 @@ mod tests {
             cache_dir: Some("/custom/cache".to_string()),
             cache_enabled: Some(false),
             github_token: Some("ghp_test".to_string()),
+            ..ApvmConfig::default()
         };
         let config: apvm_config::Config = js.into();
         assert_eq!(config.cache_dir, PathBuf::from("/custom/cache"));
@@ -293,6 +313,7 @@ mod tests {
             cache_dir: Some(dir.to_string()),
             cache_enabled: Some(false),
             github_token: Some("ghp_test".to_string()),
+            ..ApvmConfig::default()
         })
     }
 

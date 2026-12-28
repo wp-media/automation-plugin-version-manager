@@ -126,14 +126,28 @@ pub async fn resolve_github_token(config_token: Option<&str>) -> Option<Resolved
         return Some(resolved);
     }
 
-    // 4. Try `gh auth token` command (gh >= 2.17.0)
+    // 4-5. The login of the gh CLI
+    gh_login().await
+}
+
+/// The login of the gh CLI: what `gh auth token` prints, else the token in its
+/// config file.
+///
+/// `None` in this crate's unit tests, whatever this machine has: a test must
+/// not work with the login of whoever runs it. The parts are tested with
+/// stand-ins.
+async fn gh_login() -> Option<ResolvedToken> {
+    if cfg!(test) {
+        return None;
+    }
+
+    // Available in gh >= 2.17.0
     let mut gh = gh_auth_token_command();
     if let Some(token) = try_gh_auth_token(&mut gh, GH_AUTH_TOKEN_LIMIT).await {
         debug!("Using GitHub token from 'gh auth token' command");
         return Some(ResolvedToken::new(token, TokenSource::GhAuthToken));
     }
 
-    // 5. Read from gh CLI config file
     if let Some(token) = read_gh_config_token() {
         debug!("Using GitHub token from gh config file");
         return Some(ResolvedToken::new(token, TokenSource::GhConfigFile));
@@ -856,6 +870,44 @@ enterprise.example.com:
 
             let failed = try_gh_auth_token(&mut fake_gh("echo gho_abc; exit 1"), limit).await;
             assert_eq!(failed, None, "the output of a failed gh is not used");
+        }
+
+        /// Set in the process that [`no_test_finds_a_gh_login`] starts.
+        const CHILD: &str = "APVM_TEST_GH_LOGIN_CHILD";
+
+        /// In a process of its own, where a `gh` and its config file would
+        /// both give a login.
+        #[tokio::test]
+        async fn no_test_finds_a_gh_login() {
+            if std::env::var_os(CHILD).is_some() {
+                // Not `assert_eq`: a failure must not print a real token.
+                assert!(resolve_github_token(None).await.is_none());
+                return;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let gh = dir.path().join("gh");
+            let asked = dir.path().join("asked");
+            let script = format!("#!/bin/sh\n: >'{}'\necho gho_abc\n", asked.display());
+            std::fs::write(&gh, script).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let hosts = "github.com:\n    oauth_token: gho_abc\n";
+            std::fs::write(dir.path().join("hosts.yml"), hosts).unwrap();
+
+            let name = "git::token::tests::fake_gh::no_test_finds_a_gh_login";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("PATH", dir.path())
+                .env("GH_CONFIG_DIR", dir.path())
+                .env_remove("GITHUB_TOKEN")
+                .env_remove("GH_TOKEN")
+                .output()
+                .unwrap();
+
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(told.contains("1 passed"), "{child:?}");
+            assert!(!asked.exists(), "gh was asked");
         }
 
         #[tokio::test]

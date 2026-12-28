@@ -78,6 +78,11 @@ pub fn add_repository(sandbox: &Sandbox) -> PathBuf {
 pub fn add_tool(sandbox: &Sandbox, name: &str, script: &str) {
     let tools = sandbox.scratch().join("bin");
     fs::create_dir_all(&tools).expect("tools");
+    write_tool(&tools, name, script);
+}
+
+/// Write a program called `name` that runs `script` into the folder `tools`.
+pub fn write_tool(tools: &Path, name: &str, script: &str) {
     let tool = tools.join(name);
     fs::write(&tool, format!("#!/bin/sh\n{script}\n")).expect("tool");
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("executable");
@@ -85,8 +90,7 @@ pub fn add_tool(sandbox: &Sandbox, name: &str, script: &str) {
 
 /// The `PATH` with the tools of [`add_tool`] first.
 pub fn path(sandbox: &Sandbox) -> String {
-    let tools = sandbox.scratch().join("bin");
-    format!("{}:/usr/bin:/bin", tools.display())
+    sandbox.path_after(&sandbox.scratch().join("bin"))
 }
 
 /// Whether every one of `tools` is on `path`; else the first that is not is

@@ -77,11 +77,8 @@ describe('Apvm.create()', () => {
 // Apvm.createWithTokenResolution() — Async factory
 // =============================================================================
 
-// Resolving a token runs `gh auth token` when none is configured (as on CI).
-// On a cold, busy Windows runner the suite's first call took 13–21 s in CI,
-// close to the 30 s default — most likely that first `gh` start, the one step
-// `create()` (under 1 s there) does not take: allow more.
-describe('Apvm.createWithTokenResolution()', { timeout: 90_000 }, () => {
+// Asks no `gh`: setup.ts gives a fake token.
+describe('Apvm.createWithTokenResolution()', () => {
   it('creates an instance with empty config', async () => {
     const apvm = await Apvm.createWithTokenResolution({});
     expect(apvm).toBeInstanceOf(Apvm);

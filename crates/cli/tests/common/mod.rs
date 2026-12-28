@@ -7,9 +7,13 @@
 //!   `~/.agents`; verified empirically — the `directories` crate honors
 //!   `HOME` on Unix);
 //! - the working directory → a temp dir (project-local skill installs);
-//! - `PATH=/usr/bin:/bin` (no Homebrew `gh` handing out a real token), and
-//!   before them a `docker` and a `podman` that only fail
-//!   ([`Sandbox::no_engine_dir`]);
+//! - `PATH=/usr/bin:/bin`, and before them a `docker`, a `podman` and a `gh`
+//!   that only fail ([`Sandbox::barrier_dir`]). A test with a `PATH` of its own
+//!   puts its folder before [`Sandbox::path`];
+//! - `GH_HOST` → a host that does not exist, and `GH_CONFIG_DIR` → a missing
+//!   folder, so that a test with a `PATH` of its own gets no login of this
+//!   machine's user either: a real `gh auth token` is asked for that host's,
+//!   and would else find one in the system's key store, whatever its home;
 //! - `DOCKER_HOST` and `CONTAINER_HOST` → a socket that does not exist, and
 //!   `CONTAINERS_CONF` → settings that do not exist, so that a test with a
 //!   `PATH` of its own reaches no real engine either. Without its settings no
@@ -52,6 +56,12 @@ pub const NO_ENGINE: &str = "unix:///nonexistent/apvm-tests.sock";
 /// The settings every Podman gets: they are not there, and it refuses to work.
 pub const NO_SETTINGS: &str = "/nonexistent/apvm-tests.conf";
 
+/// The host whose login every `gh` is asked for: nobody has one.
+pub const NO_GH_HOST: &str = "apvm-tests.invalid";
+
+/// The settings every `gh` gets, and apvm's look into them: they are not there.
+pub const NO_GH_SETTINGS: &str = "/nonexistent/apvm-tests-gh";
+
 /// Isolated home, working directory and cache location for one test.
 pub struct Sandbox {
     /// Fake `$HOME` (holds `.apvm/`, `.claude/` and `.agents/`).
@@ -78,11 +88,12 @@ impl Sandbox {
             without_cache_env: false,
             removed_env: Vec::new(),
         };
-        let dir = sandbox.no_engine_dir();
+        let dir = sandbox.barrier_dir();
         std::fs::create_dir(&dir).expect("a directory");
         for name in ["docker", "podman"] {
             FakeEngine::install(&dir, name).forbid();
         }
+        rocket::write_tool(&dir, "gh", "exit 1");
         sandbox
     }
 
@@ -124,15 +135,20 @@ impl Sandbox {
         self.scratch.path()
     }
 
-    /// The directory with a `docker` and a `podman` that fail whatever they
-    /// are asked. It stands before the system's in `PATH`.
-    pub fn no_engine_dir(&self) -> PathBuf {
-        self.scratch().join("no-engine")
+    /// The directory with a `docker`, a `podman` and a `gh` that fail whatever
+    /// they are asked. It stands before the system's in `PATH`.
+    pub fn barrier_dir(&self) -> PathBuf {
+        self.scratch().join("barrier")
     }
 
     /// The default `PATH` of every command.
     pub fn path(&self) -> String {
-        format!("{}:/usr/bin:/bin", self.no_engine_dir().display())
+        format!("{}:/usr/bin:/bin", self.barrier_dir().display())
+    }
+
+    /// [`Self::path`] with `dir` before it, for a test's own stand-ins.
+    pub fn path_after(&self, dir: &Path) -> String {
+        format!("{}:{}", dir.display(), self.path())
     }
 
     /// `~/.apvm/config.json` inside the fake home.
@@ -202,6 +218,8 @@ impl Sandbox {
             .env("DOCKER_HOST", NO_ENGINE)
             .env("CONTAINER_HOST", NO_ENGINE)
             .env("CONTAINERS_CONF", NO_SETTINGS)
+            .env("GH_HOST", NO_GH_HOST)
+            .env("GH_CONFIG_DIR", NO_GH_SETTINGS)
             .env("APVM_LICENSES", self.licenses_file())
             .env("APVM_NO_UPDATE_CHECK", "1")
             .env("NO_COLOR", "1");

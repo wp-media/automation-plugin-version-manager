@@ -53,6 +53,11 @@
 //! the package's SHA-256, from which the key could be guessed
 //! ([`apvm_sites::PluginPackage::holding_secret`], set by core).
 //!
+//! `container` runs the build's commands in a container, as `build()`'s; the
+//! instance's default counts too ([`ContainerDefaults`]). What rules it out
+//! without an engine is refused before any site ([`declared`]); the engine is
+//! asked when the build starts.
+//!
 //! `buildTimeoutMs` / `buildStepTimeoutMs` limit the build only, never the
 //! work on the sites ([`install_limits`]: `build()`'s range and defaults,
 //! refused when the call is read). A build stopped at one rejects with
@@ -85,6 +90,7 @@ use napi::bindgen_prelude::{Either, Null, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
+use crate::container::ContainerDefaults;
 use crate::error::{approval_hint, longer_hint, named_limit_option};
 use crate::license::{self, Given, StoredLicense};
 use crate::progress::JsProgressReporter;
@@ -120,6 +126,7 @@ const BUILD_KEYS: &[&str] = &[
     "includeUncommitted",
     "fromRepo",
     "license",
+    "container",
     "buildTimeoutMs",
     "buildStepTimeoutMs",
 ];
@@ -216,6 +223,15 @@ pub struct JsInstallBuildOptions {
     /// stay on the server too, private to the plugin files' owner, until an
     /// install there a day later.
     pub license: Option<Either<String, Null>>,
+    /// Run the build commands in a throwaway container instead of on this
+    /// system, as `build()`'s `container`: what it protects, what it does not
+    /// and what it costs is said there. Only the build runs in it: the
+    /// connections to the sites do not. Where apvm runs in a container itself it
+    /// rejects before any site is contacted, also with `dryRun`; the engine is
+    /// looked for when the build starts, after the plan, and no site has changed
+    /// when that rejects.
+    /// `null` is absent: the instance's default.
+    pub container: Option<Either<bool, Null>>,
     /// The longest time for the whole build, in **milliseconds**, as
     /// `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);
     /// anything else rejects with `InvalidArg` before anything is reached.
@@ -463,6 +479,7 @@ fn split_license(
 /// # Arguments
 ///
 /// * `options` - The options argument (required: it holds `project`)
+/// * `containers` - The instance's defaults, for a call without `container`
 ///
 /// # Errors
 ///
@@ -472,7 +489,10 @@ fn split_license(
 /// without `repoPath`, an invalid `fromRepo` (or one with `repoPath` or a
 /// `release:` `gitRef`), a time limit out of range, or one of `install()`'s
 /// flag refusals.
-pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCall, String> {
+pub(crate) fn read_install_build(
+    options: Option<Unknown<'_>>,
+    containers: ContainerDefaults,
+) -> Result<InstallBuildCall, String> {
     let value =
         present(options)?.ok_or_else(|| format!("{INSTALL_BUILD}: `options` is required"))?;
     let fields = Fields::read(value, INSTALL_BUILD, "options.", &keys())?;
@@ -497,7 +517,8 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
     Ok(InstallBuildCall {
         build: origin
             .apply(build_request(build)?)?
-            .limits(install_limits(build_timeout, step_timeout)?),
+            .limits(install_limits(build_timeout, step_timeout)?)
+            .container(containers.request(fields.bool("container")?)),
         install,
         allow_bind_confirmations: allow,
     })
@@ -682,14 +703,16 @@ fn licensed(
 ///
 /// * `env` - The calling env
 /// * `apvm` - The instance that builds
+/// * `containers` - Where it builds when the call does not say
 /// * `arguments` - `sites`, `targets`, `options`, `onEvent`, `onBuild`
 ///
 /// # Errors
 ///
 /// When the call cannot be registered or the promise created.
-pub fn install_build<'env>(
+pub(crate) fn install_build<'env>(
     env: &'env Env,
     apvm: Arc<apvm_core::Apvm>,
+    containers: ContainerDefaults,
     arguments: [Option<Unknown<'_>>; 5],
 ) -> napi::Result<PromiseRaw<'env, InstallBuild>> {
     let [manager, targets, options, on_event, on_build] = arguments;
@@ -698,7 +721,7 @@ pub fn install_build<'env>(
         Ok(Input {
             context,
             targets: read_targets(targets, INSTALL_BUILD)?,
-            call: read_install_build(options)?,
+            call: read_install_build(options, containers)?,
             on_event: read_on_event(on_event, INSTALL_BUILD)?,
             on_build: read_threadsafe(on_build, INSTALL_BUILD, "onBuild")?,
         })
