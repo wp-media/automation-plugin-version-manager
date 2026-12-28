@@ -151,7 +151,8 @@ service), and put anything into the zip, which then runs on your sites. So
 untrusted code still asks first, and the question says this. It also gets what the
 engine's own settings give to every container: a proxy's address, maybe with its password; with
 Podman the `volumes`, `mounts` and `devices` of `containers.conf` and `mounts.conf` (untrusted
-code is refused then). With a rootless engine it can see your user name in a path. The limits (4 GiB
+code is refused then; on macOS, Windows and with a remote Podman those files are also in the
+Podman machine or on the server). With a rootless engine it can see your user name in a path. The limits (4 GiB
 of memory, 2 048 processes) are for accidents; there is none for the disk of the
 engine, but a build ends when less than 1 GiB is free.
 

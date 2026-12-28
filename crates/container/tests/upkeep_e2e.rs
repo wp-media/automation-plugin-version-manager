@@ -332,6 +332,10 @@ async fn what_the_user_copies_from_a_container_of_apvms_stays() {
 
     let done = clean(kind, &[], false).await.expect("a result");
     println!("{done:#?}");
+    // The copy without a name is not taken for one of apvm's, which would only
+    // stay while it is young
+    let mut kept = done.kept.iter();
+    assert!(!kept.any(|kept| kept.name.starts_with("sha256:")));
     assert!(done.containers.is_empty() && done.volumes.is_empty());
     assert!(
         done.images

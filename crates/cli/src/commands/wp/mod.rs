@@ -195,7 +195,8 @@ impl WpArgs {
             WpAction::Status(args) => args.execute(context, control_dir).await,
             WpAction::IsInstalled(args) => args.execute(context, control_dir).await,
             WpAction::IsActive(args) => args.execute(context, control_dir).await,
-            WpAction::Install(args) => args.execute(context, control_dir, build).await,
+            // Boxed, so that the others do not carry the size of a build
+            WpAction::Install(args) => Box::pin(args.execute(context, control_dir, build)).await,
             WpAction::Activate(args) => args.execute(context, control_dir).await,
             WpAction::Deactivate(args) => args.execute(context, control_dir).await,
             WpAction::Uninstall(args) => args.execute(context, control_dir).await,

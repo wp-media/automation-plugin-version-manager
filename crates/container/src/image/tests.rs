@@ -39,10 +39,11 @@ impl Setup {
         let fake = FakeEngine::install(folder.path(), kind.name());
         let engine = Engine::new(folder.path().join(kind.name()), kind, Vec::new());
         for (call, script) in [
-            // Copies of containers, those without a name, or all
+            // Those without a name, or all
             (
                 "image-ls",
-                r#"case "$*" in *apvm.container*) list=copies ;; *dangling*) list=nameless ;; *) list=images ;; esac
+                r#"only_label dev.apvm.image "$@" || exit 0
+                case "$*" in *dangling*) list=nameless ;; *) list=images ;; esac
                 cat "$state/$list" 2>/dev/null || :"#,
             ),
             ("pull", r#"echo "$3" >>"$state/pulled""#),
@@ -64,7 +65,16 @@ impl Setup {
             ),
             (
                 "image-inspect",
-                r#"grep -qxF "$5" "$state/pulled" 2>/dev/null || fail "No such image: $5" 1; echo "$5""#,
+                r#"case $4 in *apvm.container*)
+                    shift 4
+                    for id; do
+                        value=''
+                        ! grep -qxF "$id" "$state/copies" 2>/dev/null || value=1
+                        echo "$id [$value]"
+                    done
+                    exit 0 ;;
+                esac
+                grep -qxF "$5" "$state/pulled" 2>/dev/null || fail "No such image: $5" 1; echo "$5""#,
             ),
             (
                 "image-rm",
@@ -206,11 +216,11 @@ fn every_argument_is_as_planned() {
         let setup = Setup::new();
         setup.image().await.expect("an image");
         let calls = setup.fake.calls();
-        let label = format!("label=dev.apvm.image={}", recipe::hash());
+        let label = "label=dev.apvm.image";
         let format = "{{.Repository}}:{{.Tag}}";
         assert_eq!(
             calls[0],
-            ["image", "ls", "--filter", &label, "--format", format]
+            ["image", "ls", "--filter", label, "--format", format]
         );
         let (run, exec, commit) = (&calls[2], &calls[4], &calls[6]);
         let name = &run[6];
@@ -259,6 +269,45 @@ fn an_image_that_is_there_costs_nothing_and_is_not_touched() {
         let image = setup.image().await.expect("the image");
         assert_eq!(image.name(), PHP.name());
         assert_eq!(setup.steps(), ["image ls", "image ls"]);
+    });
+}
+
+/// The fake one refuses what a real one does not know.
+#[test]
+fn a_remote_podman_makes_the_images_too() {
+    test(|| async {
+        let mut setup = Setup::of(Kind::Podman);
+        setup.fake.work_remotely();
+        let (.., detail, _) = parts(setup.image().await.expect_err("a local one"));
+        assert!(detail.contains("unknown flag: --env-host"), "{detail}");
+
+        setup.engine = setup.engine.into_remote();
+        setup.image().await.expect("an image");
+        assert_eq!(setup.lines("images"), [Part::Base.name(), PHP.name()]);
+        // Its settings still give the images nothing
+        let mut calls = setup.fake.calls().into_iter().rev();
+        let run = calls.find(|call| call.contains(&"run".into()));
+        let run = run.expect("a run");
+        assert_eq!(run[..2], ["--remote", "run"]);
+        assert!(run.contains(&"--unsetenv-all".to_string()));
+
+        // They are found again
+        assert_eq!(setup.engine.missing(Php::V7_4).await, Ok(None));
+        let count = setup.fake.calls().len();
+        setup.image().await.expect("the image");
+        assert_eq!(setup.fake.calls().len(), count + 1);
+    });
+}
+
+/// Minutes may pass between the question and the container.
+#[test]
+fn a_remote_podman_that_became_a_local_one_starts_nothing() {
+    test(|| async {
+        let mut setup = Setup::of(Kind::Podman);
+        setup.engine = setup.engine.into_remote();
+        let (.., detail, _) = parts(setup.image().await.expect_err("a local one"));
+        assert!(detail.contains("Cannot connect to Podman"), "{detail}");
+        assert!(!setup.file("running").exists());
     });
 }
 
@@ -650,12 +699,10 @@ fn a_copy_of_a_container_without_a_name_is_the_users() {
         std::fs::write(setup.file("copies"), "sha256:aa\n").expect("written");
         tidy::tidy(&setup.engine, &[]).await;
         assert_eq!(setup.changes(), [NAMELESS, "image rm sha256:bb"]);
-        let copies =
-            "image ls -q --no-trunc --filter dangling=true --filter label=dev.apvm.container=1";
-        assert_eq!(setup.fake.calls()[1].join(" "), copies);
+        let whose = r#"image inspect --format {{.ID}} [{{index .Config.Labels "dev.apvm.container"}}] sha256:aa sha256:bb"#;
+        assert_eq!(setup.fake.calls()[1].join(" "), whose);
         // Not known which are copies: none goes
-        let ls = r#"case "$*" in *apvm.container*) exit 1 ;; esac; cat "$state/nameless""#;
-        setup.fake.answer("image-ls", ls);
+        setup.fake.answer("image-inspect", "exit 1");
         tidy::tidy(&setup.engine, &[]).await;
         assert_eq!(setup.changes().last().map(String::as_str), Some(NAMELESS));
     });

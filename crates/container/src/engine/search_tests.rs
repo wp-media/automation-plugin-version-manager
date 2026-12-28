@@ -23,7 +23,7 @@ const REFUSED: &str = "echo 'permission denied while trying to connect to the do
 const DOCKERS_CALLS: [&[&str]; 4] = [&["--version"], &CONTEXT, &ANSWERS, &SERVER];
 
 /// The calls of a search that finds Podman.
-const PODMANS_CALLS: [&[&str]; 2] = [&["--version"], &ANSWERS];
+const PODMANS_CALLS: [&[&str]; 3] = [&["--version"], &ANSWERS, &CLIENT];
 
 /// None is installed that could be used, and the user chose none.
 const NONE: Presence = Presence::Absent { wanted: None };
@@ -147,7 +147,7 @@ fn when_none_can_be_used_the_error_is_about_the_first() {
     podman.answer("ps", "echo 'Error: broken' >&2; exit 125");
     let error = find(&folder, None).expect_err("both fail");
     assert_eq!(error.reason(), "noPermission");
-    assert_eq!(podman.calls(), PODMANS_CALLS);
+    assert_eq!(podman.calls(), PODMANS_CALLS[..2]);
     assert_eq!(presence(&folder, None), Presence::Silent(DOCKER));
 }
 
@@ -344,6 +344,50 @@ fn a_real_docker_is_used_whatever_wraps_it() {
         );
         assert_eq!(find(&folder, None).expect(name).kind(), DOCKER);
         assert_eq!(docker.calls(), DOCKERS_CALLS);
+    }
+}
+
+/// Every Podman on macOS and Windows is one, and none takes all the options.
+#[test]
+fn a_podman_tells_whether_it_only_passes_its_work_on() {
+    let folder = folder();
+    let podman = FakeEngine::install(folder.path(), "podman");
+    let local = find(&folder, None).expect("an engine");
+    podman.work_remotely();
+    let remote = find(&folder, None).expect("an engine");
+    assert_eq!((local.is_remote, remote.is_remote), (false, true));
+    assert_eq!(presence(&folder, None), Presence::Usable(PODMAN));
+
+    // The one is without what the other has against its settings
+    let args = ["-i", "--env-host=false", "--unsetenv-all", "img"];
+    let run = |engine: &Engine| -> Vec<String> {
+        let run = engine.run(args);
+        let args = run.as_std().get_args();
+        args.map(|arg| arg.to_string_lossy().into_owned()).collect()
+    };
+    assert_eq!(run(&local), [&["run"], &args[..]].concat());
+    let known = ["--remote", "run", "-i", "--unsetenv-all", "img"];
+    assert_eq!(run(&remote), known);
+
+    podman.answer("version", "echo a wrapper; echo ' apvm-client remote '");
+    assert!(find(&folder, None).expect("an engine").is_remote);
+}
+
+#[test]
+fn a_podman_that_does_not_tell_whether_it_is_remote_is_not_ready() {
+    let unknown = "it does not tell whether it works with another machine";
+    for (script, detail) in [
+        ("exit 0", unknown),
+        ("echo 'apvm-client '", unknown),
+        ("echo remote", unknown),
+        ("echo 'no service' >&2; exit 125", "no service"),
+    ] {
+        let folder = folder();
+        FakeEngine::install(folder.path(), "podman").answer("version", script);
+        let (engine, detail) = (PODMAN, Shown::text(detail));
+        let error = find(&folder, None).expect_err(script);
+        assert_eq!(error, Error::NotRunning { engine, detail });
+        assert_eq!(presence(&folder, None), Presence::Silent(PODMAN));
     }
 }
 

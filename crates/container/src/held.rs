@@ -145,11 +145,10 @@ impl Held {
             detail,
         };
         let name = unique_name(purpose);
-        let mut command = engine.command();
+        let ours = ["-i", "--rm", "--pull=never", "--privileged=false"];
+        let ours = [&ours[..], &["--name", &name, "--label", LABEL]].concat();
+        let mut command = engine.run(ours.into_iter().chain(args.iter().map(String::as_str)));
         command
-            .args(["run", "-i", "--rm", "--pull=never", "--privileged=false"])
-            .args(["--name", &name, "--label", LABEL])
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

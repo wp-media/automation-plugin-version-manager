@@ -338,6 +338,10 @@ impl Container {
     /// and `devices` of Podman's `containers.conf`, and `mounts.conf`. Always
     /// empty for Docker, which has no such settings.
     ///
+    /// With a remote Podman they are of the machine it runs on. That may still
+    /// be this one's: a Podman machine shares the user's home folder with its
+    /// Mac or Windows.
+    ///
     /// Look at it before [`Self::put`]. A step can read what is there, and
     /// maybe change it: for code of others that is a reason to stop
     /// ([`Error::HostMounts`]).
@@ -610,6 +614,13 @@ const CGROUPNS: &str = "--cgroupns=private";
 /// mount there with `mounts.conf`, such as Red Hat's subscription. For what no
 /// option undoes: [`Container::added_mounts`]. Needs Podman 4, and Podman's own
 /// program: [`Engine::find`] refuses everything else.
+///
+/// A remote Podman has two such files. The one beside its program gives the
+/// options their defaults, as here; the service's holds for what the program
+/// leaves out, and for `volumes`, `devices` and `mounts.conf`. The options stand
+/// against both, but for one: a program of Podman 4 does not pass on
+/// `--privileged=false`, so with `privileged = true` at the service the container
+/// has that machine's devices, which [`Container::added_mounts`] tells.
 ///
 /// # Arguments
 ///
