@@ -1220,6 +1220,7 @@ Every kind of `warnings`, by the list it is in:
 | | `duplicate_source` | the same package was given more than once: installed once |
 | | `version_ignored` | `install`: `--ver` has no effect for this plugin |
 | | `default_license_not_used` | `install`: a default license is set, but installs never use it |
+| | `config_unreadable` | `install`: the config file cannot be read, so the build will be refused; why is on stderr |
 | | `package_symlinks` | `install --zip`, with `file`: entries that are symbolic links |
 | | `package_several_plugin_files` | the same: several files have a plugin header; which one is used |
 | | `package_ambiguous_variant` | the same: several variants match, so its variant is unknown |
@@ -1439,7 +1440,7 @@ PLUGINS group): the zips', then the build's.
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
   <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>'][ build-timeout
-  <T>][ build-step-timeout <T>][ license '<name>'][ container yes|unless-release]` (a limit only when it is not the default,
+  <T>][ build-step-timeout <T>][ license '<name>'][ container yes|unless-release|unknown]` (a limit only when it is not the default,
   `<T>` as in `2 h`, `90 min`, `3 s`; typed text
   quoted, a `'` inside written `'\''`, as for the zip's file), `advice: This
   system builds with PHP …` (or `advice: <plugin> supports PHP …`) when `apvm build`
@@ -1506,8 +1507,12 @@ PLUGINS group): the zips', then the build's.
   ([recipe](git-refs.md#building-from-other-sources)).
   **In a container (`--container`, `--no-container`, need `<PLUGIN>`):** as
   `apvm build` ([what it does and protects](../SKILL.md#in-a-container---container)),
-  config `container` and `container-engine` included, read before the plan (an unreadable
-  file does not stop the plan or `--dry-run`, but the build: `invalid_input`). The
+  config `container` and `container-engine` included, read before the plan. An unreadable
+  file does not stop the plan or `--dry-run`, but the build (`invalid_input`), with
+  `--no-container` too: `warn  the build will be refused until the config file is repaired, …:
+  <why>` comes before the plan (`--json`: `config_unreadable`; not with `--no-container`), and
+  without either option the `Source` line ends with `; not known whether in a container)`, the
+  log's `build:` line with ` container unknown`. Else the
   `Source` line ends with `; in a container)`, or `; in a container unless it is a
   release)` for a version such as `backwpup 5.6.8`, which is only downloaded if it is one;
   `release:…` says nothing of a container and uses none. The run log's `build:` line ends

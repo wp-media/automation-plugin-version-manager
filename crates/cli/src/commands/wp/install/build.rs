@@ -43,7 +43,7 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
-use super::json::{BuildRecord, CacheUse, Finished, InContainer, without_directory};
+use super::json::{BuildRecord, CacheUse, Finished, InContainer, Source, without_directory};
 use crate::commands::build::advice;
 use crate::commands::build::approval::{self, Ask};
 use crate::commands::build::container::{self, Placed};
@@ -54,8 +54,16 @@ use crate::commands::build::{
 };
 use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::Failure;
-use crate::commands::wp::lifecycle::Engine;
+use crate::commands::wp::lifecycle::{Engine, RunWarning};
 use crate::status;
+
+/// Kind of the warning that the config file cannot be read.
+const CONFIG_UNREADABLE: &str = "config_unreadable";
+
+/// What it says, before the reason. `--no-container` is named as it is no way
+/// out: every build needs the config file ([`Connect`]).
+const CONFIG_UNREADABLE_TEXT: &str = "the build will be refused until the config file is \
+     repaired, with --no-container too";
 
 /// Makes the apvm instance a build needs (loads the config, resolves the
 /// GitHub token, opens the cache): called only once a build runs, so a
@@ -81,6 +89,11 @@ pub struct BuildContext {
     pub cache_dir: CacheDir,
     /// What the config file says about containers.
     pub containers: Containers,
+    /// Tells whether apvm runs in a container itself, where the config file's
+    /// default is not followed ([`BuildContainerArgs::place`]).
+    ///
+    /// [`BuildContainerArgs::place`]: container::BuildContainerArgs::place
+    pub is_inside: fn() -> bool,
     /// Makes the apvm instance (its failure is the command's, `--json`
     /// included: [`Failure::unusable_config`] for the config file).
     pub connect: Connect,
@@ -236,6 +249,8 @@ pub struct ApvmPackager {
     /// Why the config file could not be read when the place was chosen
     /// ([`Self::placed`]).
     unreadable: RefCell<Option<Failure>>,
+    /// Whether that file alone would tell where it is built.
+    is_place_unknown: bool,
     /// Run log lines of the build ([`Packager::take_log_notes`]).
     notes: RefCell<Vec<String>>,
     /// What the build tells that no field of the document holds.
@@ -266,6 +281,7 @@ impl ApvmPackager {
             json,
             is_nested: false,
             unreadable: RefCell::new(None),
+            is_place_unknown: false,
             notes: RefCell::new(Vec::new()),
             told: BuildNotes::default(),
         }
@@ -320,6 +336,7 @@ impl ApvmPackager {
     ///   file can be read by then: nothing is built where nobody wanted it
     #[must_use]
     pub fn placed(mut self, placed: Placed, unreadable: Option<Failure>) -> Self {
+        self.is_place_unknown = unreadable.is_some() && placed.request.is_none();
         self.request = self.request.container(placed.request);
         self.is_nested = placed.is_nested;
         self.unreadable = RefCell::new(unreadable);
@@ -327,9 +344,62 @@ impl ApvmPackager {
     }
 
     /// What it builds: the request the plan's `Source` line and the run
-    /// log show ([`source_text`], [`BuildPackageRequest::log_line`]).
+    /// log show ([`source_text`], [`Self::log_line`]).
     pub fn request(&self) -> &BuildPackageRequest {
         &self.request
+    }
+
+    /// Whether it is built in a container, as far as apvm knows.
+    pub fn in_container(&self) -> InContainer {
+        match self.is_place_unknown {
+            true => InContainer::undecided(&self.request),
+            false => InContainer::of(&self.request),
+        }
+    }
+
+    /// The run log's `build:` line: [`BuildPackageRequest::log_line`], with
+    /// ` container unknown` when that is all there is to say.
+    pub fn log_line(&self) -> String {
+        let line = self.request.log_line();
+        match self.in_container() {
+            InContainer::Unknown => line + " container unknown",
+            _ => line,
+        }
+    }
+
+    /// The warning that the config file cannot be read, which will stop the
+    /// build, if so. Not after [`Packager::make`], whose failure it then was.
+    ///
+    /// # Returns
+    ///
+    /// The line for stderr, which says why, and the warning for the document
+    /// and nothing else: the reason may quote a secret of that file
+    /// ([`Failure::message`]).
+    pub fn config_warning(&self) -> Option<(String, RunWarning)> {
+        let unreadable = self.unreadable.borrow();
+        let failure = unreadable.as_ref()?;
+        let warning = RunWarning {
+            kind: CONFIG_UNREADABLE,
+            file: None,
+            message: format!("{CONFIG_UNREADABLE_TEXT}: {}", failure.message()),
+        };
+        let reason = printable(&failure.to_string());
+        Some((format!("{CONFIG_UNREADABLE_TEXT}: {reason}"), warning))
+    }
+
+    /// What an attempt does with the build's events.
+    ///
+    /// # Arguments
+    ///
+    /// * `show_reference` - As for [`Self::attempt`]
+    fn events(&self, show_reference: bool) -> Events {
+        Events {
+            show_reference,
+            suffix: reference_suffix(&self.request),
+            told: self.told.clone(),
+            plugin: self.request.project.clone(),
+            is_nested: self.is_nested,
+        }
     }
 
     /// One attempt at the build under `approval`, with `apvm build`'s
@@ -354,21 +424,10 @@ impl ApvmPackager {
         show_reference: bool,
     ) -> apvm_core::Result<BuiltPackages> {
         let request = self.request.clone().fork_approval(approval).check_php(true);
-        let shown = move |event: &BuildEvent| shows_event(show_reference, event);
-        let suffix = reference_suffix(&self.request);
-        let told = self.told.clone();
-        let plugin = self.request.project.clone();
-        let is_nested = self.is_nested;
+        let events = self.events(show_reference);
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
-                if shown(event) {
-                    told.keep(event, &suffix);
-                    verbose_event(event, &suffix);
-                    let show = |warning: &BuildEvent| verbose_event(warning, "");
-                    advice::tell(&plugin, event, Some(&told), &show);
-                    let show = |line: &str| status::print_line(line);
-                    container::tell(event, is_nested, Some(&told), &show);
-                }
+                events.tell(event, &verbose_event, &|line| status::print_line(line));
             });
             return apvm.build_package(request, &reporter).await;
         }
@@ -377,15 +436,12 @@ impl ApvmPackager {
         let reporter = ClosureReporter::new({
             let sp = spinner.0.clone();
             move |event: &BuildEvent| {
-                let reference = |line: &str| show(json, &spinner_reference(line, &suffix));
-                if shown(event) {
-                    told.keep(event, &suffix);
+                let show_event = |event: &BuildEvent, suffix: &str| {
+                    let reference = |line: &str| show(json, &spinner_reference(line, suffix));
                     spinner_event(&sp, event, &reference);
-                    let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
-                    advice::tell(&plugin, event, Some(&told), &show);
-                    let show = |line: &str| sp.suspend(|| status::print_line(line));
-                    container::tell(event, is_nested, Some(&told), &show);
-                }
+                };
+                let show_line = |line: &str| sp.suspend(|| status::print_line(line));
+                events.tell(event, &show_event, &show_line);
             }
         });
         apvm.build_package(request, &reporter).await
@@ -398,6 +454,49 @@ impl ApvmPackager {
     /// * `text` - The line
     fn show(&self, text: &str) {
         show(self.json, text);
+    }
+}
+
+/// What one attempt at a build tells of its events, the same whether they are
+/// shown with a spinner or by `--verbose`.
+struct Events {
+    /// Whether the resolved reference is told ([`shows_event`]).
+    show_reference: bool,
+    /// What follows it ([`reference_suffix`]).
+    suffix: String,
+    /// Keeps what the document has no field for.
+    told: BuildNotes,
+    /// The plugin being built.
+    plugin: String,
+    /// [`Placed::is_nested`].
+    is_nested: bool,
+}
+
+impl Events {
+    /// Show and keep what `event` says, and what apvm has to say about it
+    /// ([`advice::tell`], [`container::tell`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `event` - The build's event
+    /// * `show_event` - Shows an event, given what follows a reference
+    /// * `show_line` - Shows a line
+    fn tell(
+        &self,
+        event: &BuildEvent,
+        show_event: &dyn Fn(&BuildEvent, &str),
+        show_line: &dyn Fn(&str),
+    ) {
+        if !shows_event(self.show_reference, event) {
+            return;
+        }
+        let told = Some(&self.told);
+        self.told.keep(event, &self.suffix);
+        show_event(event, &self.suffix);
+        advice::tell(&self.plugin, event, told, &|warning| {
+            show_event(warning, "");
+        });
+        container::tell(event, self.is_nested, told, show_line);
     }
 }
 
@@ -509,7 +608,7 @@ impl Packager for ApvmPackager {
     fn record(&self, built: Option<&BuiltPackages>) -> BuildRecord {
         let plugin = &self.request.project;
         BuildRecord {
-            source: Some((&self.request).into()),
+            source: Some(Source::new(&self.request, self.in_container())),
             notices: self.told.take(built.is_some()),
             finished: built.map(|built| Finished::new(plugin, built.output(), built.packages())),
         }
@@ -687,7 +786,9 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 /// # Arguments
 ///
 /// * `request` - The build
-pub fn source_text(request: &BuildPackageRequest) -> String {
+/// * `in_container` - Whether it is in a container
+///   ([`ApvmPackager::in_container`])
+pub fn source_text(request: &BuildPackageRequest, in_container: InContainer) -> String {
     let origin = match (&request.local, &request.from_repo) {
         (Some(local), _) => local::description(&local.repo_dir, local.uncommitted) + "; ",
         (None, Some(repo)) => from_repo::description(&repo.full_name()) + "; ",
@@ -698,7 +799,7 @@ pub fn source_text(request: &BuildPackageRequest) -> String {
     let license = (request.license.as_ref())
         .map(|license| format!("; license {}", license.name()))
         .unwrap_or_default();
-    let container = InContainer::of(request).text();
+    let container = in_container.text();
     format!(
         "Source   {subject} ({origin}built after confirmation; {cache}{license}{container})\n\n"
     )

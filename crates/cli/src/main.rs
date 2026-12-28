@@ -35,7 +35,7 @@ use tokio::runtime::Runtime;
 
 use apvm_core::Apvm;
 use apvm_core::config_io::load_config_file_raw;
-use apvm_core::container::Kind;
+use apvm_core::container::{Kind, inside_container};
 use apvm_core::license;
 use apvm_core::projects::ProjectRegistry;
 use apvm_sites::PluginHints;
@@ -454,6 +454,7 @@ async fn reply(
             let setup = BuildSetup {
                 licenses: &licenses(),
                 containers: &containers,
+                is_inside: inside_container,
             };
             args.reply(&apvm, setup, cli.verbose, console).await
         }
@@ -585,6 +586,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
             let setup = BuildSetup {
                 licenses: &licenses(),
                 containers: &containers,
+                is_inside: inside_container,
             };
             args.execute(&apvm, setup, cli.verbose).await?;
         }
@@ -730,6 +732,7 @@ async fn wp(
         licenses: paths.licenses_file(license::env_override()),
         cache_dir: build_cache_dir(paths.clone()),
         containers: build_containers(paths.clone()),
+        is_inside: inside_container,
         connect: build_connect(paths.clone()),
         verbose,
     });

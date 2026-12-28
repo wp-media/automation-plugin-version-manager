@@ -71,6 +71,16 @@ fn cached_in_container() -> Option<Scene> {
     Some(scene)
 }
 
+/// [`with_build`], with a config file that is no JSON and may ask for a
+/// container.
+fn with_broken_config() -> Option<Scene> {
+    let scene = with_build()?;
+    let file = scene.sandbox().config_file();
+    fs::create_dir_all(file.parent().expect("a directory")).expect("its directory");
+    fs::write(file, r#"{"container": true,}"#).expect("the config file");
+    Some(scene)
+}
+
 /// [`with_build`], with a Docker that does not run.
 fn stopped_engine() -> Option<Scene> {
     let scene = with_build()?;
@@ -208,6 +218,13 @@ pub const ROWS: &[Row] = &[
                         "free",
                         "--container",
                     ],
+                )
+            },
+            Sample {
+                case: "config-unreadable",
+                ..sample(
+                    with_broken_config,
+                    &["-s", "lab", "imagify", "branch:develop", "--dry-run"],
                 )
             },
             Sample {

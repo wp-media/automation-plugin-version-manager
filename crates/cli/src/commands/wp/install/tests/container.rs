@@ -25,8 +25,8 @@ fn context_with(keys: &'static [(ConfigKey, &'static str)]) -> BuildContext {
     }
 }
 
-/// `install -s shop <args>` prepared with `build`: the request, and the log.
-fn prepared(args: &[&str], build: BuildContext) -> Result<(BuildPackageRequest, String), Failure> {
+/// `install -s shop <args>` prepared with `build`: the packager, and the notes.
+fn prepared(args: &[&str], build: BuildContext) -> Result<(ApvmPackager, RunNotes), Failure> {
     let args = parse(&[&["-s", "shop"], args].concat()).expect("parses");
     let hints = hints();
     let context = Context {
@@ -36,8 +36,7 @@ fn prepared(args: &[&str], build: BuildContext) -> Result<(BuildPackageRequest, 
     };
     let registry = ProjectRegistry::with_known_projects();
     let (_, notes, packager) = block_on(args.prepared(&context, &registry, Some(build)))?;
-    let request = packager.expect("a build").request().clone();
-    Ok((request, notes.log.concat()))
+    Ok((packager.expect("a build"), notes))
 }
 
 #[test]
@@ -88,14 +87,96 @@ fn the_option_then_the_config_file_say_where_it_is_built_and_it_is_logged() {
         (&["--no-container"], &[ON], None),
     ] {
         let args = [&["wp-rocket", "develop"], option].concat();
-        let (build, log) = prepared(&args, context_with(keys)).expect("prepared");
+        let (packager, notes) = prepared(&args, context_with(keys)).expect("prepared");
+        let build = packager.request();
         assert_eq!(build.container, request, "{option:?}, {keys:?}");
-        assert_eq!(log, build.log_line());
+        assert_eq!(notes.log, [build.log_line()]);
+        assert!(notes.warnings.is_empty());
+        let log = notes.log.concat();
         assert_eq!(log.ends_with(" container yes"), request.is_some(), "{log}");
-        let source = build::source_text(&build);
+        let source = build::source_text(build, packager.in_container());
         let told = source.ends_with("; in a container)\n\n");
         assert_eq!(told, request.is_some(), "{source}");
     }
+}
+
+#[test]
+fn inside_a_container_only_the_option_asks_for_another_one() {
+    for (option, is_asked) in [
+        (&[][..], false),
+        (&["--no-container"], false),
+        (&["--container"], true),
+    ] {
+        let inside = BuildContext {
+            is_inside: || true,
+            ..context_with(&[(ConfigKey::Container, "true")])
+        };
+        let args = [&["wp-rocket", "develop"], option].concat();
+        let (packager, notes) = prepared(&args, inside).expect("prepared");
+        assert_eq!(packager.request().container.is_some(), is_asked);
+        let log = notes.log.concat();
+        assert_eq!(log.contains("container"), is_asked, "{option:?}: {log}");
+    }
+}
+
+#[test]
+fn an_unreadable_config_file_is_warned_about_and_nothing_is_said_that_only_it_tells() {
+    let unreadable = || BuildContext {
+        containers: Box::new(|| {
+            let quoted = "invalid type: string \"ghp_SECRET\"";
+            let error = apvm_core::Error::Config(quoted.into());
+            Err(Failure::unusable_config(error))
+        }),
+        ..context_recording(&Rc::default())
+    };
+    let unknown = " container unknown";
+    for (args, in_container, logged) in [
+        // Not on Windows: a container may be wanted, which could build it
+        (&["imagify", "develop"][..], InContainer::Unknown, unknown),
+        (
+            &["backwpup", "5.6.8", "--variants", "free"],
+            InContainer::Unknown,
+            unknown,
+        ),
+        (
+            &["wp-rocket", "develop", "--container"],
+            InContainer::Yes,
+            " container yes",
+        ),
+        // Only downloaded, whatever the file says
+        (
+            &["backwpup", "release:v5.6.8", "--variants", "free"],
+            InContainer::No,
+            "no-cache no",
+        ),
+    ] {
+        let (packager, notes) = prepared(args, unreadable()).expect("a plan");
+        assert_eq!(packager.in_container(), in_container, "{args:?}");
+        let log = notes.log.concat();
+        assert!(log.ends_with(logged), "{args:?}: {log}");
+        let source = packager.record(None).source.expect("a source");
+        let source = serde_json::to_value(source).expect("serializes");
+        let named = serde_json::to_value(in_container).expect("serializes");
+        assert_eq!(source["container"], named, "{args:?}");
+        // The document gets no secret; stderr says why
+        let warning = &notes.warnings[..];
+        let (line, kept) = packager.config_warning().expect("a warning");
+        assert_eq!(warning, [kept], "{args:?}");
+        assert_eq!(warning[0].kind, "config_unreadable");
+        let message = &warning[0].message;
+        let start = "the build will be refused until the config file is repaired, with \
+                     --no-container too: ";
+        assert!(message.starts_with(start) && line.starts_with(start));
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(line.contains("ghp_SECRET"), "{line}");
+        // Nor does it change its mind once the build was refused for it
+        block_on(packager.make()).expect_err("refused");
+        assert_eq!(packager.in_container(), in_container, "{args:?}");
+    }
+    let known = &["wp-rocket", "develop", "--no-container"];
+    let (packager, notes) = prepared(known, unreadable()).expect("a plan");
+    assert_eq!(packager.in_container(), InContainer::No);
+    assert!(notes.warnings.is_empty(), "the file is not read");
 }
 
 #[test]

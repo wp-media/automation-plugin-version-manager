@@ -54,15 +54,15 @@
 
 use std::path::{Path, PathBuf};
 
-use apvm_core::container::inside_container;
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildLimits, BuildPackageRequest, License, LicenseStore, LocalSource};
+use apvm_core::{BuildLimits, License, LicenseStore, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
 use clap::{Args, ValueEnum};
 
 use self::build::{ApvmPackager, BuildContext, BuildEngine};
+use self::json::InContainer;
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
@@ -366,7 +366,8 @@ impl InstallArgs {
     /// An unusable `--license`, or a value that holds a stored key beside it
     /// (`invalid_input`), a container that is not possible here or
     /// for the plugin (`container_unavailable`, `container_failed`), a `--repo`
-    /// that is no usable repository (`invalid_input`), a refused zip (`package_invalid`) or build declaration (the variant
+    /// that is no usable repository (`invalid_input`), a refused zip
+    /// (`package_invalid`) or build declaration (the variant
     /// rules), exit 1, nothing reached; a failed build (`build_failed`,
     /// nothing changed) or a refused one (`not_approved`: code not
     /// approved, such as a fork PR; nothing changed); or the run's
@@ -413,7 +414,7 @@ impl InstallArgs {
         let placed = self.placed(build.as_ref());
         let local = self.local_source().await?;
         let build = self.packager(build, local, license, placed)?;
-        let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
+        let shown = (build.as_ref()).map(|(source, packager)| (*source, packager));
         let mut terminal = Terminal::new();
         let console = &mut terminal.console();
         let prepared = self.prepare(context, registry, shown, default_unused, console);
@@ -423,7 +424,7 @@ impl InstallArgs {
 
     /// The license to put into the build (`--license`), once it is known that
     /// nothing typed holds a stored key and that the build can take it
-    /// ([`BuildPackageRequest::check_license`]).
+    /// ([`check_license`](apvm_core::BuildPackageRequest::check_license)).
     ///
     /// # Arguments
     ///
@@ -460,24 +461,28 @@ impl InstallArgs {
     ///
     /// # Arguments
     ///
-    /// * `build` - Reads the config file's settings
+    /// * `build` - Reads the config file's settings, and tells whether apvm is
+    ///   in a container
     ///
     /// # Returns
     ///
     /// The place, and why the config file could not be read: a plan needs none,
-    /// so that only stops the build ([`ApvmPackager::placed`]). It is not read
+    /// so that only stops the build ([`ApvmPackager::placed`]), and is warned
+    /// about before the plan ([`ApvmPackager::config_warning`]). It is not read
     /// without a build, nor with `--no-container`.
     fn placed(&self, build: Option<&BuildContext>) -> (Placed, Option<Failure>) {
-        let settings = match (&self.build, build) {
-            (Some(_), Some(build)) if self.container.needs_settings() => (build.containers)(),
-            _ => Ok(ContainerSettings::default()),
+        let (Some(_), Some(build)) = (&self.build, build) else {
+            return (Placed::default(), None);
+        };
+        let settings = match self.container.needs_settings() {
+            true => (build.containers)(),
+            false => Ok(ContainerSettings::default()),
         };
         let (settings, unreadable) = match settings {
             Ok(settings) => (settings, None),
             Err(failure) => (ContainerSettings::default(), Some(failure)),
         };
-        let placed = self.container.place(&settings, inside_container);
-        (placed, unreadable)
+        (self.container.place(&settings, build.is_inside), unreadable)
     }
 
     /// Whether a default license is set that the build could take, and nothing
@@ -595,7 +600,8 @@ impl InstallArgs {
     /// Inspect the zips and declare the build (both refused before any
     /// site is reached, as is a zip of a slug the build installs), show
     /// them (text only), and make the job and its run notes. `--ver` that
-    /// the builder ignores and a default license that is not used are warned
+    /// the builder ignores, a default license that is not used and a config
+    /// file that will stop the build are warned
     /// about here and join the notes (the run has a console of its own, so a
     /// notice told on this one is lost).
     ///
@@ -603,8 +609,8 @@ impl InstallArgs {
     ///
     /// * `context` - The plugin hints
     /// * `registry` - apvm's projects (the build's declaration)
-    /// * `build` - The build's arguments and the packager's request (shown
-    ///   as `Source` and logged), when the command has a build
+    /// * `build` - The build's arguments and its packager (whose request is
+    ///   shown as `Source` and logged), when the command has a build
     /// * `default_unused` - [`Self::leaves_default_out`]
     /// * `console` - Where the packages, the source and warnings go
     ///
@@ -619,17 +625,21 @@ impl InstallArgs {
         &self,
         context: &Context<'_>,
         registry: &ProjectRegistry,
-        build: Option<(&SourceArgs, &BuildPackageRequest)>,
+        build: Option<(&SourceArgs, &ApvmPackager)>,
         default_unused: bool,
         console: &mut Console<'_>,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
         let build = match build {
-            Some((source, request)) => {
+            Some((source, packager)) => {
+                let request = packager.request();
                 build::refuse_release_from_repo(request)?;
                 let declared = build::declared(registry, source)?;
-                request.check_possible(registry)?;
-                Some((source, request, declared))
+                // What rules out one place says nothing of the other
+                if packager.in_container() != InContainer::Unknown {
+                    request.check_possible(registry)?;
+                }
+                Some((source, packager, declared))
             }
             None => None,
         };
@@ -641,7 +651,7 @@ impl InstallArgs {
         }
         let mut notes = run_notes(&packages);
         let mut builds = Vec::new();
-        if let Some((source, request, declared)) = build {
+        if let Some((source, packager, declared)) = build {
             let version = ignored_version(registry, source);
             for warning in version
                 .into_iter()
@@ -650,10 +660,15 @@ impl InstallArgs {
                 console.warn(&warning.message);
                 notes.warnings.push(warning);
             }
-            if !self.run.json {
-                console.print(&build::source_text(request));
+            if let Some((line, warning)) = packager.config_warning() {
+                console.warn(&line);
+                notes.warnings.push(warning);
             }
-            notes.log.push(request.log_line());
+            if !self.run.json {
+                let in_container = packager.in_container();
+                console.print(&build::source_text(packager.request(), in_container));
+            }
+            notes.log.push(packager.log_line());
             builds = declared;
         }
         Ok((self.job(packages, builds), notes))

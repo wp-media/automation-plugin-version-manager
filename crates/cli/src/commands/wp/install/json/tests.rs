@@ -243,7 +243,7 @@ fn request() -> BuildPackageRequest {
 #[test]
 fn the_source_is_what_was_asked_for() {
     let source = |request: &BuildPackageRequest| {
-        serde_json::to_value(Source::from(request)).expect("serializes")
+        serde_json::to_value(Source::new(request, InContainer::of(request))).expect("serializes")
     };
     let expected = |cache: &str| {
         json!({"plugin": "backwpup", "variants": [], "input": "123", "version": null,
@@ -297,8 +297,35 @@ fn a_container_is_said_as_far_as_the_reference_tells() {
         let request = BuildPackageRequest::new(plugin, git_ref);
         assert_eq!(InContainer::of(&request), InContainer::No, "{git_ref}");
         let request = request.container(Some(in_container.clone()));
-        assert_eq!(InContainer::of(&request).text(), text, "{git_ref}");
-        let source = serde_json::to_value(Source::from(&request)).expect("serializes");
+        let in_container = InContainer::of(&request);
+        assert_eq!(in_container.text(), text, "{git_ref}");
+        let source = Source::new(&request, in_container);
+        let source = serde_json::to_value(source).expect("serializes");
         assert_eq!(source["container"], name, "{git_ref}");
+    }
+}
+
+#[test]
+fn a_place_nobody_knows_is_said_so_but_for_a_release_that_needs_none() {
+    for (plugin, git_ref, name, text) in [
+        (
+            "wp-rocket",
+            "develop",
+            "unknown",
+            "; not known whether in a container",
+        ),
+        (
+            "backwpup",
+            "5.6.8",
+            "unknown",
+            "; not known whether in a container",
+        ),
+        ("backwpup", "release:latest", "no", ""),
+    ] {
+        let request = BuildPackageRequest::new(plugin, git_ref);
+        let in_container = InContainer::undecided(&request);
+        assert_eq!(in_container.text(), text, "{git_ref}");
+        let name_of = serde_json::to_value(in_container).expect("serializes");
+        assert_eq!(name_of, name, "{git_ref}");
     }
 }

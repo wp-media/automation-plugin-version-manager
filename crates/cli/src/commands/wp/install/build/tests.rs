@@ -48,9 +48,15 @@ fn context() -> BuildContext {
         licenses: PathBuf::from("no licenses"),
         cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
         containers: Box::new(|| Ok(ContainerSettings::default())),
+        is_inside: || false,
         connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
         verbose: false,
     }
+}
+
+/// The `Source` line of `request`, whose place is known.
+fn source_text(request: &BuildPackageRequest) -> String {
+    super::source_text(request, InContainer::of(request))
 }
 
 #[test]
@@ -332,7 +338,10 @@ impl Packager for FakePackager {
             Finished::new("imagify", &build_of(zip), packages)
         });
         BuildRecord {
-            source: Some((&build_request(&source("imagify", "develop", None))).into()),
+            source: Some(Source::new(
+                &build_request(&source("imagify", "develop", None)),
+                InContainer::No,
+            )),
             notices: self.told.take(built.is_some()),
             finished,
         }
@@ -1487,6 +1496,7 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
 }
 
 mod document;
+mod nested;
 
 #[test]
 fn where_it_is_built_ends_the_source_line_and_says_whether_a_note_is_due() {

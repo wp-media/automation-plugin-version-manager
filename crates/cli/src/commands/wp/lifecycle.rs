@@ -477,7 +477,8 @@ pub async fn run_with<E: Engine>(
 
 /// Keep the run's warnings as notices, for a `--json` document that has no
 /// `warnings` field (a failure, an aborted run). Nothing is printed: stderr
-/// has them already, in the same words ([`RunWarning::line`]).
+/// has them already, in the same words ([`RunWarning::line`]) but for a secret
+/// that they may not repeat.
 ///
 /// # Arguments
 ///

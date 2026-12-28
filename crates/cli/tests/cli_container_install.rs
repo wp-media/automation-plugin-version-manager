@@ -292,12 +292,57 @@ fn a_config_file_that_can_not_be_read_stops_the_build_and_not_the_plan() {
     let file = shop.sandbox().config_file();
     fs::create_dir_all(file.parent().expect("a directory")).expect("its directory");
     fs::write(&file, r#"{"container": "ghp_FAKESECRET"}"#).expect("config");
-    shop.run(&[ROCKET, &["--dry-run"]].concat(), 0);
-    for option in [&[][..], &["--container"], &["--no-container"]] {
+    let warning = "the build will be refused until the config file is repaired, with \
+        --no-container too: ";
+    // What is said of the place: the end of the `Source` line, of the log's
+    // `build:` line, the field
+    for (option, source, logged, field) in [
+        (
+            &[][..],
+            "; not known whether in a container)\n\n",
+            " container unknown",
+            "unknown",
+        ),
+        (&["--container"], IN_CONTAINER, " container yes", "yes"),
+        (
+            &["--no-container"],
+            "when possible)\n\n",
+            "no-cache no",
+            "no",
+        ),
+    ] {
+        let is_read = option != ["--no-container"];
+        let count = usize::from(is_read);
+        let dry_run = [ROCKET, &["--dry-run"], option].concat();
+        let before = shop.lab.run_logs();
+        let out = shop.run(&dry_run, 0);
+        let (text, errors) = (stdout(&out), stderr(&out));
+        assert!(text.contains(source), "{option:?}: {text}");
+        assert_eq!(errors.matches(warning).count(), count, "{errors}");
+        // Why, and where
+        let reason = "invalid type: string \"ghp_FAKESECRET\", expected a boolean";
+        let is_whole = errors.contains(reason) && errors.contains("config.json");
+        assert_eq!(is_whole, is_read, "{errors}");
+        let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+        assert!(build_line(&log).ends_with(logged), "{option:?}: {log}");
+
+        let planned = lab::json(&shop.run(&[&dry_run[..], &["--json"]].concat(), 0));
+        assert_eq!(planned["source"]["container"], field);
+        let warnings = planned["warnings"].as_array().expect("warnings");
+        assert_eq!(warnings.len(), count, "{planned}");
+
+        // The build is refused with any of them
         let out = shop.run(&[ROCKET, &["--json"], option].concat(), 1);
         let document = lab::json(&out);
         assert_eq!(document["error"]["code"], "invalid_input", "{option:?}");
-        assert!(!stdout(&out).contains("SECRET"), "{document}");
+        let notices = document["notices"].as_array().expect("notices");
+        let told = notices
+            .iter()
+            .filter(|it| it["kind"] == "config_unreadable");
+        assert_eq!(told.count(), count, "{document}");
+        for told in [planned, document] {
+            assert!(!told.to_string().contains("SECRET"), "{told}");
+        }
     }
     assert_eq!((shop.places(), calls(&docker)), (vec![], 0));
     shop.assert_site_untouched();

@@ -318,13 +318,7 @@ impl Failure {
         {
             return inner.json_error();
         }
-        let message = match self {
-            Self::Sites(error) | Self::Remedied { error, .. } => error.to_string().into(),
-            Self::Redacted { message, .. } => Cow::Borrowed(*message),
-            // Without its remedy.
-            Self::Core(error) | Self::Command { error, .. } => error.to_string().into(),
-            other => other.to_string().into(),
-        };
+        let message = self.message();
         let problems = self
             .problems()
             .iter()
@@ -337,6 +331,19 @@ impl Failure {
             code: self.code(),
             message,
             problems,
+        }
+    }
+
+    /// What a document says of this failure: one line without its problems and
+    /// remedies, and the fixed text of a [`Failure::Redacted`], whose error may
+    /// repeat a secret.
+    pub fn message(&self) -> Cow<'_, str> {
+        match self {
+            Self::Sites(error) | Self::Remedied { error, .. } => error.to_string().into(),
+            Self::Redacted { message, .. } => Cow::Borrowed(*message),
+            // Without its remedy.
+            Self::Core(error) | Self::Command { error, .. } => error.to_string().into(),
+            other => other.to_string().into(),
         }
     }
 }

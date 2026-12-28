@@ -1125,8 +1125,8 @@ identity (see the probe under `apvm site`). Full reference:
   limit the build only, not the sites; an `advice:` line names the one to
   raise; the run log's `build:` line has one that is not the default, e.g.
   ` build-step-timeout 90 min`), nothing changed (missing
-  branch/tag/commit, unknown release, unreadable config:
-  `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
+  branch/tag/commit, unknown release, unreadable config, which is warned
+  about before the plan: `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
   starts (stdin and stderr terminals; stderr with `--json`), before any
   site is locked; `--trust-fork` builds it unasked; `-y` never approves
   it; declined / no terminal / moved since the yes: `not_approved`,

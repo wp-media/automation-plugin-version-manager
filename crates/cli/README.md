@@ -172,7 +172,9 @@ engine, but a build ends when less than 1 GiB is free.
 - **`apvm wp install <PLUGIN> <GIT_REF>`** takes both options (refused with `--zip` alone) and follows
   the config. Its `Source` line ends with `; in a container`, for a version that may be a release (`backwpup 5.6.8`)
   `; in a container unless it is a release`; the run log's `build:` line with ` container yes` or
-  ` container unless-release`. What has no container build is refused before any site is reached;
+  ` container unless-release`. A config file that cannot be read stops the build, not the plan: a warning
+  before it says why (`--json`: `config_unreadable`), and without either option it says `; not known
+  whether in a container` (log: ` container unknown`). What has no container build is refused before any site is reached;
   the engine is asked when the build starts, and without a usable one no site is changed.
 
 With `--json`: `container` is `{"php": "7.4", "engine": "docker"}`, both `null` from the cache, or
