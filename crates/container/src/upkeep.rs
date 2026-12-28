@@ -28,7 +28,7 @@ mod images;
 mod report;
 
 use images::{Found, images};
-pub use report::{Cleaned, Image, Kept, Purpose, Status, Stored, Used, Why};
+pub use report::{Cleaned, Image, Kept, Purpose, Status, Stored, Thing, Used, Why};
 
 /// How long an engine may take to tell all that apvm has in it.
 const ASK_LIMIT: Duration = Duration::from_secs(30);
@@ -162,8 +162,13 @@ async fn clean_with(engine: &Engine, dry_run: bool) -> Result<Cleaned> {
     let refused = before.remove(engine, &plan).await;
     let after = Contents::of(engine).await;
     let after = after.map_err(|error| before.half_removed(&plan, error))?;
-    let plan = after.corrected(&before.images, plan, &refused);
-    Ok(Cleaned::new(used, before, plan, Some(after)))
+    let plan = after.corrected(&before.images, plan, &refused.images);
+    Ok(Cleaned::new(
+        used,
+        before,
+        plan,
+        Some((after, refused.volumes)),
+    ))
 }
 
 impl Used {
@@ -203,6 +208,15 @@ struct Contents {
     containers: Vec<Listed>,
     /// The names of the volumes that lost their container.
     volumes: Vec<String>,
+}
+
+/// What an engine did not remove, by name, and its words.
+#[derive(Debug)]
+struct Refused {
+    /// Images.
+    images: Vec<(String, Shown)>,
+    /// Volumes.
+    volumes: Vec<(String, Shown)>,
 }
 
 /// What becomes of each image: why it stays, or `None` if it goes.
@@ -347,11 +361,11 @@ impl Contents {
     ///
     /// # Returns
     ///
-    /// The images the engine did not remove, and why.
-    async fn remove(&self, engine: &Engine, plan: &Plan) -> Vec<(String, Shown)> {
+    /// What the engine did not remove, and why, as far as it said so.
+    async fn remove(&self, engine: &Engine, plan: &Plan) -> Refused {
         // First, so that none of them holds an image. A stage that hangs
         // shows in what is left
-        let _ = timeout(tidy::LIMIT, engine.remove_leftovers()).await;
+        let volumes = timeout(tidy::LIMIT, engine.remove_leftovers()).await;
         tidy::tidy(engine, &[]).await;
         let going = self
             .images
@@ -362,8 +376,11 @@ impl Contents {
             .map(|(found, _)| found.image.name.as_str())
             .filter(|name| tidy::tag_of(name).is_some())
             .collect();
-        let refused = timeout(tidy::LIMIT, tidy::remove_named(engine, &names)).await;
-        refused.unwrap_or_default()
+        let images = timeout(tidy::LIMIT, tidy::remove_named(engine, &names)).await;
+        Refused {
+            images: images.unwrap_or_default(),
+            volumes: volumes.unwrap_or_default(),
+        }
     }
 
     /// The plan as it turned out. `self` is what is there now.
@@ -427,16 +444,22 @@ impl Cleaned {
     /// * `engine` - The engine
     /// * `before` - What was there
     /// * `plan` - What became of its images, or would
-    /// * `after` - What is there now; `None` for a dry run
-    fn new(engine: Used, before: Contents, plan: Plan, after: Option<Contents>) -> Self {
+    /// * `after` - What is there now, and the volumes that the engine did not
+    ///   remove, with its words; `None` for a dry run
+    fn new(
+        engine: Used,
+        before: Contents,
+        plan: Plan,
+        after: Option<(Contents, Vec<(String, Shown)>)>,
+    ) -> Self {
         let mut images = Vec::new();
         let mut stay = Vec::new();
         for (found, why) in before.images.into_iter().zip(plan) {
             match why {
                 None => images.push(found.image),
                 Some(why) => stay.push(Kept {
+                    kind: Thing::Image,
                     name: found.image.name,
-                    is_container: false,
                     why,
                 }),
             }
@@ -445,18 +468,20 @@ impl Cleaned {
         let (mut gone, mut staying): (Vec<_>, Vec<_>) =
             before.containers.into_iter().partition(is_left);
         let mut volumes = before.volumes;
+        let mut volumes_kept = Vec::new();
         let mut kept = Vec::new();
-        if let Some(after) = after {
+        if let Some((after, refused)) = after {
             let is_there = |it: &Listed| after.containers.iter().any(|now| now.id == it.id);
             let still;
             (still, gone) = gone.into_iter().partition(is_there);
             kept.extend(still.into_iter().map(Kept::from));
-            volumes.retain(|name| !after.volumes.contains(name));
+            (volumes_kept, volumes) = split_volumes(volumes, &after.volumes, &refused);
             staying = after.containers;
             // One that ended just now was not to go
             staying.retain(|it| !is_left(it));
         }
         kept.extend(staying.into_iter().map(Kept::from));
+        kept.extend(volumes_kept);
         kept.extend(stay);
         Self {
             engine,
@@ -468,12 +493,43 @@ impl Cleaned {
     }
 }
 
+/// Splits the volumes that were to go into those that stayed and the names of
+/// those that went.
+///
+/// # Arguments
+///
+/// * `volumes` - Their names
+/// * `lost` - Those that have no container now. One that got a container
+///   meanwhile is none of them
+/// * `refused` - Those the engine did not remove, and why
+fn split_volumes(
+    volumes: Vec<String>,
+    lost: &[String],
+    refused: &[(String, Shown)],
+) -> (Vec<Kept>, Vec<String>) {
+    let (mut stayed, mut went) = (Vec::new(), Vec::new());
+    for name in volumes {
+        let said = refused.iter().find(|(refused, _)| *refused == name);
+        if said.is_none() && !lost.contains(&name) {
+            went.push(name);
+            continue;
+        }
+        let said = said.map(|(_, said)| said.clone());
+        stayed.push(Kept {
+            kind: Thing::Volume,
+            name,
+            why: Why::Refused { said },
+        });
+    }
+    (stayed, went)
+}
+
 impl From<Listed> for Kept {
     /// A container that stays, and why.
     fn from(container: Listed) -> Self {
         Self {
+            kind: Thing::Container,
             name: container.name,
-            is_container: true,
             why: match container.state {
                 State::LeftOver => Why::Refused { said: None },
                 State::Starting => Why::Starting,

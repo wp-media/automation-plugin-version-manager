@@ -107,6 +107,8 @@ describe('where a build runs', () => {
       buildFromCommit: (options: never) => apvm.buildFromCommit('backwpup', 'abc1234', OUT, undefined, undefined, undefined, options),
     };
     const { signal } = new AbortController();
+    const defaults = Object.assign(Object.create(null) as object, { container: true });
+    class FromNull extends (null as unknown as ObjectConstructor) {}
     const more = '(expected container); only `build()` takes more, such as `signal` and `timeoutMs`';
     const wrongs: [unknown, string][] = [
       [true, 'options must be an object, got a boolean'],
@@ -114,6 +116,9 @@ describe('where a build runs', () => {
       [[], 'options must be an object, got an array'],
       [new Map([['container', true]]), 'options must be a plain object'],
       [Object.create({ container: true }), 'options must be a plain object'],
+      [Object.create(defaults), 'options must be a plain object'],
+      [Object.create(FromNull.prototype), 'options must be a plain object'],
+      [Object.defineProperty({}, 'contaner', { value: true }), `options: unknown option \`contaner\` ${more}`],
       [{ contaner: true }, `options: unknown option \`contaner\` ${more}`],
       [{ container: true, signal }, `options: unknown option \`signal\` ${more}`],
       [{ container: 'true' }, 'options: `container` must be a boolean, got a string'],
@@ -131,6 +136,26 @@ describe('where a build runs', () => {
     const thrown = new Error('mine');
     const throws = { get container() { throw thrown; } };
     expect(() => calls.buildFromPr(throws as never)).toThrow(thrown);
+  });
+
+  it('reads its last argument as before when somebody adds to Object.prototype', async () => {
+    const apvm = await Apvm.create({});
+    const proto = Object.prototype as Record<string, unknown>;
+    const errors: Promise<Refusal>[] = [];
+    // Of another type, so that one that were read would throw.
+    proto.container = 'polluted';
+    try {
+      const hidden = Object.defineProperty({}, 'container', { value: false });
+      for (const options of [{}, { container: false }, hidden, Object.create(null) as object]) {
+        errors.push(refusal(apvm.buildFromPr('backwpup', 1, OUT, undefined, undefined, undefined, options)));
+      }
+    } finally {
+      delete proto.container;
+    }
+    for (const { code, message } of await Promise.all(errors)) {
+      expect(code).toBe('InvalidArg');
+      expect(message).toMatch(/private/i);
+    }
   });
 
   it('refuses an engine for one build, which is a choice of the instance', async () => {
@@ -206,12 +231,19 @@ it('is typed', () => {
 describe('the options of cleanContainers()', () => {
   // Rejected before any engine is asked: below, with one that would tell.
   const thrown = new Error('mine');
+  const defaults = Object.assign(Object.create(null) as object, { dryRun: true });
+  class FromNull extends (null as unknown as ObjectConstructor) {
+    get dryRun(): boolean { return true; }
+  }
   const wrongs: [string, unknown, string][] = [
     ['a boolean', true, 'must be an object, got a boolean'],
     ['a string', 'dryRun', 'must be an object, got a string'],
     ['an array', [], 'must be an object, got an array'],
     ['a map', new Map([['dryRun', true]]), 'must be a plain object'],
     ['inherited options', Object.create({ dryRun: true }), 'must be a plain object'],
+    ['what inherits options that inherit nothing', Object.create(defaults), 'must be a plain object'],
+    ['an instance of a class without a parent', Object.create(FromNull.prototype), 'must be a plain object'],
+    ['a misspelled key that is not enumerable', Object.defineProperty({}, 'dryrun', { value: true }), ': unknown option `dryrun` (expected dryRun)'],
     ['another case', { dryrun: true }, ': unknown option `dryrun` (expected dryRun)'],
     ['one key too many', { dryRun: true, force: true }, ': unknown option `force` (expected dryRun)'],
     ['an engine', { dryRun: true, containerEngine: 'podman' }, ': unknown option `containerEngine` (expected dryRun)'],
@@ -243,6 +275,7 @@ it('the upkeep is typed', () => {
   const reasons: Record<JsContainerKept['reason'], 1> = {
     running: 1, starting: 1, in_use: 1, needed: 1, making: 1, young: 1, refused: 1,
   };
+  const things: Record<JsContainerKept['kind'], 1> = { image: 1, container: 1, volume: 1 };
   const options: CleanContainersOptions[] = [{}, { dryRun: true }];
   // @ts-expect-error — no such option.
   options.push({ dryrun: true });
@@ -255,7 +288,7 @@ it('the upkeep is typed', () => {
   const calls = (apvm: Apvm): [Promise<JsContainerStatus>, Promise<JsContainerCleanReport>, Promise<JsContainerCleanReport>] =>
     [apvm.containerStatus(), apvm.cleanContainers(), apvm.cleanContainers({ dryRun: true })];
   expect([calls.length, engine, status.engine, options.length]).toStrictEqual([1, null, null, 3]);
-  expect([problems, kinds, reasons].map((words) => Object.keys(words).length)).toStrictEqual([6, 4, 7]);
+  expect([problems, kinds, reasons, things].map((words) => Object.keys(words).length)).toStrictEqual([6, 4, 7, 3]);
 });
 
 describe.skipIf(!hasStage)('what apvm keeps in an engine (fake engine)', () => {
@@ -401,6 +434,45 @@ describe.skipIf(!hasStage)('what apvm keeps in an engine (fake engine)', () => {
       containersRemoved: ['apvm-build-1-01234567', 'apvm-image-2-89abcdef'],
       left: [[known.oldBase, known.oldPhp, known.base, known.php, 'nginx:1'], ['web', 'apvm-build-7-abcdef01'], []],
     });
+  }, TEST_TIMEOUT_MS);
+
+  it('stays when it is a volume that the engine refuses to remove, and its words are told', () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      docker.answer('volume', 'if [ "$2" = rm ]; then echo "remove $3: device or resource busy" >&2; exit 1; fi\\n' + STORE.volume);
+      const { kept, volumesRemoved } = await (await Apvm.create({})).cleanContainers();
+      console.log(JSON.stringify({ volume, kept, volumesRemoved, left: names()[2] }));
+    `,
+    );
+    const { volume, ...rest } = printed as { volume: string };
+    const message = `the engine did not remove it: remove ${volume}: device or resource busy`;
+    const kept = [{ kind: 'volume', name: volume, reason: 'refused', message }];
+    expect(rest).toStrictEqual({ kept, volumesRemoved: [], left: [volume] });
+  }, TEST_TIMEOUT_MS);
+
+  it('goes or stays as the options say, whatever somebody adds to Object.prototype', () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      const apvm = await Apvm.create({});
+      const inherited = Object.create(Object.assign(Object.create(null), { dryRun: true }));
+      const refused = (await caught(apvm.cleanContainers(inherited))).code;
+      const polluted = async (dryRun, options) => {
+        Object.prototype.dryRun = dryRun;
+        const promise = apvm.cleanContainers(options);
+        delete Object.prototype.dryRun;
+        return [(await promise).dryRun, names()[0].length];
+      };
+      const hidden = Object.defineProperty({}, 'dryRun', { value: true });
+      const seen = [await polluted(false, { dryRun: true }), await polluted(false, hidden), await polluted(true, {})];
+      console.log(JSON.stringify({ refused, seen }));
+    `,
+    );
+    // What is left: all 6 images, then the user's.
+    expect(printed).toStrictEqual({ refused: 'InvalidArg', seen: [[true, 6], [true, 6], [false, 1]] });
   }, TEST_TIMEOUT_MS);
 
   it("is looked for in the instance's engine only", () => {
@@ -552,7 +624,10 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
       const commit = String(git('rev-parse', 'HEAD')).trim();
       const call = (apvm, container) => ${call};
       const seen = [];
-      for (const apvm of [await Apvm.create({}), await Apvm.create({ container: true })]) {
+      // GitHub answers 401 to such a token, so nobody but the clone is asked for
+      // the commit. Without one it would say that it has none like this.
+      const githubToken = 'not-a-token';
+      for (const apvm of [await Apvm.create({ githubToken }), await Apvm.create({ githubToken, container: true })]) {
         for (const asked of [true, false, null, undefined]) {
           const ended = await caught(call(apvm, asked));
           seen.push(ended.reason ?? ended.message ?? ended);

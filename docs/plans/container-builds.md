@@ -498,6 +498,7 @@ Order, at most three workers:
 - **Not seen:** a build between finding its image and starting its container, or one that downloads the PHP for an old base. It fails and works when run again.
 - **Six questions for `status`, about three more for a plan:** a remote engine may take seconds for each, and all have 30 s. Images are inspected in one call.
 - **A remote Podman** (the default connection, `CONTAINER_CONNECTION`) is named by `Engine::locate` (F59); `find` does not ask, so P3.3's phase text does not name it. Not solved: with a connection that needs the SSH agent, `find` fails, as it does not know the address yet and takes the agent away.
+- **What the engine does not remove** is in `kept`, a volume too: one that got a container meanwhile is not listed as lost any more, but the engine's refusal names it.
 - Sizes: each image without the one it stands on, by their layers; `shared` if an image of the user's with apvm's label has all of its layers. `status` lists downloads of an interrupted making and images without a name too.
 - **One engine is looked at,** the one builds would use; the other one is named if it is installed. For the other: `container-engine`.
 - **Tests:** the CLI's `Sandbox` puts a `docker` and a `podman` that fail before the system's and points `DOCKER_HOST`, `CONTAINER_HOST` and `CONTAINERS_CONF` nowhere (F62), as `__tests__/setup.ts` does for vitest; `cli/tests/common/engine.rs` and `FakeEngine::store` are an engine with images. Real engine: `container/tests/upkeep_e2e.rs`, two downloads, in CI.
@@ -556,7 +557,7 @@ Order, at most three workers:
 - **Tests:** `__tests__/container.test.ts`; its stage, `container-lab.ts`, has the fake engine's answers of `core/src/build/container/tests.rs` once more, as JavaScript cannot use them. What a call asks for is shown there by a Docker that does not run. **Never give a test `createWithTokenResolution()` without a token:** it takes the user's `gh` login, and `backwpup` is then cloned and built. Inside a container: Rust tests with the fact injected.
 
 ### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · done · ∥ P5.2, P5.3
-- `napi/src/container_upkeep.rs`: views of `upkeep.rs`'s results with the fields of P2.4's JSON in camel case and its words; a field or reason added there is added here too, with its type and in the README. The sums `bytes` and `bytesFreed` are the CLI's (`size`, `freed` in `cli/src/commands/container.rs`) once more.
+- `napi/src/container_upkeep.rs`: views of `upkeep.rs`'s results with the fields of P2.4's JSON in camel case and its words; a field or reason added there is added here too, with its type and in the README. So that none is missed, `Why`, `Thing` and `apvm_container::Error` are not `non_exhaustive`, and the tests of the napi crate match on them without a wildcard.
 - **Tests:** `__tests__/container.test.ts`. The answers of a fake engine with a store are files, `tests/support/fake-engine-store/`, which `FakeEngine::store` and `container-lab.ts` share; those of one that builds are still there twice (P5.4).
 
 ### P6.1a — CI: the crate's tests with real engines · done · ∥ all

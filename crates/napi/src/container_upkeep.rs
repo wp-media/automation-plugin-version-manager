@@ -140,7 +140,7 @@ pub struct JsContainerCleanReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsContainerKept {
     /// What it is.
-    #[napi(ts_type = "'image' | 'container'")]
+    #[napi(ts_type = "'image' | 'container' | 'volume'")]
     pub kind: String,
     /// Its name.
     pub name: String,
@@ -156,7 +156,7 @@ pub struct JsContainerKept {
         ts_type = "'running' | 'starting' | 'in_use' | 'needed' | 'making' | 'young' | 'refused'"
     )]
     pub reason: String,
-    /// The reason in words, with what the engine said.
+    /// The reason in words, for `refused` with those of the engine, if known.
     pub message: String,
 }
 
@@ -291,7 +291,7 @@ impl From<&Status> for JsContainerStatus {
             images: images.iter().map(JsContainerImage::from).collect(),
             leftover_containers: *leftover_containers as f64,
             leftover_volumes: *leftover_volumes as f64,
-            bytes: number(images.iter().map(|image| image.bytes).sum()),
+            bytes: number(status.bytes()),
         }
     }
 }
@@ -343,7 +343,6 @@ impl JsContainerCleanReport {
             address,
             other,
         } = engine;
-        let freed = images.iter().filter(|image| !image.shared);
         Self {
             dry_run,
             engine: name(*kind),
@@ -353,7 +352,7 @@ impl JsContainerCleanReport {
             images_removed: images.iter().map(JsContainerImage::from).collect(),
             containers_removed: containers.clone(),
             volumes_removed: volumes.clone(),
-            bytes_freed: number(freed.map(|image| image.bytes).sum()),
+            bytes_freed: number(cleaned.bytes_freed()),
             kept: kept.iter().map(JsContainerKept::from).collect(),
         }
     }
@@ -362,13 +361,9 @@ impl JsContainerCleanReport {
 impl From<&Kept> for JsContainerKept {
     /// The view of `kept`.
     fn from(kept: &Kept) -> Self {
-        let Kept {
-            name,
-            is_container,
-            why,
-        } = kept;
+        let Kept { kind, name, why } = kept;
         Self {
-            kind: if *is_container { "container" } else { "image" }.to_string(),
+            kind: kind.name().to_string(),
             name: name.clone(),
             reason: why.name().to_string(),
             message: why.to_string(),
@@ -380,7 +375,7 @@ impl From<&Kept> for JsContainerKept {
 mod tests {
     use apvm_core::container::Php;
     use apvm_core::container::shown::Shown;
-    use apvm_core::container::upkeep::Why;
+    use apvm_core::container::upkeep::{Thing, Why};
 
     use super::*;
     use crate::error::ErrorProp;
@@ -474,22 +469,13 @@ mod tests {
 
     #[test]
     fn a_status_without_an_engine_says_why_and_which() {
-        let detail = || Shown::text("said");
         let mut reasons = Vec::new();
-        for (error, engine) in [
-            (Error::InsideContainer, None),
-            (Error::NoEngine { wanted: None }, None),
-            (
-                Error::NotRunning {
-                    engine: Kind::Podman,
-                    detail: detail(),
-                },
-                Some("podman"),
-            ),
-            (Error::NoPermission { detail: detail() }, Some("docker")),
-            (Error::NotDocker { server: None }, Some("docker")),
-            (Error::TooOld { version: detail() }, Some("podman")),
-        ] {
+        let errors = crate::error::tests::container_errors();
+        let is_unavailable = |error: &Error| error.code() == "container_unavailable";
+        for (error, engine) in errors
+            .into_iter()
+            .filter(|(error, _)| is_unavailable(error))
+        {
             let status = without_engine(error.clone());
             assert_eq!(status.engine.as_deref(), engine);
             assert_eq!(status.inside, error == Error::InsideContainer);
@@ -498,18 +484,57 @@ mod tests {
             assert_eq!(problem.message, error.to_string());
             reasons.push(error.reason());
         }
+        reasons.dedup();
         assert!(declares(&reasons), "{reasons:?}");
+    }
+
+    /// The purpose after `purpose`, `None` after the last. Fails to compile for
+    /// one it does not know: so [`every`] of them has a word for TypeScript.
+    fn next_purpose(purpose: Option<Purpose>) -> Option<Purpose> {
+        Some(match purpose {
+            None => Purpose::Base,
+            Some(Purpose::Base) => Purpose::Php(None),
+            Some(Purpose::Php(_)) => Purpose::Nameless,
+            Some(Purpose::Nameless) => Purpose::Download,
+            Some(Purpose::Download) => return None,
+        })
+    }
+
+    /// As [`next_purpose`], for the reasons to stay.
+    fn next_why(why: Option<Why>) -> Option<Why> {
+        Some(match why {
+            None => Why::Running,
+            Some(Why::Running) => Why::Starting,
+            Some(Why::Starting) => Why::InUse,
+            Some(Why::InUse) => Why::Needed,
+            Some(Why::Needed) => Why::Making,
+            Some(Why::Making) => Why::Young,
+            Some(Why::Young) => Why::Refused {
+                said: Some(Shown::text("image is in use")),
+            },
+            Some(Why::Refused { .. }) => return None,
+        })
+    }
+
+    /// As [`next_purpose`], for what can stay.
+    fn next_thing(thing: Option<Thing>) -> Option<Thing> {
+        Some(match thing {
+            None => Thing::Image,
+            Some(Thing::Image) => Thing::Container,
+            Some(Thing::Container) => Thing::Volume,
+            Some(Thing::Volume) => return None,
+        })
+    }
+
+    /// All that `next` leads to from `None`.
+    fn every<T: Clone>(next: fn(Option<T>) -> Option<T>) -> Vec<T> {
+        std::iter::successors(next(None), |it| next(Some(it.clone()))).collect()
     }
 
     #[test]
     fn a_php_this_apvm_does_not_know_is_null() {
         let mut kinds = Vec::new();
-        for purpose in [
-            Purpose::Base,
-            Purpose::Php(None),
-            Purpose::Nameless,
-            Purpose::Download,
-        ] {
+        for purpose in every(next_purpose) {
             let view = JsContainerImage::from(&image(purpose));
             assert_eq!(view.php, None);
             assert_eq!(view.kind, purpose.name());
@@ -551,33 +576,28 @@ mod tests {
 
     #[test]
     fn every_reason_to_stay_is_told_in_a_word_and_in_words() {
-        let said = Some(Shown::text("image is in use"));
-        let mut reasons = Vec::new();
-        for (why, is_container) in [
-            (Why::Running, true),
-            (Why::Starting, true),
-            (Why::InUse, false),
-            (Why::Needed, false),
-            (Why::Making, false),
-            (Why::Young, false),
-            (Why::Refused { said }, false),
-        ] {
-            let view = JsContainerKept::from(&Kept {
-                name: "it".to_string(),
-                is_container,
-                why: why.clone(),
-            });
-            let kind = if is_container { "container" } else { "image" };
-            let expected = JsContainerKept {
-                kind: kind.to_string(),
-                name: "it".to_string(),
-                reason: why.name().to_string(),
-                message: why.to_string(),
-            };
-            assert_eq!(view, expected);
-            reasons.push(why.name());
+        let mut kinds = Vec::new();
+        for kind in every(next_thing) {
+            let mut reasons = Vec::new();
+            for why in every(next_why) {
+                let view = JsContainerKept::from(&Kept {
+                    kind,
+                    name: "it".to_string(),
+                    why: why.clone(),
+                });
+                let expected = JsContainerKept {
+                    kind: kind.name().to_string(),
+                    name: "it".to_string(),
+                    reason: why.name().to_string(),
+                    message: why.to_string(),
+                };
+                assert_eq!(view, expected);
+                reasons.push(why.name());
+            }
+            assert!(declares(&reasons), "{reasons:?}");
+            kinds.push(kind.name());
         }
-        assert!(declares(&reasons), "{reasons:?}");
+        assert!(declares(&kinds), "{kinds:?}");
     }
 
     #[test]

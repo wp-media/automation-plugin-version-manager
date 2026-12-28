@@ -791,7 +791,7 @@ fn storage_error_status(err: &apvm_storage::Error) -> Status {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     /// Every reason there is no container build, with the engine it is about.
-    fn container_errors() -> Vec<(apvm_core::container::Error, Option<&'static str>)> {
+    pub(crate) fn container_errors() -> Vec<(apvm_core::container::Error, Option<&'static str>)> {
         use apvm_core::container::shown::Shown;
         use apvm_core::container::{Error, Kind, Php};
         let detail = || Shown::text("said");
@@ -1374,6 +1374,31 @@ mod tests {
         ]
     }
 
+    /// Fails to compile for a reason this crate does not know: add it here, to
+    /// [`container_errors`], and to what that test and `container_upkeep.rs`
+    /// say is missing.
+    fn is_declared(error: &apvm_core::container::Error) -> bool {
+        use apvm_core::container::Error;
+        match error {
+            // Only the CLI's config file can name such an engine
+            Error::UnknownEngine => false,
+            Error::InsideContainer
+            | Error::NoEngine { .. }
+            | Error::NotRunning { .. }
+            | Error::NoPermission { .. }
+            | Error::NotDocker { .. }
+            | Error::TooOld { .. }
+            | Error::Image { .. }
+            | Error::Start { .. }
+            | Error::HostMounts { .. }
+            | Error::DiskFull { .. }
+            | Error::Died { .. }
+            | Error::PhpUnknown { .. }
+            | Error::BadResult { .. }
+            | Error::NotSupported { .. } => true,
+        }
+    }
+
     #[test]
     fn a_container_error_has_a_code_a_reason_and_its_engine() {
         // The reasons a caller sees are a contract: written out, by code.
@@ -1408,6 +1433,7 @@ mod tests {
 
         let mut seen = Vec::new();
         for (error, engine) in container_errors() {
+            assert!(is_declared(&error), "{error:?}");
             for untrusted in [false, true] {
                 let err = apvm_core::Error::Container {
                     error: Box::new(error.clone()),

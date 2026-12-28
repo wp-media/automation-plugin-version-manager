@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine::{Engine, Kind};
 use crate::held::is_hex;
+use crate::image::calls::answer;
+use crate::shown::Shown;
 
 /// The label of a volume; its value is when it was made, in seconds since 1970.
 const LABEL: &str = "dev.apvm.volume";
@@ -52,14 +54,42 @@ pub(super) fn options(kind: Kind, now: u64) -> [String; 2] {
 /// # Arguments
 ///
 /// * `engine` - The engine; nothing to do for Podman
-pub(super) async fn remove_lost(engine: &Engine) {
+///
+/// # Returns
+///
+/// Those that the engine says it did not remove, as one that a container uses
+/// by now, and its words ([`refused`]).
+pub(super) async fn remove_lost(engine: &Engine) -> Vec<(String, Shown)> {
     let lost = lost(engine).await;
-    if !lost.is_empty() {
-        let mut remove = engine.command();
-        // Without force: one that a container uses stays
-        remove.args(["volume", "rm"]).args(lost);
-        let _ = apvm_process::output_tail(&mut remove, LIST_KEPT).await;
+    if lost.is_empty() {
+        return Vec::new();
     }
+    // Without force: one that a container uses stays
+    let mut remove = vec!["volume", "rm"];
+    remove.extend(lost.iter().map(String::as_str));
+    match answer(engine, &remove).await {
+        Ok(_) => Vec::new(),
+        Err(said) => refused(&lost, &said),
+    }
+}
+
+/// The volumes that an engine names in what it says of a removal, each with the
+/// lines about it. One that was gone already is none of them, in the words of
+/// Docker 29.
+///
+/// # Arguments
+///
+/// * `volumes` - The names of those that were to go
+/// * `said` - What it said
+fn refused(volumes: &[String], said: &Shown) -> Vec<(String, Shown)> {
+    let words = |name: &String| {
+        let about = |line: &&str| {
+            line.contains(name.as_str()) && !line.to_lowercase().contains("no such volume")
+        };
+        let lines: Vec<&str> = said.as_str().lines().filter(about).collect();
+        (!lines.is_empty()).then(|| (name.clone(), Shown::text(&lines.join("\n"))))
+    };
+    volumes.iter().filter_map(words).collect()
 }
 
 /// The names of the volumes that lost their container over an hour ago; none
@@ -135,6 +165,19 @@ mod tests {
         let capitals = "0A1B".repeat(16);
         for name in ["0a1b", "users-data", "--force", "", &copy, &capitals] {
             assert_eq!(is_lost(&format!("{name} 5"), 1_800_000_000), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_volume_gets_the_words_about_it() {
+        let [busy, gone, went] = ["0a1b", "2c3d", "4e5f"].map(|part| part.repeat(16));
+        let volumes = [busy.clone(), gone.clone(), went];
+        let in_use = format!("Error response from daemon: remove {busy}: volume is in use - [7f]");
+        let no_more = format!("Error response from daemon: get {gone}: no such volume");
+        let said = Shown::text(&format!("a wrapper's line\n{no_more}\n{in_use}"));
+        assert_eq!(refused(&volumes, &said), [(busy, Shown::text(&in_use))]);
+        for nothing in [no_more.as_str(), "exit status: 1", "Cannot connect", ""] {
+            assert_eq!(refused(&volumes, &Shown::text(nothing)), [], "{nothing}");
         }
     }
 

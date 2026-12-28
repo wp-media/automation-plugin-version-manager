@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "container": {
+    "dry_run": false,
+    "engine": "docker",
+    "context": null,
+    "address": "unix:///var/run/docker.sock",
+    "other_engine": "podman",
+    "images_removed": [
+      {
+        "tag": "localhost/apvm-build:<RECIPE>-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:<RECIPE>-php7.4",
+        "kind": "php",
+        "php": "7.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-php8.4",
+        "kind": "php",
+        "php": "8.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false,
+        "shared": false
+      },
+      {
+        "tag": "docker.io/library/php@<PHP-7.4>",
+        "kind": "download",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      }
+    ],
+    "containers_removed": [
+      "apvm-build-1-01234567",
+      "apvm-image-2-89abcdef"
+    ],
+    "volumes_removed": [],
+    "bytes_freed": 520000000,
+    "kept": [
+      {
+        "kind": "volume",
+        "name": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        "reason": "refused",
+        "message": "the engine did not remove it: Error response from daemon: remove 0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9: device or resource busy"
+      }
+    ]
+  }
+}

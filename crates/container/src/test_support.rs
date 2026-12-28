@@ -116,6 +116,19 @@ impl FakeEngine {
         fs::write(self.state.join("volumes"), format!("{name} 5\n")).expect("its store");
     }
 
+    /// Makes a store keep its volumes: as an engine whose disk has a fault.
+    pub fn refuse_volumes(&self) {
+        let script = r#"case $2 in
+            ls) cat "$state/volumes" ;;
+            rm) shift 2
+                for name; do
+                    echo "Error response from daemon: remove $name: device or resource busy" >&2
+                done
+                exit 1 ;;
+        esac"#;
+        self.answer("volume", script);
+    }
+
     /// Whether the store has a volume left.
     pub fn has_volume(&self) -> bool {
         let rows = fs::read_to_string(self.state.join("volumes")).expect("its store");
