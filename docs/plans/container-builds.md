@@ -69,6 +69,7 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1, P
 | F55 | **Removing a container takes long with many files** (200,000: 4 s; more with 300,000), and `run` ends, with its status, only after that. Process 1's last line comes at once | lab, the audit of P2.3 |
 | F56 | **A dockerd that is started anew in the middle of a build forgets the container's volume:** the container goes, the volume stays, dangling. With `live-restore` the container itself lives on after `run` ended with 125. Podman has no such service and refuses `volume-label` | lab, `run_e2e.rs` with `APVM_E2E_RESTART` |
 | F57 | Docker with `default-cgroupns-mode: host` shows a container the path of its control group. `--cgroupns` needs Docker 20.10 (API 1.41) | lab; docker/cli's `opts.go` |
+| F58 | **OrbStack's limit for a machine (the lab: 15 GiB, `orb config get machine.apvm-docker-lab.disk_bytes`) ends in `No space left on device` with most of it free.** It is a btrfs quota (`max_referenced`), and against it count not only the data (3 to 4 GiB) but also what btrfs reserves for each file made, renamed or removed, until its next commit. Imagify's build with its `node_modules` reserves up to 12.6 GiB for some seconds, and so gets to the limit; `df` shows none of it. At 4.5 GiB a program that made empty files beside the build got the error at 3.3 GiB used, with 22 GiB free in `df`: 4 times in 2 builds. All machines of OrbStack share one more such limit (113 GiB), so do not raise the lab's | lab: `/sys/fs/btrfs/*/qgroups/0_*/{max_referenced,referenced,rsv_meta_pertrans}` read during builds |
 
 ## 2. What the user gets
 
@@ -115,7 +116,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 | T8 | A container build of untrusted code, before its private libraries are fetched: also with `--trust-fork` and in Node.js (a `BuildEvent::Warning`; P7.1) | `This code gets the 3 private libraries backwpup needs, with their history, and could send them out.` |
 | T9 | `container true`, but apvm runs in a container (notice `container_not_nested`) | `Note: apvm runs in a container itself, so it builds here` |
 | T10 | Before an image is made (notice `container_image`; numbers from §3.3, only what is missing). It does not ask (D16) | `Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by <engine> (apvm container clean removes it)` |
-| T11 | Container build, no usable `Requires PHP` in the plugin's main file (a `BuildEvent::Warning`) | `wp-rocket does not say which PHP it needs (no 'Requires PHP' in wp-rocket.php): building with PHP 7.4, the oldest a container can have` |
+| T11 | Container build, no usable `Requires PHP` in the plugin's main file (a `BuildEvent::Warning`) | `wp-rocket does not say which PHP it needs (no usable 'Requires PHP' in wp-rocket.php): building with PHP 7.4, the oldest a container can have` |
 | T12 | Core's three refusals of untrusted code, container build: replaces `on this machine with your permissions` | `in a container, where they cannot read your files, keys or token but reach the internet and your network` |
 | T13 | Help of `--trust-fork`: replaces its last sentence (`Building runs that code's own … not a sandbox.`) | `Building runs that code's own npm/composer scripts: on the system with your permissions, only without well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …); with --container away from your files, keys and token, but not from your network.` |
 
@@ -153,7 +154,12 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 | E12 | `notSupported` | `<plugin> cannot be built in a container yet. Leaving out the container builds it on this machine, with your permissions: only for code you trust` |
 | E13 | `hostMounts` | `<engine> gives every container something of this machine: <paths, five at most>. A build of code of others does not start with that: take it out of 'volumes', 'mounts' and 'devices' in containers.conf, or out of mounts.conf, and try again` |
 
-A failing build command stays `Error::Build` / `build_failed` with its stderr. In a container that text is escaped first: control characters except newline and tab become `\u{…}` (`\r\n` counts as newline), so a script cannot drive the terminal (OSC 52, title, clear). System builds keep their text: such a script runs as the user and can write to the terminal anyway.
+A failing build command stays `Error::Build` / `build_failed` with its stderr. In a container that text is made harmless first (`shown::output`), after apvm's own credentials were taken out:
+- Control characters except newline and tab become `\u{…}` (`\r\n` counts as newline), so a script cannot drive the terminal (OSC 52, title, clear).
+- Progress (curl, npm) that a lone `\r` lets later text overwrite is left out, as on a terminal. Text that is overwritten only in part, a long error by a short word, stays whole on a line of its own: nothing is hidden that a terminal would show.
+- The user and the password of an address become `[REDACTED]`. A user ends before the first `/`, `?` or `#`: `https://registry.npmjs.org/@scope%2fname` stays. An engine's `<detail>` keeps the stricter rule, up to the last `@`: there an address is often a malformed one, with a password that holds such characters.
+
+ System builds keep their text: such a script runs as the user and can write to the terminal anyway.
 
 ## 3. Design
 
@@ -185,7 +191,7 @@ impl Engine {
     pub fn command(&self) -> tokio::process::Command;        // the only way to run its program
 }
 pub struct Shown;                                            // text of others, escaped: Shown::text (several lines), Shown::line (a name)
-pub fn escaped(raw: &str) -> String;                         // the same, of any length
+pub fn output(raw: &str) -> String;                          // what a step printed, of any length: §2.4
 // a container that lives as long as its stdin is held
 impl Held {
     pub async fn start(engine: &Engine, purpose: &str, args: &[String], ready: &str, wait: Duration) -> Result<Self>; // until it prints `ready`
@@ -274,7 +280,7 @@ composer --version
 - **Enough space?** Only where it can be known: Linux, engine address `unix://` (Podman: `.Host.ServiceIsRemote` false), `info`'s `.Name` is this host's name, the folder exists here: `.Store.GraphRoot`, `.DockerRootDir`, or with the system's containerd (F51) `root` of `/etc/containerd/config.toml`, else `/var/lib/containerd`. Free space there (`rustix::fs::statvfs`) under the peak + 1 GiB (what process 1 keeps free): clean up, old images too, and ask again; then E8. Anything unknown: no check, no guess.
 - **Updates:** pinned: Alpine, PHP, Composer; bumped with each apvm release (checklist, P8.1). Not pinned: Alpine's packages (its mirror keeps only the newest). PHP 7.4 and 8.0 get no fixes any more: acceptable, as it runs only in here, on code that is run anyway.
 - **Clean-up**, best effort, at most 60 s, failures only logged at debug; never `image prune` (F49), never `-f`. A pinned image is removed as soon as its container ended, so before the image with PHP is there: once it is, nothing would be made and nobody would look. After making, also after a failure, and in `container clean`: the images this apvm has just committed, by their id, if another one took the name; apvm's images without a name (`image ls -q --filter label=dev.apvm.image --filter until=600s --filter dangling=true`; F33. Younger ones stay for the next time, also with the old images: one that is just being committed has no name for a moment); then each of this apvm's pinned digests that the engine has and whose `.RepoTags`, without entries that contain `@sha256:`, is empty (F34) is removed by digest. So an interrupted making leaves the pulled image (PHP 7.4: 108 MB) only until the next making or `clean`. An image with a real tag is the user's and stays (Docker then also lists it by its digest); one that somebody pulled by exactly this digest and never tagged goes too (it can be pulled again). Never anything else without apvm's label. An image that a user built `FROM` apvm's inherits the label, and everything else both engines tell: once it has no name and no container, it goes too.
-- **Old images** (label `dev.apvm.image` with another hash) made more than 24 hours ago are removed after each container build, unless in use: PHP images first, then the base (F44), which stays with a PHP image that is in use. The engine tells the age (`--filter until=86400s`). So an update costs the old image's space only until the first container build; a CLI and an npm package of different versions make theirs anew at most once a day.
+- **Old images** (label `dev.apvm.image` with another hash) made more than 24 hours ago are removed at each container build, once its image is there and before its container starts (not after it: a slow engine would use up the time limit of a finished build), unless in use: PHP images first, then the base (F44), which stays with a PHP image that is in use. The engine tells the age (`--filter until=86400s`). So an update costs the old image's space only until the first container build; a CLI and an npm package of different versions make theirs anew at most once a day.
 
 ### 3.4 Container
 
@@ -312,7 +318,7 @@ The variable `container` is no sign. So GitHub's container jobs, devcontainers a
 
 ### 3.7 The plugin's lowest PHP
 
-**Each plugin has its own.** It is the header `Requires PHP:` of the plugin's main file **in the checkout**, never a number in apvm: a branch that raises it is built with the higher PHP without a new apvm. Read with `apvm_sites`' `PluginHeaders::parse` (WordPress's own rules; made `pub`), then only `<digits>.<digits>[.<digits>]` counts, as major.minor. New builder method `main_file() -> Option<&'static str>` (default `None`): `wp-rocket.php`, `imagify.php`, `backwpup.php`.
+**Each plugin has its own.** It is the header `Requires PHP:` of the plugin's main file **in the checkout**, never a number in apvm: a branch that raises it is built with the higher PHP without a new apvm. Read with `apvm_sites`' `PluginHeaders::parse` (WordPress's own rules; made `pub`), then as `version_compare` takes it there, as major.minor: `8` and `8.` are 8.0, `8.1+` and `8.1 or later` 8.1; one that does not start with a digit (`>=8.1`) lets every PHP pass, so it counts as missing. New builder method `main_file() -> Option<&'static str>` (default `None`): `wp-rocket.php`, `imagify.php`, `backwpup.php`.
 
 **The container's PHP** is the first of `Php::ALL` that is not lower (`Php::at_least`; none: E10). Only when the header is missing or unreadable is there nothing to go by: then the constant `PHP_IF_UNKNOWN` (`Php::V7_4`, the oldest one, so that the zip runs on the most sites), and the warning T11. A pin (F46) plays no part in this choice: it says what Composer picks for, not what the build's scripts run with.
 
@@ -449,14 +455,14 @@ Order, at most three workers:
 
 ### P2.1 — Finding an engine, holding a container · done · ∥ P3.1, P3.2
 §3.2 has what it offers, the code's documentation the rest. For later phases:
-- **Every text of §2.4 is in `container/src/error.rs`** (E5's line for a full disk: `Free some space (<engine> system df shows what uses it)`), with `reason()`, `code()` and `engine()`. What others say goes in as `Shown`, which escapes it: `<step>`, `<plugin>`, `<path>`, `<why>` too. `escaped()` is the same for a step's output.
+- **Every text of §2.4 is in `container/src/error.rs`** (E5's line for a full disk: `Free some space (<engine> system df shows what uses it)`), with `reason()`, `code()` and `engine()`. What others say goes in as `Shown`, which escapes it: `<step>`, `<plugin>`, `<path>`, `<why>` too. `output()` is for what a step printed (§2.4).
 - `image.rs` and `run.rs` are declared and empty.
 - **Fake engine:** `tests/support/fake-engine` tells how it works; in Rust `apvm_container::test_support::FakeEngine` (feature `test-support`).
 - **Real engine:** `container/tests/engine_e2e.rs`, in CI since P6.1a.
 - **Every command given to `Held::start` ends by itself after some time** (F48), as the keeper does at its deadline.
 
 ### P2.2 — The image · done · ∥ P2.3
-- `container/src/image.rs` with `image/{recipe,cost,space,tidy,calls}.rs` and `image/recipe/*.sh`. For P3.3: `engine.missing(php)` gives the `Cost` to tell (its `Display` is the middle of T10, from `about` to `kept`), then `engine.image(php)` checks the space (E8) and makes what is missing, and after a build `engine.remove_old_images()`. For P2.4: `tidy::tidy(engine, &[])` is the clean-up of §3.3, `recipe::sources()` the pinned images.
+- `container/src/image.rs` with `image/{recipe,cost,space,tidy,calls}.rs` and `image/recipe/*.sh`. For P3.3: `engine.missing(php)` gives the `Cost` to tell (its `Display` is the middle of T10, from `about` to `kept`), then `engine.image(php)` checks the space (E8) and makes what is missing, and before the container starts `engine.remove_old_images()`. For P2.4: `tidy::tidy(engine, &[])` is the clean-up of §3.3, `recipe::sources()` the pinned images.
 - Causes of a failure (`cause_of`, first match): disk, certificate, network; Docker Hub's limit (`is_limited`) only for a `pull`. `ca-certificates` in a list of packages is no certificate problem, digits of a digest are no `429`.
 - Pins are in `php.rs`, `image/recipe.rs` (Alpine) and `image/recipe/base.sh` (Composer, its checksum); any change of them makes new images.
 - Real engine: `container/tests/image_e2e.rs`, in CI since P6.1a; with `APVM_E2E_SECRET` it checks that nothing of the engine's settings gets into an image.
@@ -485,12 +491,12 @@ Order, at most three workers:
 - A submodule's folder arrives without its `.git`. What is neither file, folder nor link, or changes size while it is read, is an error that names it. The workspace must be on the clone's file system, as it is; folders nested deeper than `ulimit -n` (often 1024) are an error.
 
 ### P3.3 — Running a build in it · done · ∥ P2.4
-- `core/src/build/container.rs` (`InContainer::run`). Order: PHP → sources packed → engine → cost, image → container → sources in → steps → zips out → container ends → old images removed → zips checked. What fails before the engine asks none.
+- `core/src/build/container.rs` (`InContainer::run`). Order: PHP → sources packed → engine → cost, image → old images removed → container → sources in → steps → zips out → container ends → zips checked. What fails before the engine asks none. When the image is gone at the start (`No such image`, `image not known`: another apvm's `container clean`), image, with its cost, and start are done once more, once only.
 - For P4.1: `CheckedOut.place` is `Place::System` everywhere; `Place::Container { plugin, wanted, limit }` takes the project's name, the chosen engine and `limits.build` (drop its `expect(dead_code)`). A builder without a container build is E12 here too; E1 is not asked here. For `BuildOutput.container`, `run` has to hand on its `php` and `engine.kind()`.
 - For P5.1: `BuildEvent::ContainerImage(Cost)` comes before the first download, then a step `Making the container image`. napi drops the event until P5.4.
-- **Time limits:** packing, making the image, copying in, copying out and checking are steps of their own for the step limit; everything counts for the build limit, also the container's end (10 s at most) and the removal of old images, before the build is told as done.
+- **Time limits:** packing, making the image, copying in, copying out and checking are steps of their own for the step limit; everything counts for the build limit, also the removal of old images (a minute at most, before the container starts) and the container's end (10 s at most, before the build is told as done).
 - A machine known only by its address is named: `(docker at tcp://…, PHP 7.4)`. Not for `unix:`, `npipe:`, `fd:`.
-- Real engine: `core/src/build/container/real_tests.rs` builds both plugins, with `APVM_E2E_SYSTEM=1` also on the system, and prints what differs; for P6.1 too. In the lab with PHP 8.4 on both sides (Docker rootless, Podman): all 1 983 files of WP Rocket equal; Imagify's 887 equal but for the autoloader's class name in three of them (F2, F4). Times with the image there / on the system: Imagify 40 to 86 s / 38 to 44 s; WP Rocket with the image made first 30 to 35 s / 5 to 15 s. With PHP 7.4 both ask for 7.4 (`platform_check.php`), also with the filter and image that came with P2.3's audit: WP Rocket 25 to 32 s, Imagify 116 s on a busy machine. One of three Imagify builds failed there with `No space left on device` from the step while the disk had 17 GB free (btrfs, other builds at once); not seen again.
+- Real engine: `core/src/build/container/real_tests.rs` builds both plugins, with `APVM_E2E_SYSTEM=1` also on the system, and prints what differs; for P6.1 too. In the lab with PHP 8.4 on both sides (Docker rootless, Podman): all 1 983 files of WP Rocket equal; Imagify's 887 equal but for the autoloader's class name in three of them (F2, F4). Times with the image there / on the system: Imagify 40 to 86 s / 38 to 44 s; WP Rocket with the image made first 30 to 35 s / 5 to 15 s. With PHP 7.4 both ask for 7.4 (`platform_check.php`), also with the filter and image that came with P2.3's audit: WP Rocket 25 to 32 s, Imagify 116 s on a busy machine. One of three Imagify builds failed there with `No space left on device` from the step while the disk had 17 GB free: the lab's own limit (F58), nothing of apvm's.
 
 ### P4.1 — Requests, with the cache mark · M · hard · Depends: P3.3 · ∥ P2.4
 - `core/src/commands/{build.rs,local_build.rs}`, new `core/src/commands/container.rs`, `core/src/lib.rs`: `BuildRequest`, `WarmRequest`, `BuildPackageRequest` get `container: Option<ContainerRequest>` (`#[non_exhaustive]`, `engine: Option<Kind>`; default `None`) with setters; `BuildOutput.container: Option<ContainerOrigin { php: Option<Php>, engine: Option<String> }>`. §3.9's change, no more. `ensure_platform_supported` only for system builds.
@@ -558,7 +564,7 @@ Order, at most three workers:
 
 ## 8. Lab
 
-OrbStack machine `apvm-docker-lab` (Debian 13, arm64, isolated, limited to 15 GB, 1.9 GB used, stopped, no secrets, no images). One user at a time: take `~/.cache/apvm-sup/lab.lock` first (common-rules.md). `orb start apvm-docker-lab`, `orb -m apvm-docker-lab bash`; `~/lab/README` explains rootless Docker 29, rootful Docker and Podman 5.4 and each script. `~/lab/v4` is this version: `keeper.sh`, `commit.sh` with the recipe, `size.sh`, `run1.sh` (both plugins on both engines), `race.sh`, `priv3.sh`, `shim/docker`; `~/lab/v3` the one with the firewall. Stop it with `orb stop apvm-docker-lab`, remove it with `orb delete apvm-docker-lab`.
+OrbStack machine `apvm-docker-lab` (Debian 13, arm64, isolated, limited to 15 GB, which a build can reach: F58; 1.9 GB used, stopped, no secrets, no images). One user at a time: take `~/.cache/apvm-sup/lab.lock` first (common-rules.md). `orb start apvm-docker-lab`, `orb -m apvm-docker-lab bash`; `~/lab/README` explains rootless Docker 29, rootful Docker and Podman 5.4 and each script. `~/lab/v4` is this version: `keeper.sh`, `commit.sh` with the recipe, `size.sh`, `run1.sh` (both plugins on both engines), `race.sh`, `priv3.sh`, `shim/docker`; `~/lab/v3` the one with the firewall. Stop it with `orb stop apvm-docker-lab`, remove it with `orb delete apvm-docker-lab`.
 
 ## 9. Not verified
 
