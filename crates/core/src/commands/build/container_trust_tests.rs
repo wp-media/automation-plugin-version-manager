@@ -269,9 +269,12 @@ async fn assert_kept_out(stage: &mut Stage, from: From) {
         let calls = stage.docker.calls();
         let of = |name: &str| {
             let calls = calls.iter().enumerate().skip(calls_before);
-            calls
-                .filter(|(_, call)| call[0] == name)
-                .collect::<Vec<_>>()
+            // A remote Podman's `run` has an option before it
+            let is_it = |call: &[String]| {
+                let at = usize::from(call[0] == "--remote");
+                call[at] == name
+            };
+            calls.filter(|(_, call)| is_it(call)).collect::<Vec<_>>()
         };
         let (runs, execs) = (of("run"), of("exec"));
         assert_eq!((runs.len(), execs.len()), (1, 1));
@@ -334,5 +337,21 @@ fn its_owners_other_repositories_are_built_beside_it_too() {
             let asked = from.asked(stage, "test");
             assert_built_beside(stage, asked.request).await;
         }
+    });
+}
+
+/// As every Podman on macOS and Windows: the fake one refuses what such a
+/// program does not know, also while the images are made.
+#[test]
+fn a_podman_on_another_machine_builds_and_keeps_code_of_others_out_too() {
+    let name = "a_podman_on_another_machine_builds_and_keeps_code_of_others_out_too";
+    test(name, async |stage: &mut Stage| {
+        stage.docker.work_remotely();
+        assert_kept_out(stage, From::Fork).await;
+        std::fs::remove_file(stage.docker_dir.join("complete")).unwrap();
+        let built = stage.build(in_podman(on_system())).await;
+        assert_eq!(origins(&built), both(Built));
+        let commits = stage.docker.calls().into_iter();
+        assert_eq!(commits.filter(|call| call[0] == "commit").count(), 2);
     });
 }

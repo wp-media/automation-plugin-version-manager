@@ -25,12 +25,17 @@ struct Setup {
 impl Setup {
     /// A Docker with images and containers ([`FakeEngine::store`]).
     fn new(images: &[String], containers: &[&str]) -> Self {
+        Self::of(Kind::Docker, images, containers)
+    }
+
+    /// An engine of a kind with images and containers.
+    fn of(kind: Kind, images: &[String], containers: &[&str]) -> Self {
         let folder = tempfile::tempdir().expect("a temporary directory");
-        let fake = FakeEngine::install(folder.path(), "docker");
+        let fake = FakeEngine::install(folder.path(), kind.name());
         let images: Vec<&str> = images.iter().map(String::as_str).collect();
         fake.store(&images, containers);
         Self {
-            engine: Engine::new(folder.path().join("docker"), Kind::Docker, Vec::new()),
+            engine: Engine::new(folder.path().join(kind.name()), kind, Vec::new()),
             folder,
             fake,
         }
@@ -492,6 +497,24 @@ fn a_users_container_with_apvms_label_stays_with_its_image() {
         assert_eq!(setup.fake.containers().len(), theirs.len());
         assert_eq!(setup.fake.images(), ["debug:1", "sha256:df"]);
         assert!(!setup.fake.calls().iter().any(|call| call[0] == "rm"));
+    });
+}
+
+/// A remote one before 5.0 takes a filter for a label with its value for one that
+/// no image meets: it would tell of no copy, and the user's would be removed.
+#[test]
+fn a_remote_podman_removes_what_is_apvms_and_no_copy() {
+    test(|| async {
+        let mut images = pair("aaaaaaaaaaaa", OLD).to_vec();
+        images.push(image("<none>", OLD, "0f", 206, "q"));
+        images.push(format!("debug:1|copy|{OLD}|sha256:de|300|m|debug:1"));
+        images.push(format!("<none>|copy|{OLD}|sha256:df|300|m|"));
+        let setup = Setup::of(Kind::Podman, &images, &[]);
+        setup.fake.work_remotely();
+        let (went, kept) = setup.cleaned().await;
+        assert_eq!(went.len(), 3, "{went:?}");
+        assert_eq!(kept, []);
+        assert_eq!(setup.fake.images(), ["debug:1", "sha256:df"]);
     });
 }
 

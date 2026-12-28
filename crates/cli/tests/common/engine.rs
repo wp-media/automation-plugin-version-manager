@@ -72,6 +72,7 @@ pub fn engine_with_users_copies(sandbox: &Sandbox, name: &str) -> FakeEngine {
 /// Makes a fake Podman work with another machine: with the connection `build`.
 /// The environment has to name it, as the sandbox gives Podman an address.
 pub fn make_remote(podman: &FakeEngine) {
+    podman.work_remotely();
     let own = "echo 'apvm-remote true unix:///run/user/1000/podman/podman.sock'";
     podman.answer("info", own);
     let address = "ssh://qa:pw@build.example.test:22/run/user/1000/podman/podman.sock";

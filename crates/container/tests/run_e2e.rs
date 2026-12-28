@@ -356,6 +356,10 @@ async fn what_podmans_settings_add_is_told() {
         let mut added: Vec<&str> = added.map(apvm_container::shown::Shown::as_str).collect();
         added.sort_unstable();
         let wanted = ["/dev/leak", "/etc/leak", "/leak\\040folder", "/run/leak"];
+        // A remote Podman takes only `mounts` from the settings on this side
+        let which = ["version", "--format", "{{if .Server}}remote{{end}}"];
+        let is_remote = ask(&engine, &which).await.as_deref() == Ok("remote");
+        let wanted = &wanted[if is_remote { 3 } else { 0 }..];
         // One that Podman refuses would end the test before this
         assert_eq!(added, wanted);
         return container.finish().await;

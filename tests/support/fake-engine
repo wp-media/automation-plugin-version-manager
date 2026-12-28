@@ -15,6 +15,10 @@
 #                    `context`, `container`, `image` and `system`: `ps`,
 #                    `--version`, `image-inspect`
 #   answers/<call>.<k>  the same, for the k-th such call only
+#   remote           if there, a `podman` is a remote client, as every one on
+#                    macOS and Windows: an option that this does not have fails
+#                    before any answer, with its own words, and `image ls`
+#                    gets its filters as one before 5.0 passes them on
 #   forbidden        if there, or with FORBIDDEN=1 in the environment, every
 #                    call fails (status 97). It is still recorded: a test
 #                    that wants no call checks that `calls` is empty.
@@ -22,8 +26,12 @@
 # Without an answer: `--version`, `context inspect`, `ps` and `version` answer
 # as a healthy engine, `run` holds, everything else fails with status 125.
 #
+# `--remote` before the command is no part of <call>. Without `remote` there is no
+# Podman elsewhere, and it fails.
+#
 # For answers: `hold WORD` prints WORD and reads stdin to its end, as the first
-# process of apvm's containers does.
+# process of apvm's containers does. `only_label LABEL "$@"` tells whether no filter
+# of `image ls` asks for another label.
 
 set -eu
 
@@ -52,6 +60,39 @@ hold() {
 	: >"$CALL/ended"
 }
 
+only_label() {
+	label=$1
+	shift
+	for arg; do
+		case $arg in
+		"label=$label" | "label=$label="*) ;;
+		label=*) return 1 ;;
+		esac
+	done
+}
+
+# What a remote client does not have (`registry.IsRemote()` in 4.0 to 5.8), of the
+# commands apvm uses and before them. Stricter than a real one for `--pidfile`,
+# `--preserve-fd(s)` and `--decryption-key`: that takes them, but leaves them out of
+# its help (4.x has no `--preserve-fd`), so apvm must not count on them.
+refuse_local_options() {
+	for arg; do
+		case $arg in
+		--env-host | --env-host=* | --latest | --no-session | --signature-policy* | --cert-dir* | \
+			--module | --module=* | --root | --root=* | --runroot* | --runtime* | --imagestore* | \
+			--storage-driver* | --transient-store* | --cgroup-manager* | --conmon* | --tmpdir* | \
+			--hooks-dir* | --cdi-spec-dir* | --default-mounts-file* | --registries-conf* | \
+			--network-config-dir* | --network-cmd-path* | --volumepath* | --events-backend* | \
+			--pidfile | --pidfile=* | --preserve-fd | --preserve-fd=* | --preserve-fds | --preserve-fds=* | \
+			--decryption-key | --decryption-key=* | --syslog | --syslog=*)
+			echo "Error: unknown flag: ${arg%%=*}" >&2
+			echo "See 'podman $name --help'" >&2
+			exit 125
+			;;
+		esac
+	done
+}
+
 state=$0.d
 CALL=$state/calls/$(numbered "$state/calls")
 env >"$CALL/env"
@@ -63,11 +104,54 @@ if [ "${FORBIDDEN:-}" = 1 ] || [ -e "$state/forbidden" ]; then
 	fail "this test forbids calls of an engine: $*" 97
 fi
 
+client=local
+[ ! -e "$state/remote" ] || client=remote
+if [ "${1:-}" = --remote ]; then
+	case ${0##*/} in
+	podman) shift ;;
+	*) fail "unknown flag: --remote" 125 ;;
+	esac
+	[ "$client" = remote ] || fail 'Cannot connect to Podman: no such file or directory' 125
+fi
+
 name=${1:-}
 case $name in
 context | container | image | system) name=$name-${2:-} ;;
 esac
 number=$(numbered "$state/count/$name")
+
+[ "$client" = local ] || refuse_local_options "$@"
+
+# `ImageEngine.List` of a remote Podman before 5.0 cuts a filter at every `=`, so
+# `label=a=b` asks for the labels `a` and `b`, and keeps the last one of a key.
+if [ "$client $name" = 'remote image-ls' ]; then
+	left=$#
+	while [ "$left" -gt 0 ]; do
+		arg=$1
+		shift
+		left=$((left - 1))
+		if [ "$arg" != --filter ]; then
+			set -- "$@" "$arg"
+			continue
+		fi
+		filter=$1
+		shift
+		left=$((left - 1))
+		key=${filter%%=*}
+		at=0
+		for later; do
+			at=$((at + 1))
+			[ "$at" -le "$left" ] || break
+			case $later in "$key="*) continue 2 ;; esac
+		done
+		rest=${filter#"$key"}
+		while [ -n "$rest" ]; do
+			rest=${rest#=}
+			set -- "$@" --filter "$key=${rest%%=*}"
+			case $rest in *=*) rest="=${rest#*=}" ;; *) rest='' ;; esac
+		done
+	done
+fi
 
 for answer in "$state/answers/$name.$number" "$state/answers/$name"; do
 	if [ -e "$answer" ]; then
@@ -86,7 +170,12 @@ case $name in
 	;;
 context-inspect) echo 'apvm-context default unix:///var/run/docker.sock' ;;
 ps) ;;
-version) echo 'apvm-server Engine;containerd;runc;docker-init;' ;;
+version)
+	case "$*" in
+	*apvm-client*) echo "apvm-client $client" ;;
+	*) echo 'apvm-server Engine;containerd;runc;docker-init;' ;;
+	esac
+	;;
 run) hold ready ;;
 *) fail "no answer for: $*" 125 ;;
 esac

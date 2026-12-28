@@ -14,6 +14,7 @@
 //! somebody built `FROM` one of apvm's, and a pinned one that somebody pulled
 //! by its digest and gave no tag. Both go when no container uses them.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::time::timeout;
@@ -36,6 +37,11 @@ const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 /// How old an image without a name is when it is removed. One that is just
 /// being committed has none for a moment, and would be gone when it gets it.
 pub(crate) const YOUNG: Duration = Duration::from_secs(10 * 60);
+
+/// Whose an image without a name is: its id, and in brackets the value of the
+/// containers' label ([`held::LABEL`]). A making empties that in apvm's own
+/// images; a copy of a container has it as it was.
+const WHOSE: &str = r#"{{.ID}} [{{index .Config.Labels "dev.apvm.container"}}]"#;
 
 /// The tags of an image, one per line.
 const TAGS: &str = "{{range .RepoTags}}{{println .}}{{end}}";
@@ -119,7 +125,37 @@ pub(crate) struct Nameless {
     pub(crate) copies: Vec<String>,
 }
 
+impl Nameless {
+    /// Tells apvm's from the user's.
+    ///
+    /// # Arguments
+    ///
+    /// * `ids` - The ids of all
+    /// * `told` - The answer to [`WHOSE`]. One that it does not tell about is
+    ///   in neither list: what is not known is not removed
+    fn of(ids: Vec<String>, told: &str) -> Self {
+        // Podman's `inspect` leaves out the algorithm that its `ls` tells
+        let plain = |id: &str| id.trim_start_matches("sha256:").to_string();
+        let whose = |line: &str| {
+            let (id, value) = line.trim().split_once(' ')?;
+            Some((plain(id), value == "[]"))
+        };
+        let whose: HashMap<String, bool> = told.lines().filter_map(whose).collect();
+        let mut nameless = Self::default();
+        for id in ids {
+            match whose.get(&plain(&id)) {
+                Some(true) => nameless.ours.push(id),
+                Some(false) => nameless.copies.push(id),
+                None => {}
+            }
+        }
+        nameless
+    }
+}
+
 /// The images without a name that have apvm's label.
+///
+/// Not by a filter for the containers' label with its value: see [`list`].
 ///
 /// # Arguments
 ///
@@ -128,19 +164,18 @@ pub(crate) struct Nameless {
 ///
 /// # Errors
 ///
-/// What the engine said instead.
+/// What the engine said instead, also when an image went meanwhile.
 pub(crate) async fn nameless(engine: &Engine, age: Option<Duration>) -> Result<Nameless, Shown> {
     let start = ["image", "ls", "-q", "--no-trunc"];
     let all = list(engine, &start, age, &["--filter", "dangling=true"]).await?;
     if all.is_empty() {
         return Ok(Nameless::default());
     }
-    let copied = format!("label={}", held::LABEL);
-    let copied = ["--filter", "dangling=true", "--filter", &copied];
-    let copied = answer(engine, &[&start[..], &copied].concat()).await?;
-    let is_copy = |id: &String| copied.lines().any(|copy| copy.trim() == id);
-    let (copies, ours) = all.into_iter().partition(is_copy);
-    Ok(Nameless { ours, copies })
+    let ids = all.iter().map(String::as_str);
+    let ask = ["image", "inspect", "--format", WHOSE];
+    let ask: Vec<&str> = ask.into_iter().chain(ids).collect();
+    let told = answer(engine, &ask).await?;
+    Ok(Nameless::of(all, &told))
 }
 
 /// The names of apvm's images, and of all that somebody built `FROM` one:
@@ -159,6 +194,11 @@ pub(crate) async fn named(engine: &Engine, age: Option<Duration>) -> Result<Vec<
 }
 
 /// The lines of a list of images with apvm's label.
+///
+/// A filter for images must have no second `=`, and no key may come twice: a
+/// remote Podman before 5.0 asks for the labels `a` and `b` instead of `a=b`,
+/// and only for the last filter of a key, without an error. (`ps` and `volume
+/// ls` are not like that.)
 ///
 /// # Arguments
 ///
@@ -364,6 +404,22 @@ mod tests {
         ] {
             assert_eq!(has_tag(names), tagged, "{names:?}");
         }
+    }
+
+    #[test]
+    fn only_a_nameless_image_that_is_surely_apvms_is_apvms() {
+        // Docker's ids and Podman's
+        let ids = ["sha256:aa", "sha256:bb", "sha256:cc", "sha256:dd", "ee"];
+        let told = "a wrapper's line\nsha256:aa []\r\nbb [1]\ncc []\nee [<no value>]\n";
+        let found = Nameless::of(ids.map(String::from).into(), told);
+        assert_eq!(found.ours, ["sha256:aa", "sha256:cc"]);
+        assert_eq!(found.copies, ["sha256:bb", "ee"]);
+    }
+
+    #[test]
+    fn a_copy_is_told_by_the_label_of_the_containers() {
+        let (label, _) = held::LABEL.split_once('=').expect("a value");
+        assert!(WHOSE.contains(&format!("\"{label}\"")));
     }
 
     #[test]

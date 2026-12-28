@@ -3,11 +3,13 @@ shift 4
 for wanted; do
     row=$(awk -F'|' -v it="$wanted" '$1 == it || $4 == it { print; exit }' "$state/images")
     [ -n "$row" ] || { missing=$wanted; continue; }
-    IFS='|' read -r name _ _ id size layers tags <<ROW
+    IFS='|' read -r name label _ id size layers tags <<ROW
 $row
 ROW
     case $format in
         '{{range .RepoTags'*) echo "$tags" | tr , '\n' ;;
+        *dev.apvm.container*)
+            case $label in copy) echo "$id [1]" ;; *) echo "$id []" ;; esac ;;
         *)
             printf 'id %s\nsize %s\ncreated "2026-12-27T10:20:30.5Z"\n' "$id" "$size"
             case $name in *@sha256:*) echo "digest $name" ;; esac
