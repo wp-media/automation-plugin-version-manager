@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use apvm_container::image::Image;
-use apvm_container::run::{Container, Limits, Unlimited};
+use apvm_container::run::{Container, Ended, Limits, Unlimited};
 use apvm_container::shown::{Shown, output};
 use apvm_container::{Engine, Error as Failure, Kind, Php};
 use apvm_sites::ops::staging;
@@ -42,7 +42,7 @@ use super::php::{PhpVersion, lowest_php};
 use super::plugins::{Builder, ContainerArtifact};
 use super::progress::{BuildEvent, BuildPhase, BuildStep};
 use super::result::ProducedArtifact;
-use super::runner::{BuildRunner, capture, command_failed};
+use super::runner::{BuildRunner, Captured, OUTPUT_LIMIT, command_failed};
 use super::sources::pack;
 use crate::commands::container::ContainerOrigin;
 use crate::commands::deadline::{step, within};
@@ -365,23 +365,22 @@ impl InContainer<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Container`] when the container's end or its memory limit is to
-    /// blame, else [`Error::Build`] with the command's messages, escaped.
+    /// [`Error::Container`] when the container's end, its memory limit or the
+    /// connection to the engine is to blame, else [`Error::Build`] with the
+    /// command's messages, escaped.
     async fn run_step(&self, container: &mut Container, dir: &str, step: &BuildStep) -> Result<()> {
         tracing::debug!("Running in the container: {}", step.command);
-        let mut exec = container.exec(dir, &step.command);
-        let ran = within(
-            self.runner.step_limit,
-            Some(&step.label),
-            capture(&mut exec),
-        );
-        let ran = ran.await?;
-        if ran.output.success {
+        let exec = container.exec(dir, &step.command, OUTPUT_LIMIT);
+        let exec = async { Ok(exec.await?) };
+        let ran = within(self.runner.step_limit, Some(&step.label), exec).await?;
+        let ended = ran.ended;
+        if ended == Ended::Done {
             return Ok(());
         }
-        if let Some(error) = container.failure(&step.label, ran.output.exit_code).await {
+        if let Some(error) = container.failure(&step.label, ended).await {
             return Err(self.refused(error));
         }
+        let ran = Captured::from(ran);
         // First the credentials: escaped, they would not be found
         let said = output(&self.runner.stderr_of(&ran));
         Err(command_failed(&step.command, &ran.output, &said))

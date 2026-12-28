@@ -16,12 +16,15 @@ for entry in /dev/* /dev/.[!.]* /dev/..?*; do
   find \"$entry\" '(' -type b -o -type c ')' -print 2>/dev/null || echo \"$entry\"
 done";
 
-/// Every container's queues. Their file system cannot hold a device or a
-/// folder, so it is all the same whether it can be looked into.
+/// Where a container's queues are, unless an option of ours covers them. Their
+/// file system cannot hold a device or a folder, so it is all the same whether it
+/// can be looked into.
 const QUEUES: &str = "/dev/mqueue";
 
 /// Where Podman itself, or an option of ours, mounts a new, empty file system
-/// kept in memory.
+/// kept in memory. A folder of this machine that is in memory too would look the
+/// same: for every place that a setting can have, an option of ours goes first
+/// (`isolation`).
 const EMPTY: [&str; 8] = [
     "/dev",
     "/dev/shm",
@@ -250,7 +253,15 @@ mod tests {
         assert_eq!(mount(empty, "/proc/acpi"), Vec::<String>::new());
         assert_eq!(mount(empty, "/sys/firmware"), Vec::<String>::new());
         assert_eq!(mount(empty, "/mnt"), ["/mnt"]);
-        assert_eq!(mount("/home/qa", "/proc/acpi"), ["/proc/acpi"]);
+        // Only that very folder: nothing below it, nothing of a like name
+        for root in [
+            "/home/qa",
+            "/home/qa/empty",
+            "/home/qa/.empty-directory",
+            "/tmp/podman-run-1000/crun/.empty-directory/x",
+        ] {
+            assert_eq!(mount(root, "/proc/acpi"), ["/proc/acpi"], "{root}");
+        }
     }
 
     /// The script itself, with a folder of this machine in the place of `/dev`:

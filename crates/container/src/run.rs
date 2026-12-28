@@ -25,8 +25,11 @@
 //!   are bounded and checked here, on this side.
 //! - No value is put into a shell's text; all are arguments of their own.
 //!
+//! Nor is the engine's word taken for the end of a command: `run/ended.rs`.
+//!
 //! The network is open.
 
+mod ended;
 mod mounts;
 mod unlimited;
 mod volumes;
@@ -44,6 +47,9 @@ use crate::held::{self, Exit, Held, LABEL};
 use crate::image::calls::answer;
 use crate::shown::Shown;
 
+use self::ended::{Proof, answered, copied, wrapped};
+
+pub use self::ended::{Ended, Ran};
 pub use self::unlimited::Unlimited;
 
 /// Process 1: holds the container until apvm lets go, time is up or the disk
@@ -95,16 +101,12 @@ const WITHOUT_NAMESPACES: [&str; 3] = [
 /// The programs of the image, as `--unsetenv-all` drops the image's own.
 const IMAGE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Makes the `HOME` and `TMPDIR` of the steps, unpacks the sources, and says
-/// [`UNPACKED`]. The pause: also a small tar is still at work when the engine's
-/// program has passed on the end of its stdin.
+/// Makes the `HOME` and `TMPDIR` of the steps and unpacks the sources. The
+/// pause: also a small tar is still at work when the engine's program has passed
+/// on the end of its stdin, so a relay that then ends the connection
+/// ([`CUT_OFF`]) is noticed before the first step.
 const UNPACK: &str = "umask 022; mkdir -p /work/home /work/tmp && tar -xf - -C /work \
-                      && sleep 0.1 && echo unpacked";
-
-/// What [`UNPACK`] prints at its end. Without it, whatever the exit status
-/// says, the connection to the engine ended first ([`CUT_OFF`]): the steps
-/// would be cut off too, and would count as done.
-const UNPACKED: &str = "unpacked";
+                      && sleep 0.1";
 
 /// When process 1 ends a container that apvm did not end itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,15 +415,17 @@ impl Container {
     /// could reach.
     async fn look_around(&self) -> Result<(Vec<Shown>, Unlimited)> {
         let script = [mounts::REPORT, unlimited::REPORT, "\nexit 0"].concat();
-        let mut report = self.command(&[], &["sh", "-c", &script]);
+        let mut report = self.command(&[], &["sh", "-c", &script], Proof::Word);
         let report = apvm_process::output_tail(&mut report, REPORT_KEPT);
         let said = match timeout(READY_LIMIT, report).await {
-            Ok(Ok(tail)) => {
+            Ok(Ok(mut tail)) => {
+                let ended = answered(&mut tail.output);
                 let report = String::from_utf8_lossy(&tail.output.stdout);
                 match mounts::added(&report) {
-                    Some(added) if tail.output.status.success() && !tail.stdout_cut => {
+                    Some(added) if ended == Ended::Done && !tail.stdout_cut => {
                         return Ok((added, Unlimited::seen(&report)));
                     }
+                    _ if ended == Ended::CutOff => CUT_OFF.to_string(),
                     _ => message(&tail.output).to_string(),
                 }
             }
@@ -435,32 +439,41 @@ impl Container {
     }
 
     /// A command in the container, as the steps' user and with less than the
-    /// engine allows. The one way to run anything in there.
+    /// engine allows. The one way to run anything in there. Its exit status is
+    /// for [`Ended`], [`answered`] and [`copied`] only.
     ///
     /// # Arguments
     ///
     /// * `options` - More options of the engine's `exec`
     /// * `command` - The program and its arguments
-    fn command(&self, options: &[&str], command: &[&str]) -> Command {
+    /// * `proof` - What shows that its output came whole
+    fn command(&self, options: &[&str], command: &[&str], proof: Proof) -> Command {
         let options = [&AS_BUILD_USER, options].concat();
-        let command = [&WITHOUT_NAMESPACES, command].concat();
+        let wrapped = wrapped(command, proof);
+        let command: Vec<&str> = WITHOUT_NAMESPACES
+            .into_iter()
+            .chain(wrapped.iter().map(String::as_str))
+            .collect();
         self.held.exec(&options, &command)
     }
 
-    /// A step's command, to be run with a function of `apvm-process`: its exit
-    /// status, stdout and stderr are the command's own. After a failure ask
+    /// Runs a step's command. When it is not [`Ended::Done`], ask
     /// [`Self::failure`] first.
     ///
     /// It runs as the user 1000, with `HOME`, `TMPDIR` and `CI` set and
-    /// nothing of apvm's environment. Stopping it does not stop the command:
+    /// nothing of apvm's environment. Dropping this does not stop the command:
     /// that ends with the container, which must not be used any more then.
     ///
     /// # Arguments
     ///
     /// * `dir` - The folder it runs in
     /// * `command` - The command, a piece of shell script
-    #[must_use]
-    pub fn exec(&self, dir: &str, command: &str) -> Command {
+    /// * `most` - How many bytes are kept of the end of stdout, and of stderr
+    ///
+    /// # Errors
+    ///
+    /// As [`apvm_process::output_tail`]: the engine's program could not be run.
+    pub async fn exec(&self, dir: &str, command: &str, most: usize) -> io::Result<Ran> {
         // The folder may be a link by now, made by an earlier step. `cd` as
         // that user follows it within the container; the engine's `-w`, with
         // more rights, has followed one out of it (CVE-2024-21626)
@@ -473,7 +486,11 @@ impl Container {
             "-e",
             "CI=1",
         ];
-        self.command(&environment, &["sh", "-c", &script, "sh", dir])
+        let step = ["sh", "-c", &script, "sh", dir];
+        let mut step = self.command(&environment, &step, Proof::None);
+        apvm_process::output_tail(&mut step, most)
+            .await
+            .map(Ran::of)
     }
 
     /// Unpacks the sources in `/work` and makes the folders of the steps. Call
@@ -489,19 +506,18 @@ impl Container {
     /// As [`Self::failure`], or [`Error::Start`] when the tar cannot be read
     /// or unpacked.
     pub async fn put(&mut self, tar: File) -> Result<()> {
-        let mut unpack = self.command(&["-i"], &["sh", "-c", UNPACK]);
-        let (code, said) = match apvm_process::feed(&mut unpack, tar).await {
-            Ok(done) if done.status.success() => {
-                if String::from_utf8_lossy(&done.stdout).trim() == UNPACKED {
-                    return Ok(());
-                }
-                (None, Shown::text(CUT_OFF))
-            }
-            Ok(done) => (done.status.code(), message(&done)),
-            Err(error) => (None, Shown::text(&error.to_string())),
+        let mut unpack = self.command(&["-i"], &["sh", "-c", UNPACK], Proof::Word);
+        let (ended, said) = match apvm_process::feed(&mut unpack, tar).await {
+            Ok(mut done) => match answered(&mut done) {
+                Ended::Done => return Ok(()),
+                // Told with the words of this error
+                Ended::CutOff => (Ended::Failed(None), Shown::text(CUT_OFF)),
+                ended => (ended, message(&done)),
+            },
+            Err(error) => (Ended::Failed(None), Shown::text(&error.to_string())),
         };
-        let ended = self.failure("copying the sources in", code).await;
-        Err(ended.unwrap_or_else(|| Error::Start {
+        let reason = self.failure("copying the sources in", ended).await;
+        Err(reason.unwrap_or_else(|| Error::Start {
             engine: self.engine,
             detail: Shown::text(&format!("the sources could not be copied in: {said}")),
         }))
@@ -536,21 +552,22 @@ impl Container {
             glob,
             "-print0",
         ];
-        let mut find = self.command(&[], &wanted);
+        let mut find = self.command(&[], &wanted, Proof::Word);
         let found = apvm_process::output_tail(&mut find, LIST_KEPT);
-        let (code, why) = match timeout(FIND_LIMIT, found).await {
-            Ok(Ok(found)) if found.output.status.success() => {
-                return the_only_one(&found.output.stdout, dir, glob).map_err(|why| self.bad(&why));
-            }
-            Ok(Ok(found)) => (
-                found.output.status.code(),
-                message(&found.output).to_string(),
-            ),
-            Ok(Err(error)) => (None, error.to_string()),
-            Err(_) => (None, too_slow("looking for it", FIND_LIMIT)),
+        let unknown = Ended::Failed(None);
+        let (ended, why) = match timeout(FIND_LIMIT, found).await {
+            Ok(Ok(mut found)) => match answered(&mut found.output) {
+                Ended::Done => {
+                    let name = the_only_one(&found.output.stdout, dir, glob);
+                    return name.map_err(|why| self.bad(&why));
+                }
+                ended => (ended, message(&found.output).to_string()),
+            },
+            Ok(Err(error)) => (unknown, error.to_string()),
+            Err(_) => (unknown, too_slow("looking for it", FIND_LIMIT)),
         };
-        let ended = self.failure("looking for the zip", code).await;
-        Err(ended.unwrap_or_else(|| self.bad(&why)))
+        let reason = self.failure("looking for the zip", ended).await;
+        Err(reason.unwrap_or_else(|| self.bad(&why)))
     }
 
     /// Copies a file out. Whatever is there under that name by now, a link, a
@@ -572,23 +589,23 @@ impl Container {
     /// be read, takes more than 10 minutes, or `to` cannot be written. `to`
     /// then holds a part of it at most.
     pub async fn get(&mut self, path: &str, to: File, most: u64) -> Result<u64> {
-        let mut cat = self.command(&[], &["cat", path]);
-        let copied = timeout(GET_LIMIT, apvm_process::save(&mut cat, to, most)).await;
-        let (code, why) = match copied {
-            Ok(Ok(saved)) if saved.status.success() => return Ok(saved.size),
-            Ok(Ok(saved)) => {
-                let said = String::from_utf8_lossy(&saved.stderr).into_owned();
-                (saved.status.code(), said)
-            }
+        let mut cat = self.command(&[], &["cat", path], Proof::Size);
+        let saved = timeout(GET_LIMIT, apvm_process::save(&mut cat, to, most)).await;
+        let unknown = Ended::Failed(None);
+        let (ended, why) = match saved {
+            Ok(Ok(mut saved)) => match copied(&mut saved) {
+                Ended::Done => return Ok(saved.size),
+                ended => (ended, String::from_utf8_lossy(&saved.stderr).into_owned()),
+            },
             Ok(Err(error)) if is_over_limit(&error) => {
                 let most = most >> 20;
                 return Err(self.bad(&format!("{path} is larger than {most} MiB")));
             }
-            Ok(Err(error)) => (None, error.to_string()),
-            Err(_) => (None, too_slow("copying it", GET_LIMIT)),
+            Ok(Err(error)) => (unknown, error.to_string()),
+            Err(_) => (unknown, too_slow("copying it", GET_LIMIT)),
         };
-        let ended = self.failure("copying the zip out", code).await;
-        Err(ended.unwrap_or_else(|| self.bad(&format!("{path}: {}", why.trim()))))
+        let reason = self.failure("copying the zip out", ended).await;
+        Err(reason.unwrap_or_else(|| self.bad(&format!("{path}: {}", why.trim()))))
     }
 
     /// Whether the container ended by itself, and why. Waits up to 3 s for it:
@@ -609,27 +626,29 @@ impl Container {
     }
 
     /// Why a step failed, if it was not the step's own doing: to be asked
-    /// after every failure, before the step's messages are blamed. As
-    /// [`Self::ended`], it takes up to 3 s.
+    /// after every one that is not [`Ended::Done`], before the step's messages
+    /// are blamed. As [`Self::ended`], it takes up to 3 s.
     ///
     /// # Arguments
     ///
     /// * `step` - The step's name
-    /// * `code` - Its exit status; `None` if there is none
+    /// * `ended` - How it ended
     ///
     /// # Returns
     ///
     /// [`Error::DiskFull`] or [`Error::Died`] when the container ended;
     /// [`Error::Died`] too when the step was killed (exit status 137), as for
-    /// too much memory. `None`: the step failed by itself.
-    pub async fn failure(&mut self, step: &str, code: Option<i32>) -> Option<Error> {
+    /// too much memory; [`Error::CutOff`]. `None`: the step failed by itself.
+    pub async fn failure(&mut self, step: &str, ended: Ended) -> Option<Error> {
         /// 128 and the number of `SIGKILL`.
         const KILLED: i32 = 137;
         let engine = self.engine;
+        let limited = !self.unlimited.memory;
         let died = |killed| Error::Died {
             engine,
             step: Shown::line(step),
             killed,
+            limited,
         };
         match self.ended().await {
             Some(End::DiskFull) => Some(Error::DiskFull {
@@ -637,7 +656,14 @@ impl Container {
                 before: None,
             }),
             Some(End::Deadline | End::Other(_)) => Some(died(false)),
-            None => (code == Some(KILLED)).then(|| died(true)),
+            None => match ended {
+                Ended::Failed(Some(KILLED)) => Some(died(true)),
+                Ended::CutOff => Some(Error::CutOff {
+                    engine,
+                    step: Shown::line(step),
+                }),
+                Ended::Done | Ended::Failed(_) => None,
+            },
         }
     }
 
@@ -672,7 +698,11 @@ const CGROUPNS: &str = "--cgroupns=private";
 /// `netns`, `ipcns`, `pidns`, `utsns`, `cgroupns`, `cgroups` (`disabled` there
 /// drops every limit), `env_host`, `env`. `--no-hosts` keeps the names in this
 /// machine's `/etc/hosts` out, and the empty `/run/secrets` what distributions
-/// mount there with `mounts.conf`, such as Red Hat's subscription. For what no
+/// mount there with `mounts.conf`, such as Red Hat's subscription. The other
+/// mounts are where Podman has empty ones of its own: a folder of this machine
+/// that is in memory too, as its `/dev/shm`, looks the same there. With an
+/// option of ours Podman ignores `volumes` for that place, and refuses to start
+/// with `mounts` ("duplicate mount destination"). For what no
 /// option undoes: [`Container::added_mounts`]. Needs Podman 4, and Podman's own
 /// program: [`Engine::find`] refuses everything else.
 ///
@@ -708,6 +738,14 @@ const fn isolation(kind: Kind) -> &'static [&'static str] {
             "--no-hosts",
             "--tmpfs",
             "/run/secrets:ro,size=4k",
+            "--tmpfs",
+            "/dev/shm:noexec,size=64m,mode=1777",
+            "--tmpfs",
+            "/dev/mqueue:ro,size=4k",
+            "--tmpfs",
+            "/run:mode=755",
+            "--tmpfs",
+            "/var/tmp:mode=1777",
         ],
     }
 }

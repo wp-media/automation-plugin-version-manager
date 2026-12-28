@@ -5,7 +5,7 @@
 //! None of them sends anybody from a container to building untrusted code on
 //! the system: where that is the way out, the text tells what it means.
 
-use crate::{Kind, Php, shown::Shown};
+use crate::{Kind, Php, engine::CUT_OFF, shown::Shown};
 
 /// The result of this crate's functions.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -132,7 +132,7 @@ pub enum Error {
 
     /// The container, or a step in it, was ended by something else than the
     /// build.
-    #[error("{}", died(step, *killed))]
+    #[error("{}", died(step, *killed, *limited))]
     Died {
         /// The engine.
         engine: Kind,
@@ -141,6 +141,19 @@ pub enum Error {
         /// Whether only the step was killed (exit status 137), and not the
         /// container.
         killed: bool,
+        /// Whether its memory had apvm's limit
+        /// ([`Unlimited`](crate::run::Unlimited)).
+        limited: bool,
+    },
+
+    /// The connection to the engine ended before a step did: nobody knows what
+    /// became of it, and nothing of the build is used.
+    #[error("'{step}' was cut off: {CUT_OFF}")]
+    CutOff {
+        /// The engine.
+        engine: Kind,
+        /// The step's name.
+        step: Shown,
     },
 
     /// The plugin needs a newer PHP than any image has.
@@ -205,6 +218,7 @@ impl Error {
             Self::HostMounts { .. } => "hostMounts",
             Self::DiskFull { .. } => "diskFull",
             Self::Died { .. } => "died",
+            Self::CutOff { .. } => "cutOff",
             Self::PhpUnknown { .. } => "phpUnknown",
             Self::BadResult { .. } => "badResult",
             Self::NotSupported { .. } => "notSupported",
@@ -241,6 +255,7 @@ impl Error {
             | Self::HostMounts { engine, .. }
             | Self::DiskFull { engine, .. }
             | Self::Died { engine, .. }
+            | Self::CutOff { engine, .. }
             | Self::BadResult { engine, .. } => Some(*engine),
             Self::InsideContainer
             | Self::UnknownEngine
@@ -423,15 +438,17 @@ fn disk_full(engine: Kind, before: Option<&Space>) -> String {
 ///
 /// * `step` - The step's name
 /// * `killed` - Whether only the step was killed
-fn died(step: &Shown, killed: bool) -> String {
-    if killed {
-        format!(
-            "'{step}' was killed, most likely for memory \
-             (limit 4 GiB, or less in the engine's virtual machine)"
-        )
-    } else {
-        format!("the container ended during '{step}'")
+/// * `limited` - Whether its memory had apvm's limit
+fn died(step: &Shown, killed: bool, limited: bool) -> String {
+    if !killed {
+        return format!("the container ended during '{step}'");
     }
+    let memory = if limited {
+        "limit 4 GiB, or less in the engine's virtual machine"
+    } else {
+        "the engine cannot limit it here, so its machine had none left"
+    };
+    format!("'{step}' was killed, most likely for memory ({memory})")
 }
 
 /// 10⁶ bytes.
@@ -656,16 +673,28 @@ mod tests {
                 "the build was stopped: less than 1 GiB is free on the engine's disk".into(),
             ),
             (
-                Error::Died { engine: docker, step: Shown::line("npm\u{7} ci"), killed: false },
+                Error::Died { engine: docker, step: Shown::line("npm\u{7} ci"), killed: false, limited: true },
                 "died",
                 Some(docker),
                 "the container ended during 'npm\\u{7} ci'".into(),
             ),
             (
-                Error::Died { engine: docker, step: Shown::line("npm ci"), killed: true },
+                Error::Died { engine: docker, step: Shown::line("npm ci"), killed: true, limited: true },
                 "died",
                 Some(docker),
                 "'npm ci' was killed, most likely for memory (limit 4 GiB, or less in the engine's virtual machine)".into(),
+            ),
+            (
+                Error::Died { engine: podman, step: Shown::line("npm ci"), killed: true, limited: false },
+                "died",
+                Some(podman),
+                "'npm ci' was killed, most likely for memory (the engine cannot limit it here, so its machine had none left)".into(),
+            ),
+            (
+                Error::CutOff { engine: docker, step: Shown::line("npm\u{7} ci") },
+                "cutOff",
+                Some(docker),
+                "'npm\\u{7} ci' was cut off: the connection to the engine ended before the command did. A relay or proxy in between does that, such as the one of Windows from 127.0.0.1 to WSL 2: connect without it (an ssh:// address), or run apvm where the engine runs".into(),
             ),
             (
                 Error::PhpUnknown { plugin: Shown::line("wp-rocket"), needs: (8, 6) },

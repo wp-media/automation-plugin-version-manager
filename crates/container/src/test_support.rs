@@ -223,11 +223,11 @@ const BUILDS: [(&str, &str); 6] = [
                 if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; else echo PATH=/bin; fi
                 echo 'apvm: done' >&2
                 exit 0 ;;
-            *mountinfo*) cat "$state/mounts"; exit 0 ;;
+            *mountinfo*) cat "$state/mounts"; printf 'apvm: done'; exit 113 ;;
         esac
         work=$state/work
         here() { printf '%s' "$1" | sed "s#/work#$work#g"; }
-        until [ "$1" = sh ] || [ "$1" = find ] || [ "$1" = cat ]; do
+        until [ "$1" = sh ]; do
             if [ "$1" = -e ]; then export "$(here "$2")"; shift; fi
             shift
         done
@@ -238,11 +238,14 @@ const BUILDS: [(&str, &str); 6] = [
             left=$((left - 1))
         done
         cd /
-        if [ "$1" = find ]; then
-            "$@" | tr '\000' '\n' | sed "s#$work#/work#" | tr '\n' '\000'
-        else
-            exec "$@"
-        fi"##,
+        case "$*" in *" sh find "*)
+            code=0
+            "$@" >"$CALL/found" || code=$?
+            found=$(tr '\000' '\n' <"$CALL/found" | sed "s#$work#/work#")
+            printf '%s' "$found" | tr '\n' '\000'
+            exit "$code" ;;
+        esac
+        exec "$@""##,
     ),
 ];
 

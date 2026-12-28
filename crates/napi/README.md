@@ -246,7 +246,7 @@ Errors have `err.reason` and `err.engine` (`'docker'`, `'podman'`, or `null` whe
 | `err.code` | `err.reason` |
 |---|---|
 | `ContainerUnavailable` | `insideContainer`; `noEngine` (none installed, or not the chosen one); `notRunning` (it does not answer); `noPermission` (this user may not use Docker); `notDocker` (`docker` works with another engine); `tooOld` (Podman before 4.0) |
-| `ContainerFailed` | `notSupported` (the plugin has no container build); `phpUnknown` (it needs a newer PHP than this version has); `image` (it could not be made: download limit, network, …); `start`; `hostMounts` (above); `diskFull`; `died` (the container ended, or a step was killed, most likely for memory); `badResult` (no usable zip) |
+| `ContainerFailed` | `notSupported` (the plugin has no container build); `phpUnknown` (it needs a newer PHP than this version has); `image` (it could not be made: download limit, network, …); `start`; `hostMounts` (above); `diskFull`; `died` (the container ended, or a step was killed, most likely for memory); `cutOff` (a relay or proxy ended the connection to the engine before a step ended; nothing is delivered or cached); `badResult` (no usable zip) |
 
 #### What apvm keeps in the engine
 
