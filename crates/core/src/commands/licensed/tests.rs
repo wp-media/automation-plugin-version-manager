@@ -39,6 +39,7 @@ fn output(dir: &Path, names: &[&str]) -> BuildOutput {
         local: None,
         from_repo: None,
         license: None,
+        container: None,
     }
 }
 

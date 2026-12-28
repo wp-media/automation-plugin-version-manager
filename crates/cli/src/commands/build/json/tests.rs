@@ -75,6 +75,7 @@ fn output() -> BuildOutput {
         local: None,
         from_repo: None,
         license: None,
+        container: None,
     }
 }
 

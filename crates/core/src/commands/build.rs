@@ -14,6 +14,7 @@ use crate::commands::cache::{
 };
 use crate::commands::checked_out::{self, CheckedOut, Delivery, Place, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
+use crate::commands::container::{self, ContainerOrigin, ContainerRequest};
 use crate::commands::deadline::{BuildLimits, step, within};
 use crate::commands::from_repo;
 use crate::commands::licensed::{self, HoldSuccess, Stage};
@@ -98,6 +99,12 @@ pub struct BuildRequest {
     /// (10 s at most), never for artifacts of the cache or a release. Default
     /// `false`: nothing is asked or told.
     pub check_php: bool,
+    /// Run the build commands in a container instead of on this system, or
+    /// fail: never on the system instead. An engine is only asked once there
+    /// is something to build, not for artifacts of the cache or a release.
+    /// The cache keeps such builds apart: neither kind is ever served for the
+    /// other. Default `None`: on this system.
+    pub container: Option<ContainerRequest>,
 }
 
 impl BuildRequest {
@@ -122,6 +129,7 @@ impl BuildRequest {
             limits: BuildLimits::default(),
             license: None,
             check_php: false,
+            container: None,
         }
     }
 
@@ -193,6 +201,14 @@ impl BuildRequest {
         self
     }
 
+    /// Build in a container (`None`: on this system). See
+    /// [`container`](Self::container).
+    #[must_use]
+    pub fn container(mut self, container: Option<ContainerRequest>) -> Self {
+        self.container = container;
+        self
+    }
+
     /// Borrow the variants as `&str` slices for the builder API.
     pub(super) fn variant_refs(&self) -> Vec<&str> {
         self.variants.iter().map(String::as_str).collect()
@@ -248,6 +264,9 @@ pub struct WarmRequest {
     /// Tell when the system's PHP is not the lowest one the plugin supports
     /// (as [`BuildRequest::check_php`]). Default `false`.
     pub check_php: bool,
+    /// Build in a container (as [`BuildRequest::container`]), and warm the
+    /// cache for such builds only. Default `None`.
+    pub container: Option<ContainerRequest>,
 }
 
 impl WarmRequest {
@@ -262,6 +281,7 @@ impl WarmRequest {
             fork_approval: ForkApproval::Deny,
             limits: BuildLimits::default(),
             check_php: false,
+            container: None,
         }
     }
 
@@ -304,6 +324,14 @@ impl WarmRequest {
         self
     }
 
+    /// Build in a container (`None`: on this system). See
+    /// [`container`](Self::container).
+    #[must_use]
+    pub fn container(mut self, container: Option<ContainerRequest>) -> Self {
+        self.container = container;
+        self
+    }
+
     /// Lower a [`WarmRequest`] onto the [`BuildRequest`] the pipeline runs.
     ///
     /// The fields `WarmRequest` deliberately omits are filled with the only
@@ -317,7 +345,7 @@ impl WarmRequest {
     ///
     /// `fork_approval` carries over unchanged, though an untrusted fork PR
     /// warm is refused before the gate (such builds are never cached);
-    /// `limits` and `check_php` carry over too.
+    /// `limits`, `check_php` and `container` carry over too.
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -333,6 +361,7 @@ impl WarmRequest {
             // Nothing is delivered that could carry one.
             license: None,
             check_php: self.check_php,
+            container: self.container,
         }
     }
 }
@@ -394,6 +423,11 @@ pub struct BuildOutput {
     /// ([`BuildRequest::license`]); `None` without one. When set, the zip
     /// holds the license's key.
     pub license: Option<String>,
+    /// Set for a build in a container ([`BuildRequest::container`]), also when
+    /// the cache served it: with what is known of the container. `None` for a
+    /// build on the system and for a release's assets, which nobody built
+    /// here.
+    pub container: Option<ContainerOrigin>,
 }
 
 impl BuildOutput {
@@ -449,6 +483,10 @@ impl BuildOutput {
     ///
     /// * `project` - Project name (must match what was passed to `build()`)
     ///
+    /// The version of a build in a container ends with `+apvm-container`
+    /// there, as in apvm's own cache, so that it is never taken for a build on
+    /// a system.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -461,11 +499,16 @@ impl BuildOutput {
     pub fn to_build_metadata(&self, project: &str) -> BuildMetadata {
         BuildMetadata::new(
             project.to_string(),
-            self.result.version.clone(),
+            self.stored_version(),
             self.resolved_ref.to_build_source(),
             self.commit.clone(),
             self.branch.clone(),
         )
+    }
+
+    /// The version a store has for it ([`stored_version`]).
+    fn stored_version(&self) -> String {
+        stored_version(&self.result.version, self.container.is_some())
     }
 
     /// Convert artifacts to storage format.
@@ -527,7 +570,7 @@ impl BuildOutput {
         store: &apvm_storage::ArtifactStore,
         project: &str,
     ) -> apvm_storage::Result<bool> {
-        let existing = store.find_by_commit(project, &self.result.version, &self.commit_short)?;
+        let existing = store.find_by_commit(project, &self.stored_version(), &self.commit_short)?;
         Ok(existing.is_some())
     }
 
@@ -563,7 +606,7 @@ impl BuildOutput {
         project: &str,
     ) -> apvm_storage::Result<Vec<Option<String>>> {
         let existing =
-            store.get_existing_variants(project, &self.result.version, &self.commit_short)?;
+            store.get_existing_variants(project, &self.stored_version(), &self.commit_short)?;
 
         let missing: Vec<Option<String>> = self
             .result
@@ -602,7 +645,7 @@ impl BuildOutput {
         project: &str,
     ) -> apvm_storage::Result<Vec<SourceArtifact>> {
         let existing =
-            store.get_existing_variants(project, &self.result.version, &self.commit_short)?;
+            store.get_existing_variants(project, &self.stored_version(), &self.commit_short)?;
 
         let filtered: Vec<SourceArtifact> = self
             .storable_artifacts()
@@ -658,7 +701,7 @@ fn version_from_tag(tag: &str) -> String {
 ///
 /// - [`char::is_ascii_digit`](https://doc.rust-lang.org/std/primitive.char.html#method.is_ascii_digit)
 ///   (stable since Rust 1.24).
-fn looks_like_version_tag(input: &str) -> bool {
+pub(super) fn looks_like_version_tag(input: &str) -> bool {
     let version_part = input
         .strip_prefix('v')
         .or_else(|| input.strip_prefix('V'))
@@ -699,7 +742,8 @@ fn is_release_keyword(value: &str) -> bool {
 }
 
 /// Whether `version` is safe to interpolate into a build command and to persist
-/// as an artifact-store version: non-empty, ≤ 64 chars, `[A-Za-z0-9._+-]`.
+/// as an artifact-store version: non-empty, ≤ 64 chars, `[A-Za-z0-9._+-]`, and
+/// without `+apvm-`, which marks apvm's own entries there.
 ///
 /// Build steps execute through a shell (`sh -c` / `cmd /C`) and builders splice
 /// the resolved version straight into those strings — e.g. BackWPup's
@@ -715,6 +759,11 @@ fn is_release_keyword(value: &str) -> bool {
 /// `v5.1.0` keep working; being an allowlist, anything unforeseen is refused
 /// rather than passed through.
 pub fn is_safe_version(version: &str) -> bool {
+    has_safe_form(version) && !is_reserved(version)
+}
+
+/// The part of [`is_safe_version`] that [`SAFE_VERSION_CHARS`] tells.
+fn has_safe_form(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
         && version
@@ -722,8 +771,55 @@ pub fn is_safe_version(version: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
-/// What [`is_safe_version`] accepts, for messages (front ends that check a
-/// version before a build: `apvm wp install --ver`, napi's `installBuild`).
+/// Why [`is_safe_version`] refuses a version, for messages: how a sentence that
+/// starts with the version ends (`must use …`, `is reserved: …`). `None` for
+/// one it accepts.
+///
+/// # Arguments
+///
+/// * `version` - The version
+pub fn version_defect(version: &str) -> Option<String> {
+    if !has_safe_form(version) {
+        return Some(format!("must use {SAFE_VERSION_CHARS}"));
+    }
+    is_reserved(version)
+        .then(|| format!("is reserved: '{RESERVED}' marks what apvm itself keeps in its cache"))
+}
+
+/// What is in a stored version only when apvm put it there.
+const RESERVED: &str = "+apvm-";
+
+/// The end of the stored version of a build in a container.
+const CONTAINER_MARK: &str = "+apvm-container";
+
+/// Whether `version` holds [`RESERVED`], in upper or lower case: on macOS and
+/// Windows both name the same folder of the cache.
+fn is_reserved(version: &str) -> bool {
+    version.to_ascii_lowercase().contains(RESERVED)
+}
+
+/// The version under which the cache holds a build: with a mark if it was made
+/// in a container. So neither kind of build is ever served, reused or waited
+/// for in place of the other, and entries on the system are what they always
+/// were.
+///
+/// # Arguments
+///
+/// * `version` - The version built
+/// * `container` - Whether it is built in a container
+fn stored_version(version: &str, container: bool) -> String {
+    let mark = if container { CONTAINER_MARK } else { "" };
+    format!("{version}{mark}")
+}
+
+/// The version built, from its [`stored_version`].
+fn shown_version(stored: &str) -> &str {
+    stored.strip_suffix(CONTAINER_MARK).unwrap_or(stored)
+}
+
+/// What a version may consist of, for messages. Front ends that check one
+/// before a build (`apvm wp install --ver`, napi's `installBuild`) ask
+/// [`version_defect`], which knows what is reserved too.
 pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max 64 characters)";
 
 /// Reject `version` unless [`is_safe_version`] accepts it.
@@ -733,10 +829,16 @@ pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max
 /// is cut to [`apvm_sites::MAX_PRINTED_CHARS`] characters (`…` marks a cut),
 /// then rendered with [`str::escape_debug`].
 pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
-    if is_safe_version(version) {
+    let Some(defect) = version_defect(version) else {
         return Ok(());
-    }
+    };
     let (kept, cut) = apvm_sites::clipped(version);
+    if has_safe_form(version) {
+        return Err(Error::Build(format!(
+            "Version '{}{cut}' for project '{project}' {defect}. Use another version.",
+            kept.escape_debug()
+        )));
+    }
     Err(Error::Build(format!(
         "Version '{}{cut}' for project '{project}' contains unsupported characters. \
          Use {SAFE_VERSION_CHARS}.",
@@ -875,7 +977,7 @@ fn output_of_hit(hit: FastPathHit, request: &BuildRequest, resolved: &ResolvedRe
     let result = BuildResult::new(
         hit.artifacts,
         request.output_dir.clone(),
-        hit.version,
+        shown_version(&hit.version).to_string(),
         variants_built,
     );
     BuildOutput {
@@ -890,7 +992,17 @@ fn output_of_hit(hit: FastPathHit, request: &BuildRequest, resolved: &ResolvedRe
         // Another repository has no key (`BuildCommand::readable_commit`).
         from_repo: None,
         license: None,
+        container: unknown_container(request),
     }
+}
+
+/// What is known of the container of artifacts that the cache served for
+/// `request`: that there was one, if it asks for one.
+fn unknown_container(request: &BuildRequest) -> Option<ContainerOrigin> {
+    request
+        .container
+        .as_ref()
+        .map(|_| ContainerOrigin::default())
 }
 
 /// Distinct variant ids present among `artifacts`, in first-seen order.
@@ -1076,6 +1188,10 @@ pub struct BuildCommand<'a> {
     /// [`download_asset_owned`], whose URL is GitHub's own.
     #[cfg(test)]
     asset_download: Option<AssetDownload>,
+    /// Test seam: whether apvm runs in a container, so that the tests do not
+    /// depend on where they run.
+    #[cfg(test)]
+    inside_container: bool,
     /// Test seam: what git was handed (see [`GitSeen`]).
     #[cfg(test)]
     git_seen: std::sync::Mutex<GitSeen>,
@@ -1138,6 +1254,8 @@ impl<'a> BuildCommand<'a> {
             version_lookup: None,
             #[cfg(test)]
             asset_download: None,
+            #[cfg(test)]
+            inside_container: false,
             #[cfg(test)]
             git_seen: std::sync::Mutex::default(),
         }
@@ -1204,6 +1322,13 @@ impl<'a> BuildCommand<'a> {
         self
     }
 
+    /// Test seam: be in a container (see `inside_container`).
+    #[cfg(test)]
+    pub(crate) fn inside_a_container(mut self) -> Self {
+        self.inside_container = true;
+        self
+    }
+
     /// Record why the cache is (un)available, so [`BuildCommand::execute`]
     /// can say so: when caching is on but the cache is unusable
     /// ([`CacheStatus::Corrupted`] / [`CacheStatus::Unavailable`]), it emits
@@ -1246,7 +1371,9 @@ impl<'a> BuildCommand<'a> {
     /// Execute the build described by `request`, with automatic ref detection.
     ///
     /// Orchestrates the phases and delegates the work (all private helpers):
-    /// 1. Registry lookup + platform-support check + private-repo auth check
+    /// 1. Registry lookup + platform-support check (for a build in a
+    ///    container: whether that is possible; after step 3 if it
+    ///    [may be a download](crate::may_download_release)) + private-repo auth check
     ///    (all fail-fast, before any network or git work). Every later step
     ///    reads the repository identity from one `BuildTarget` (the
     ///    project's registry repository, `BuildTarget::registry`).
@@ -1307,7 +1434,10 @@ impl<'a> BuildCommand<'a> {
     /// private and no GitHub token is configured. This check happens early to
     /// provide a clear error message before any git operations are attempted.
     /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for an
-    /// untrusted fork PR the request does not approve (step 4). Local builds: see
+    /// untrusted fork PR the request does not approve (step 4).
+    /// [`Error::Container`] for a build in a container that is not possible
+    /// (before any work, or once a version turned out to be no release; never
+    /// for a release), or could not start or gave no usable zip. Local builds: see
     /// `local_build::run_local_build` ([`Error::LocalRepo`],
     /// [`Error::LocalRepoNotTrusted`], …). Another repository:
     /// [`Error::InvalidSourceRepo`], [`Error::SourceRepoNotFound`],
@@ -1395,7 +1525,18 @@ impl<'a> BuildCommand<'a> {
         // BEFORE any network or git work. An unsupported host (e.g. Imagify on
         // Windows, whose packaging script needs a Unix toolchain) gets an
         // instant, actionable error instead of failing deep inside the build.
-        project_info.builder.ensure_platform_supported()?;
+        // What a container cannot do only counts for a build: what may be a
+        // download waits until that is known (3c).
+        let checks_later = request.container.is_some()
+            && container::may_download_release(
+                project_info,
+                &request.git_ref,
+                request.local.as_ref(),
+                request.from_repo.as_ref(),
+            );
+        if !checks_later {
+            self.ensure_possible(&request, project_info)?;
+        }
 
         // For most builders the caller's version is spliced into shell-executed
         // build commands, so reject an unsafe one here — before any clone —
@@ -1467,6 +1608,11 @@ impl<'a> BuildCommand<'a> {
                 .await;
         }
 
+        // 3c. No release of that name: it is a build after all.
+        if checks_later {
+            self.ensure_possible(&request, project_info)?;
+        }
+
         // 4. Resolve the reference to a concrete commit before cloning, and
         // trust a fork PR of the registry owner (S16) before any gate.
         let resolve = self.resolve_reference(early_resolved, &target, &request.git_ref, reporter);
@@ -1484,6 +1630,22 @@ impl<'a> BuildCommand<'a> {
             warm_cache,
         )
         .await
+    }
+
+    /// Check that `project` can be built where `request` wants it: on this
+    /// platform, or in a container, which needs nothing of the platform.
+    ///
+    /// # Errors
+    ///
+    /// The builder's; or [`container::container_possible`]'s.
+    fn ensure_possible(&self, request: &BuildRequest, project: &Project) -> Result<()> {
+        if request.container.is_none() {
+            return project.builder.ensure_platform_supported();
+        }
+        #[cfg(not(test))]
+        return container::container_possible(project);
+        #[cfg(test)]
+        container::possible(project, self.inside_container)
     }
 
     /// The repository this request builds from: the project's registry
@@ -1650,7 +1812,8 @@ impl<'a> BuildCommand<'a> {
             return Turn::Build(None);
         }
         let (project, key) = (request.project.clone(), key.clone());
-        let build = format!("{project} v{} @ {}", key.version, &key.commit[..7]);
+        let version = shown_version(&key.version);
+        let build = format!("{project} v{version} @ {}", &key.commit[..7]);
         let ask = move || {
             let build = BuildKey::new(&project, &key.version, &key.commit)?;
             store.claim_build(&build, &key.variants)
@@ -1691,7 +1854,9 @@ impl<'a> BuildCommand<'a> {
     /// Returns `None` (clone, and let the post-checkout reuse decide against
     /// the authoritative version) when the cache is not to be read or the
     /// commit is unknown ([`readable_commit`](Self::readable_commit)), or when
-    /// the version cannot be determined before checkout.
+    /// the version cannot be determined before checkout. So also for a detected
+    /// one that is [reserved](is_reserved): it could name the entry of a build
+    /// in a container, and the check after the checkout refuses it.
     async fn cache_key(
         &self,
         request: &BuildRequest,
@@ -1707,12 +1872,13 @@ impl<'a> BuildCommand<'a> {
             None => {
                 let limit = request.limits.step;
                 self.detect_version_pre_clone_on(project_info, target, commit, limit, reporter)
-                    .await?
+                    .await
+                    .filter(|detected| !is_reserved(detected))?
             }
         };
         Some(CacheKey {
             commit: commit.to_string(),
-            version,
+            version: stored_version(&version, request.container.is_some()),
             variants: cache::variant_keys(builder, &request.variant_refs()),
         })
     }
@@ -2074,7 +2240,7 @@ impl<'a> BuildCommand<'a> {
             let outcome = cache::reuse_and_copy(
                 store,
                 request.project.clone(),
-                resolved_version.clone(),
+                stored_version(&resolved_version, request.container.is_some()),
                 commit.clone(),
                 keys.clone(),
                 output_dir.to_path_buf(),
@@ -2099,6 +2265,8 @@ impl<'a> BuildCommand<'a> {
 
         // Records a source version rewrite when it happens in the build path.
         let mut version_override: Option<VersionOverride> = None;
+        // What is known of the container, if it is a build in one.
+        let mut container = unknown_container(request);
 
         // The files for the cache write below; empty when nothing is stored.
         let mut files = FilesToStore::default();
@@ -2142,11 +2310,12 @@ impl<'a> BuildCommand<'a> {
                 step_limit: request.limits.step,
                 token: self.config.github_token.as_deref(),
                 check_php: request.check_php,
-                place: Place::System,
+                place: Place::of(request),
             };
             let keep = Delivery::KeepInWorkspace;
             let built = build_checked_out(&spec, &build_variant_strs, keep, reporter).await?;
             version_override = built.version_override;
+            container = built.container;
             if cacheable && self.store.is_some() {
                 files = FilesToStore::of_workspace(&built.artifacts, warm_cache);
             }
@@ -2175,6 +2344,7 @@ impl<'a> BuildCommand<'a> {
             local: None,
             from_repo: target.other_repo_name(),
             license: None,
+            container,
         };
 
         // Best-effort warm: record the full delivered set under its
@@ -2860,6 +3030,8 @@ impl<'a> BuildCommand<'a> {
             // Never another repository's (`from_repo::refuse_release_ref`).
             from_repo: None,
             license: None,
+            // Whatever was asked for: nothing was built here.
+            container: None,
         };
 
         // Best-effort warm: cache the full delivered asset set under this tag.
@@ -2952,6 +3124,9 @@ mod license_install_tests;
 
 #[cfg(all(test, unix))]
 mod turn_tests;
+
+#[cfg(all(test, unix))]
+mod container_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3775,6 +3950,22 @@ mod tests {
     }
 
     #[test]
+    fn requests_build_on_the_system_unless_told_and_a_warm_carries_it_over() {
+        let podman = ContainerRequest::new().engine(Some(apvm_container::Kind::Podman));
+        let build = BuildRequest::new("p", "main", "/out");
+        assert_eq!(build.container, None);
+        let build = build.container(Some(podman.clone()));
+        assert_eq!(build.container.as_ref(), Some(&podman));
+        assert_eq!(build.container(None).container, None);
+        for asked in [None, Some(podman)] {
+            let warm = WarmRequest::new("p", "main");
+            assert_eq!(warm.container, None);
+            let lowered = warm.container(asked.clone()).into_build_request();
+            assert_eq!(lowered.container, asked);
+        }
+    }
+
+    #[test]
     fn requests_deny_forks_by_default_and_carry_an_approval() {
         assert_eq!(
             BuildRequest::new("p", "pr:1", "/o").fork_approval,
@@ -4088,6 +4279,33 @@ mod tests {
     }
 
     #[test]
+    fn only_apvm_marks_a_stored_version() {
+        assert_eq!(stored_version("3.24.5", false), "3.24.5");
+        assert_eq!(stored_version("3.24.5", true), "3.24.5+apvm-container");
+        for version in ["3.24.5", "1.0+build.5", "1.0+apvm"] {
+            for container in [false, true] {
+                let stored = stored_version(version, container);
+                assert_eq!(shown_version(&stored), version);
+                assert_eq!(is_safe_version(&stored), !container, "{stored}");
+            }
+        }
+        let defect = |version| version_defect(version).unwrap_or_default();
+        assert_eq!(defect("1.0+apvm"), "");
+        assert!(defect("1+apvm-x").starts_with("is reserved: '+apvm-'"));
+        // What it may hold comes first: that is wrong too
+        assert_eq!(defect("1+apvm-;"), format!("must use {SAFE_VERSION_CHARS}"));
+        // For later kinds too
+        for version in [
+            "1+apvm-",
+            "1+APVM-x",
+            "1.0+apvm-container2",
+            "1+apvm-php8.4",
+        ] {
+            assert!(!is_safe_version(version), "{version}");
+        }
+    }
+
+    #[test]
     fn test_ensure_safe_version_accepts_valid_version() {
         assert!(ensure_safe_version("backwpup", "5.1.0").is_ok());
     }
@@ -4220,6 +4438,7 @@ mod tests {
             local: None,
             from_repo: None,
             license: None,
+            container: None,
         }
     }
 
@@ -4412,6 +4631,49 @@ mod tests {
         let missing = output.missing_variants(&store, "backwpup").unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0], Some("free".to_string()));
+    }
+
+    #[test]
+    fn an_output_finds_only_builds_of_its_own_kind_in_a_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = apvm_storage::ArtifactStore::open(dir.path()).unwrap();
+        let file = dir.path().join("made.zip");
+        std::fs::write(&file, "zip").unwrap();
+        let on_system = make_build_output(
+            vec![ProducedArtifact::new(None, file, "p.zip".into(), 3)],
+            "3.17.4",
+            RefSource::Branch("develop".into()),
+            TEST_SHA,
+            "develop",
+        );
+        let mut in_container = make_build_output(
+            on_system.result.artifacts.clone(),
+            "3.17.4",
+            RefSource::Branch("develop".into()),
+            TEST_SHA,
+            "develop",
+        );
+        in_container.container = Some(ContainerOrigin::default());
+
+        for (own, other, version) in [
+            (&in_container, &on_system, "3.17.4+apvm-container"),
+            (&on_system, &in_container, "3.17.4"),
+        ] {
+            let metadata = own.to_build_metadata("p");
+            assert_eq!(metadata.version, version);
+            store.store(&metadata, &own.to_source_artifacts()).unwrap();
+            assert!(own.exists_in_store(&store, "p").unwrap());
+            assert!(own.missing_variants(&store, "p").unwrap().is_empty());
+            let new = own.to_source_artifacts_filtered(&store, "p").unwrap();
+            assert!(new.is_empty());
+
+            store.clear_all().unwrap();
+            store.store(&metadata, &own.to_source_artifacts()).unwrap();
+            assert!(!other.exists_in_store(&store, "p").unwrap());
+            assert_eq!(other.missing_variants(&store, "p").unwrap(), [None]);
+            let new = other.to_source_artifacts_filtered(&store, "p").unwrap();
+            assert_eq!(new.len(), 1);
+        }
     }
 
     // =========================================================================

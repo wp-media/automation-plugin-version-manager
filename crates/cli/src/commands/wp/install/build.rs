@@ -608,7 +608,7 @@ pub fn declared(
     Ok(declared)
 }
 
-/// Refuse a `--ver` the build would refuse ([`apvm_core::is_safe_version`])
+/// Refuse a `--ver` the build would refuse ([`apvm_core::version_defect`])
 /// before any site is reached, rather than as `build_failed` after every
 /// site was probed. `apvm build` keeps its own check (in the build).
 ///
@@ -619,16 +619,15 @@ pub fn declared(
 /// # Errors
 ///
 /// [`Failure::Usage`] (`invalid_input`) naming `--ver` ([`apvm_sites::printable_clipped`]:
-/// escaped, cut) and what it may hold.
+/// escaped, cut) and what is wrong with it.
 fn check_version(version: Option<&str>) -> Result<(), Failure> {
-    match version {
-        Some(version) if !apvm_core::is_safe_version(version) => Err(Failure::Usage(format!(
-            "--ver '{}' must use {}",
-            apvm_sites::printable_clipped(version),
-            apvm_core::SAFE_VERSION_CHARS
-        ))),
-        _ => Ok(()),
-    }
+    let Some(version) = version else {
+        return Ok(());
+    };
+    apvm_core::version_defect(version).map_or(Ok(()), |defect| {
+        let version = apvm_sites::printable_clipped(version);
+        Err(Failure::Usage(format!("--ver '{version}' {defect}")))
+    })
 }
 
 /// What a build installs, as the plan's header shows it (plan §5.6):

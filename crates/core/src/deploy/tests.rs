@@ -145,6 +145,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
         local: None,
         from_repo: None,
         license: None,
+        container: None,
     }
 }
 
@@ -645,6 +646,19 @@ fn the_build_carries_the_question_for_the_php_which_is_not_logged() {
         assert_eq!(request.log_line(), plain.log_line());
     }
     assert!(!plain.check_php);
+}
+
+#[test]
+fn the_build_carries_the_request_for_a_container() {
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.container, None);
+    let podman = ContainerRequest::new().engine(Some(apvm_container::Kind::Podman));
+    for container in [None, Some(podman)] {
+        let request = plain.clone().container(container.clone());
+        let build = build_request(&request, &selection, Path::new("/private/out"));
+        assert_eq!(build.container, container);
+    }
 }
 
 #[test]
@@ -1877,6 +1891,57 @@ async fn a_licensed_package_in_the_cache_is_refused_before_any_site_or_build() {
         assert!(matches!(error, Error::Config(_)), "{error:?}");
         assert!(error.to_string().contains("APVM_CACHE_DIR"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn install_build_refuses_a_plugin_without_a_container_build_before_any_site() {
+    let dir = tempfile::tempdir().expect("dir");
+    let apvm = apvm(dir.path());
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    // Its site is unknown: `Error::Sites` means that the planner ran.
+    let install = async |git_ref: &str, container: Option<ContainerRequest>| {
+        let build = BuildPackageRequest::new("backwpup", git_ref)
+            .variants(vec!["free".into()])
+            .container(container);
+        let request = InstallBuildRequest::new(build, Targets::new().with_sites(["shop"]));
+        apvm.install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+            .await
+            .expect_err("no such site")
+    };
+    let error = install("develop", Some(ContainerRequest::new())).await;
+    assert!(matches!(error, Error::Container { .. }), "{error:?}");
+    let error = install("release:latest", Some(ContainerRequest::new())).await;
+    assert!(matches!(error, Error::Sites(_)), "a download: {error:?}");
+    let error = install("develop", None).await;
+    assert!(matches!(error, Error::Sites(_)), "control: {error:?}");
+}
+
+#[test]
+fn only_what_is_surely_built_is_checked_for_a_container() {
+    let registry = ProjectRegistry::with_known_projects();
+    let request = |project: &str, git_ref: &str| {
+        BuildPackageRequest::new(project, git_ref).container(Some(ContainerRequest::new()))
+    };
+    // Backwpup has releases, but no container build
+    for git_ref in ["release:latest", "5.6.8", "v5.6.8"] {
+        let checked = request("backwpup", git_ref).check_container(&registry);
+        assert!(checked.is_ok(), "{git_ref}: {checked:?}");
+    }
+    let local = request("backwpup", "5.6.8").local(Some(LocalSource::new("/src")));
+    let other = GitHubRepo::parse("jay/backwpup").expect("a name");
+    let other = request("backwpup", "5.6.8").from_repo(Some(other));
+    for build in [request("backwpup", "tag:v5.6.8"), local, other] {
+        let refused = build.check_container(&registry).expect_err("a build");
+        assert!(matches!(refused, Error::Container { .. }), "{refused:?}");
+        let on_system = build.container(None).check_container(&registry);
+        assert!(on_system.is_ok(), "{on_system:?}");
+    }
+    let unknown = request("nope", "5.6.8").check_container(&registry);
+    assert!(matches!(unknown, Err(Error::ProjectNotFound(_))));
 }
 
 /// Compile-time check: napi runs `install_build` on its runtime.

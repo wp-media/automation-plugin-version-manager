@@ -129,6 +129,12 @@ fn a_version_the_build_would_refuse_is_refused_before_anything_starts() {
         );
         assert!(message.contains(apvm_core::SAFE_VERSION_CHARS), "{message}");
     }
+    let message = build_request(with_version("1+APVM-x")).expect_err("reserved");
+    assert_eq!(
+        message,
+        "apvm.installBuild(): `options.version` is reserved: '+apvm-' marks what apvm itself \
+         keeps in its cache, got '1+APVM-x'"
+    );
     // The typed value is shown, control characters escaped.
     let message = build_request(with_version("1\n\u{1b}")).expect_err("refused");
     assert!(

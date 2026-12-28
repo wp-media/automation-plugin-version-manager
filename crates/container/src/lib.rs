@@ -19,7 +19,8 @@
 //! - [`Error`]: every reason why there is no container build, with its text.
 //!   What others say in it is a [`shown::Shown`], safe to print.
 //!
-//! apvm-core re-exports it as `apvm_core::container`; no build uses it yet.
+//! apvm-core re-exports it as `apvm_core::container`, and builds in it when a
+//! request has a `ContainerRequest`.
 
 pub mod engine;
 pub mod error;
