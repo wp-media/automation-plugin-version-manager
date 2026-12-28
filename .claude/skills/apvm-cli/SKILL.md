@@ -702,7 +702,8 @@ The images apvm makes in Docker or Podman for builds
 
 - Engine: config `container-engine`; else Docker, or Podman if Docker is missing or cannot be used.
   Only that one is looked at (for the other: set `container-engine`, then run it again);
-  `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
+  `Note: podman is installed too; …` names the other; `Note: docker is installed too, but cannot be
+  used; …` has the reason below it (`--json`: `other_problem`). Not used when apvm runs in a container.
   `Address:` may be another machine (no user shown): `clean` removes there.
   Never used: a Podman before 4.0, and a `docker` that works with another engine, such as Podman's
   service (`DOCKER_HOST`, Podman Desktop's Docker compatibility): then Podman's own program is, if installed.

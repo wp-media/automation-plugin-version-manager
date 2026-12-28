@@ -243,6 +243,8 @@ pub struct Engine {
     /// Whether it is a Podman whose program only passes its work on
     /// ([`CLIENT`]).
     is_remote: bool,
+    /// Why the search did not take the engine that comes before it.
+    passed_over: Option<Error>,
     /// Environment variables its program does not get.
     credentials: Vec<String>,
 }
@@ -285,6 +287,7 @@ impl Engine {
             context: None,
             address: None,
             is_remote: false,
+            passed_over: None,
             credentials,
         }
     }
@@ -316,6 +319,12 @@ impl Engine {
     #[must_use]
     pub const fn address(&self) -> Option<&Shown> {
         self.address.as_ref()
+    }
+
+    /// Why [`Self::find`] did not take the engine that it looks for before this
+    /// one; `None` if there was no such engine or it was not asked.
+    pub(crate) const fn passed_over(&self) -> Option<&Error> {
+        self.passed_over.as_ref()
     }
 
     /// Finds out where a remote Podman is that the user made the default (on
@@ -592,13 +601,19 @@ impl<'a> Search<'a> {
             .filter_map(|kind| self.installed(kind))
     }
 
-    /// [`Engine::find`]: one after the other.
+    /// [`Engine::find`]: one after the other. The engine found knows why the one
+    /// before it was not taken.
     async fn find(&self, wanted: Option<Kind>) -> Result<Engine> {
         let mut reason = None;
         for engine in self.candidates(wanted) {
             let deadline = Instant::now() + FIND_LIMIT;
             match engine.probe(self.podman_address.as_deref(), deadline).await {
-                Ok(engine) => return Ok(engine),
+                Ok(engine) => {
+                    return Ok(Engine {
+                        passed_over: reason,
+                        ..engine
+                    });
+                }
                 // The first one counts, unless the next one is its way out
                 Err(error) => match reason {
                     None | Some(Error::NotDocker { .. }) => reason = Some(error),

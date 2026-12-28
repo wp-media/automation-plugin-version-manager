@@ -287,10 +287,10 @@ in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 container, container status
   {container: {inside: bool, engine: "docker"|"podman"|null, context: str|null,
                address: str|null, other_engine: "docker"|"podman"|null,
-               problem: {reason, message}|null,
+               other_problem: {reason, message}|null, problem: {reason, message}|null,
                images: [Image], leftover_containers, leftover_volumes, bytes}}
 container clean
-  {container: {dry_run: bool, engine, context, address, other_engine,
+  {container: {dry_run: bool, engine, context, address, other_engine, other_problem,
                images_removed: [Image], containers_removed: [name], volumes_removed: [name],
                bytes_freed,
                kept: [{kind: "image"|"container"|"volume", name, reason, message}]}}
@@ -305,7 +305,9 @@ Image
   come: `message` says what to do, with the command when a setting helps;
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
-- `other_engine` is installed too, and not looked at. `address` may be another machine's
+- `other_engine` is installed too, and not looked at. `other_problem` says why it cannot be used
+  (`notRunning`, `noPermission`, `notDocker`, `tooOld`); `null` if it was not asked: only Docker is, when
+  Podman is used and no `container-engine` is set. `address` may be another machine's
   (`ssh://[REDACTED]@…`); `null` for a Podman on this one.
 - `tag` is the full name with its tag; with its digest for a `download` left by an
   interrupted making; the id of a `nameless` image. `current: false`: of another

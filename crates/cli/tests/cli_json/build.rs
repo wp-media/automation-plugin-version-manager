@@ -105,6 +105,11 @@ pub const ROWS: &[Row] = &[runs(
             ..sample(stopped_engine, IN_CONTAINER)
         },
         Sample {
+            case: "container-failed",
+            exit: 1,
+            ..sample(without_image, IN_CONTAINER)
+        },
+        Sample {
             case: "container-private-libraries",
             ..sample(
                 foreign_backwpup,
@@ -359,6 +364,16 @@ fn in_container() -> Option<Scene> {
     let scene = packaged_by(&script_of(&zip_of("imagify", &[("imagify.php", main)])))?;
     needs_php(&scene, "7.4");
     FakeEngine::install(&scene.sandbox().scratch().join("bin"), "docker").builds();
+    Some(scene)
+}
+
+/// [`in_container`], with a Docker that has downloaded too much to make the
+/// image.
+fn without_image() -> Option<Scene> {
+    let scene = in_container()?;
+    let limit = "echo 'toomanyrequests: You have reached your pull rate limit' >&2; exit 1";
+    let pull = scene.sandbox().scratch().join("bin/docker.d/answers/pull");
+    fs::write(pull, limit).expect("an answer");
     Some(scene)
 }
 

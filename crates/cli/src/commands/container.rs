@@ -87,9 +87,9 @@ impl ContainerArgs {
     /// Those of [`clean`].
     pub async fn execute(&self, wanted: Option<Kind>) -> Result<(), Failure> {
         let text = match self.action() {
-            ContainerAction::Status => status_text(&container_status(wanted).await, wanted),
+            ContainerAction::Status => status_text(&container_status(wanted).await),
             ContainerAction::Clean { dry_run } => {
-                cleaned_text(&clean(wanted, dry_run).await?, wanted, dry_run)
+                cleaned_text(&clean(wanted, dry_run).await?, dry_run)
             }
         };
         Console::with_terminal(|console| console.print(&text));
@@ -144,14 +144,13 @@ fn refused(error: Error) -> Failure {
 /// # Arguments
 ///
 /// * `status` - What was found
-/// * `wanted` - The engine the user chose, if any
-fn status_text(status: &Status, wanted: Option<Kind>) -> String {
+fn status_text(status: &Status) -> String {
     let used = match &status.engine {
         Ok(used) => used,
         Err(error) => return problem_text(error),
     };
     let mut text = format!("Container engine: {} (ready)\n", used.kind);
-    text.push_str(&engine_lines(used, wanted));
+    text.push_str(&engine_lines(used));
     if status.images.is_empty() {
         text.push_str("  Images: none\n");
     } else {
@@ -188,13 +187,13 @@ fn problem_text(error: &Error) -> String {
 }
 
 /// Which engine it is, a line each: its context and address, as it may be on
-/// another machine, and the other one that is left alone.
+/// another machine, and the other one that is left alone, with the reason if it
+/// was asked and cannot be used.
 ///
 /// # Arguments
 ///
 /// * `used` - The engine
-/// * `wanted` - The engine the user chose, if any
-fn engine_lines(used: &Used, wanted: Option<Kind>) -> String {
+fn engine_lines(used: &Used) -> String {
     let mut text = String::new();
     if let Some(context) = &used.context {
         let _ = writeln!(text, "  Context: {context}");
@@ -203,9 +202,7 @@ fn engine_lines(used: &Used, wanted: Option<Kind>) -> String {
         let _ = writeln!(text, "  Address: {address}");
     }
     if let Some(other) = used.other {
-        // Docker is asked first: it is the other one only if it failed, or if
-        // the user chose Podman, when nobody asked it
-        let silent = if other == Kind::Docker && wanted.is_none() {
+        let silent = if used.other_problem.is_some() {
             ", but cannot be used"
         } else {
             ""
@@ -215,6 +212,10 @@ fn engine_lines(used: &Used, wanted: Option<Kind>) -> String {
             "  Note: {other} is installed too{silent}; apvm uses {}, and does not look into {other}",
             used.kind
         );
+    }
+    if let Some(problem) = &used.other_problem {
+        let why = problem.to_string().replace('\n', "\n    ");
+        let _ = writeln!(text, "    {why}");
     }
     text
 }
@@ -276,9 +277,8 @@ fn remark(image: &Image) -> String {
 /// # Arguments
 ///
 /// * `cleaned` - What went, or would go
-/// * `wanted` - The engine the user chose, if any
 /// * `dry_run` - Whether nothing was removed
-fn cleaned_text(cleaned: &Cleaned, wanted: Option<Kind>, dry_run: bool) -> String {
+fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
     let (verb, nothing) = if dry_run {
         ("Would remove", "Nothing would be")
     } else {
@@ -313,7 +313,7 @@ fn cleaned_text(cleaned: &Cleaned, wanted: Option<Kind>, dry_run: bool) -> Strin
     if dry_run {
         text.push_str("  (dry run — nothing was deleted)\n");
     }
-    text.push_str(&engine_lines(used, wanted));
+    text.push_str(&engine_lines(used));
     text.push_str(&kept_text(&cleaned.kept));
     text
 }

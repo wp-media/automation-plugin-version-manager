@@ -207,6 +207,35 @@ fn podman_is_used_when_docker_does_not_answer_and_both_are_named() {
 }
 
 #[test]
+fn why_docker_cannot_be_used_is_told_unless_podman_was_chosen() {
+    let sandbox = Sandbox::new();
+    engine(&sandbox, "podman");
+    let docker = engine(&sandbox, "docker");
+    docker.answer("ps", "echo stopped >&2; exit 1");
+    let why = "does not look into docker\n    docker is installed but does not answer: stopped\n    \
+               Start it (";
+    for args in [&["container"][..], &["container", "clean", "--dry-run"]] {
+        let text = told(&sandbox, args);
+        assert!(text.contains(why), "{text}");
+    }
+
+    let choice = ["config", "set", "container-engine", "podman"];
+    assert_exit(&run(&sandbox, &choice), 0);
+    let asked = docker.calls().len();
+    let note = "  Note: docker is installed too; apvm uses podman, and does not look into docker\n";
+    let text = told(&sandbox, &["container"]);
+    assert!(text.contains(note) && !text.contains("stopped"), "{text}");
+    let text = told(&sandbox, &["container", "--json"]);
+    let document: serde_json::Value = serde_json::from_str(&text).expect("a document");
+    assert_eq!(document["container"]["other_engine"], "docker");
+    assert_eq!(
+        document["container"]["other_problem"],
+        serde_json::Value::Null
+    );
+    assert_eq!(docker.calls().len(), asked);
+}
+
+#[test]
 fn without_a_usable_engine_status_tells_why_and_clean_fails() {
     // None at all
     let sandbox = Sandbox::new();

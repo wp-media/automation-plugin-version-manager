@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "container": {
+    "dry_run": false,
+    "engine": "podman",
+    "context": null,
+    "address": "unix:///nonexistent/apvm-tests.sock",
+    "other_engine": "docker",
+    "other_problem": {
+      "reason": "notRunning",
+      "message": "docker is installed but does not answer: Cannot connect to the Docker daemon\nStart it (Docker Desktop, OrbStack or Colima: open or start it; Linux: sudo systemctl start docker; Podman on macOS or Windows: podman machine start) and try again"
+    },
+    "images_removed": [],
+    "containers_removed": [],
+    "volumes_removed": [],
+    "bytes_freed": 0,
+    "kept": []
+  }
+}

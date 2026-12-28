@@ -15,6 +15,7 @@ fn used(kind: Kind, other: Option<Kind>) -> Used {
         context: Some(Shown::line("prod\nx")),
         address: Some(Shown::line("ssh://qa:pw@example.test")),
         other,
+        other_problem: None,
     }
 }
 
@@ -54,7 +55,7 @@ fn document(reply: Result<Reply, Failure>) -> Value {
 fn inside_a_container_status_says_so_and_clean_is_refused() {
     let status = without(Error::InsideContainer);
     assert_eq!(
-        status_text(&status, None),
+        status_text(&status),
         format!(
             "Container engine: not used here\n  {}\n",
             Error::InsideContainer
@@ -65,7 +66,7 @@ fn inside_a_container_status_says_so_and_clean_is_refused() {
         document["container"],
         json!({
             "inside": true, "engine": null, "context": null, "address": null,
-            "other_engine": null,
+            "other_engine": null, "other_problem": null,
             "problem": {"reason": "insideContainer", "message": Error::InsideContainer.to_string()},
             "images": [], "leftover_containers": 0, "leftover_volumes": 0, "bytes": 0,
         })
@@ -85,7 +86,7 @@ fn inside_a_container_status_says_so_and_clean_is_refused() {
 fn an_engine_that_cannot_be_used_is_named_with_all_its_error_says() {
     let detail = Shown::text("one\ntwo");
     let error = Error::NoPermission { detail };
-    let text = status_text(&without(error.clone()), None);
+    let text = status_text(&without(error.clone()));
     assert!(
         text.starts_with("Container engine: docker (not usable)\n  your user may not use Docker"),
         "{text}"
@@ -107,7 +108,7 @@ fn an_engine_elsewhere_is_told_without_its_user() {
         leftover_volumes: 0,
     };
     assert_eq!(
-        status_text(&status, None),
+        status_text(&status),
         "Container engine: docker (ready)\n  Context: prod\\u{a}x\n  \
          Address: ssh://[REDACTED]@example.test\n  Images: none\n"
     );
@@ -115,6 +116,54 @@ fn an_engine_elsewhere_is_told_without_its_user() {
     let engine = &document["container"];
     assert_eq!(engine["context"], "prod\\u{a}x");
     assert_eq!(engine["address"], "ssh://[REDACTED]@example.test");
+}
+
+#[test]
+fn the_other_engine_is_told_with_the_reason_if_it_was_asked() {
+    let note = "  Note: docker is installed too; apvm uses podman, and does not look into docker\n";
+    let not_asked = used(Kind::Podman, Some(Kind::Docker));
+    assert!(engine_lines(&not_asked).ends_with(note));
+
+    let error = Error::NotRunning {
+        engine: Kind::Docker,
+        detail: Shown::text("one\ntwo"),
+    };
+    let used = Used {
+        other_problem: Some(error.clone()),
+        ..not_asked
+    };
+    let text = engine_lines(&used);
+    let (_, told) = text.split_once("  Note: ").expect("a note");
+    let mut lines = told.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            "docker is installed too, but cannot be used; apvm uses podman, and does not look \
+             into docker"
+        )
+    );
+    // Every line of the reason belongs to the note
+    let why: Option<Vec<&str>> = lines.map(|line| line.strip_prefix("    ")).collect();
+    assert_eq!(why.expect("indented").join("\n"), error.to_string());
+
+    let status = Status {
+        engine: Ok(used.clone()),
+        images: Vec::new(),
+        leftover_containers: 0,
+        leftover_volumes: 0,
+    };
+    let clean = Cleaned {
+        engine: used,
+        ..cleaned(Vec::new())
+    };
+    for reply in [json::status(&status), json::cleaned(&clean, true)] {
+        let document = document(reply);
+        assert_eq!(document["container"]["other_engine"], "docker");
+        assert_eq!(
+            document["container"]["other_problem"],
+            json!({"reason": "notRunning", "message": error.to_string()})
+        );
+    }
 }
 
 #[test]
@@ -126,7 +175,7 @@ fn a_reason_of_several_lines_stays_with_its_item() {
             said: Some(Shown::text("one\ntwo")),
         },
     };
-    let text = cleaned_text(&cleaned(vec![kept.clone()]), None, true);
+    let text = cleaned_text(&cleaned(vec![kept.clone()]), true);
     let end = "  Left 1 item(s) in place:\n    - localhost/apvm-build:x-base: \
                the engine did not remove it: one\n      two\n";
     assert!(text.ends_with(end), "{text}");

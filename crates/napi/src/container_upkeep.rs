@@ -53,6 +53,10 @@ pub struct JsContainerStatus {
     /// The other engine, if it is installed too. It is not looked into.
     #[napi(ts_type = "'docker' | 'podman'")]
     pub other_engine: Option<String>,
+    /// Why that one cannot be used (`notRunning`, `noPermission`, `notDocker` or
+    /// `tooOld`); `null` if it was not asked. Only Docker is, when Podman is used
+    /// and the instance has no `containerEngine`.
+    pub other_problem: Option<JsContainerProblem>,
     /// Why no engine can be used; `null` if one can.
     pub problem: Option<JsContainerProblem>,
     /// apvm's images, a base before those on it.
@@ -65,7 +69,7 @@ pub struct JsContainerStatus {
     pub bytes: f64,
 }
 
-/// Why no engine can be used.
+/// Why an engine cannot be used, or none.
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsContainerProblem {
@@ -122,6 +126,8 @@ pub struct JsContainerCleanReport {
     /// The other engine, if it is installed too. Nothing is removed from it.
     #[napi(ts_type = "'docker' | 'podman'")]
     pub other_engine: Option<String>,
+    /// As in `JsContainerStatus`.
+    pub other_problem: Option<JsContainerProblem>,
     /// The images that went.
     pub images_removed: Vec<JsContainerImage>,
     /// The names of the leftover containers that went.
@@ -284,14 +290,24 @@ impl From<&Status> for JsContainerStatus {
             context: used.and_then(|used| used.context.as_ref().map(ToString::to_string)),
             address: used.and_then(|used| used.address.as_ref().map(ToString::to_string)),
             other_engine: used.and_then(|used| used.other).map(name),
-            problem: problem.map(|error| JsContainerProblem {
-                reason: error.reason().to_string(),
-                message: error.to_string(),
-            }),
+            other_problem: used
+                .and_then(|used| used.other_problem.as_ref())
+                .map(JsContainerProblem::from),
+            problem: problem.map(JsContainerProblem::from),
             images: images.iter().map(JsContainerImage::from).collect(),
             leftover_containers: *leftover_containers as f64,
             leftover_volumes: *leftover_volumes as f64,
             bytes: number(status.bytes()),
+        }
+    }
+}
+
+impl From<&Error> for JsContainerProblem {
+    /// The view of `error`.
+    fn from(error: &Error) -> Self {
+        Self {
+            reason: error.reason().to_string(),
+            message: error.to_string(),
         }
     }
 }
@@ -342,6 +358,7 @@ impl JsContainerCleanReport {
             context,
             address,
             other,
+            other_problem,
         } = engine;
         Self {
             dry_run,
@@ -349,6 +366,7 @@ impl JsContainerCleanReport {
             context: context.as_ref().map(ToString::to_string),
             address: address.as_ref().map(ToString::to_string),
             other_engine: other.map(name),
+            other_problem: other_problem.as_ref().map(JsContainerProblem::from),
             images_removed: images.iter().map(JsContainerImage::from).collect(),
             containers_removed: containers.clone(),
             volumes_removed: volumes.clone(),
@@ -408,7 +426,28 @@ mod tests {
             context: Some(Shown::line("prod")),
             address: Some(Shown::line("ssh://[REDACTED]@build.example.test")),
             other: Some(Kind::Podman),
+            other_problem: None,
         }
+    }
+
+    /// Podman, as Docker beside it has stopped.
+    fn used_instead() -> (Used, JsContainerProblem) {
+        let error = Error::NotRunning {
+            engine: Kind::Docker,
+            detail: Shown::text("stopped"),
+        };
+        let problem = JsContainerProblem {
+            reason: "notRunning".to_string(),
+            message: error.to_string(),
+        };
+        let used = Used {
+            kind: Kind::Podman,
+            context: None,
+            address: None,
+            other: Some(Kind::Docker),
+            other_problem: Some(error),
+        };
+        (used, problem)
     }
 
     /// The status with what is wrong, and nothing else.
@@ -458,6 +497,7 @@ mod tests {
             context: Some("prod".to_string()),
             address: Some("ssh://[REDACTED]@build.example.test".to_string()),
             other_engine: Some("podman".to_string()),
+            other_problem: None,
             problem: None,
             images: vec![base, php],
             leftover_containers: 2.0,
@@ -465,6 +505,29 @@ mod tests {
             bytes: 200.0,
         };
         assert_eq!(status, expected);
+    }
+
+    #[test]
+    fn why_the_other_engine_was_not_taken_is_told_by_both() {
+        let (used, problem) = used_instead();
+        let status = JsContainerStatus::from(&Status {
+            engine: Ok(used.clone()),
+            images: Vec::new(),
+            leftover_containers: 0,
+            leftover_volumes: 0,
+        });
+        assert_eq!(status.other_engine.as_deref(), Some("docker"));
+        assert_eq!(status.other_problem.as_ref(), Some(&problem));
+        assert_eq!(status.problem, None);
+        let cleaned = Cleaned {
+            engine: used,
+            images: Vec::new(),
+            containers: Vec::new(),
+            volumes: Vec::new(),
+            kept: Vec::new(),
+        };
+        let report = JsContainerCleanReport::new(&cleaned, true);
+        assert_eq!(report.other_problem, Some(problem));
     }
 
     #[test]
@@ -564,6 +627,7 @@ mod tests {
                 context: Some("prod".to_string()),
                 address: Some("ssh://[REDACTED]@build.example.test".to_string()),
                 other_engine: Some("podman".to_string()),
+                other_problem: None,
                 images_removed: cleaned.images.iter().map(JsContainerImage::from).collect(),
                 containers_removed: vec!["apvm-build-1".to_string()],
                 volumes_removed: vec!["0a1b".to_string()],

@@ -515,7 +515,7 @@ Order, at most three workers:
 - **A remote Podman** (the default connection, `CONTAINER_CONNECTION`) is named by `Engine::locate` (F59); `find` does not ask, so P3.3's phase text does not name it. Not solved: with a connection that needs the SSH agent, `find` fails, as it does not know the address yet and takes the agent away.
 - **What the engine does not remove** is in `kept`, a volume too: one that got a container meanwhile is not listed as lost any more, but the engine's refusal names it.
 - Sizes: each image without the one it stands on, by their layers; `shared` if an image of the user's with apvm's label has all of its layers. `status` lists downloads of an interrupted making and images without a name too.
-- **One engine is looked at,** the one builds would use; the other one is named if it is installed. For the other: `container-engine`.
+- **One engine is looked at,** the one builds would use; the other one is named if it is installed, with why it cannot be used if it was asked (`other_problem`). For the other: `container-engine`.
 - **Tests:** the CLI's `Sandbox` puts a `docker` and a `podman` that fail before the system's and points `DOCKER_HOST`, `CONTAINER_HOST` and `CONTAINERS_CONF` nowhere (F62), as `__tests__/setup.ts` does for vitest; `cli/tests/common/engine.rs` and `FakeEngine::store` are an engine with images. Real engine: `container/tests/upkeep_e2e.rs`, two downloads, in CI.
 
 ### P3.1 — Builders · done · ∥ P2.1, P3.2

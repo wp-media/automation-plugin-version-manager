@@ -6,6 +6,7 @@
     "context": null,
     "address": null,
     "other_engine": null,
+    "other_problem": null,
     "problem": {
       "reason": "tooOld",
       "message": "podman 3.4.4 is too old: container builds need Podman 4.0 or newer, or Docker"

@@ -6,6 +6,7 @@
     "context": null,
     "address": "unix:///var/run/docker.sock",
     "other_engine": "podman",
+    "other_problem": null,
     "images_removed": [
       {
         "tag": "localhost/apvm-build:<RECIPE>-base",

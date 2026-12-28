@@ -728,8 +728,9 @@ apvm container clean              # remove apvm's images, leftover containers an
 
 **Engine:** the one that [`container-engine`](#config-command) names; else Docker, or Podman if
 Docker is not installed or cannot be used. One engine is looked at, the output names it, and the
-other one if that is installed too. `status` makes nothing and exits 0 also without an engine,
-telling why there is none; `clean` fails then (exit 1).
+other one if that is installed too, with the reason if Docker was asked and cannot be used. `status`
+makes nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit
+1). Both fail with a config file that cannot be read or names another engine.
 To clean the other one: `apvm config set container-engine podman`, then `apvm container clean`.
 Never used: a Podman before 4.0, which lacks options that keep a build apart from your machine; and a
 `docker` that works with another engine, such as Podman's service (`DOCKER_HOST`, Podman Desktop's
