@@ -132,7 +132,7 @@ Build a plugin from a git reference. This is the primary command.
 
 | Option              | Description                                                                                          |
 |---------------------|------------------------------------------------------------------------------------------------------|
-| `-v`, `--ver <VER>` | Package version. Optional for every plugin. BackWPup: defaults to `9.99.99` (dev version) when omitted, ignored for `release:` downloads (the release's own version is used). WP Rocket / Imagify: auto-detected from source; when given, rewritten into the source. |
+| `-v`, `--ver <VER>` | Package version. Optional for every plugin. BackWPup: defaults to `9.99.99` (dev version) when omitted, ignored for `release:` downloads (the release's own version is used). WP Rocket / Imagify: auto-detected from source; when given, rewritten into the source. Refused with `+apvm-` in it (reserved for apvm's cache). |
 | `--variants <LIST>` | Comma-separated variants to build (BackWPup defaults: `free,pro-en`). Ignored when the plugin has no variants. |
 | `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config). No effect with `--repo` or `--from-repo` (never cached). |
 | `--warm-cache`      | Prime the cache **without producing output** — same build, but no artifacts are written to `[OUTPUT]`. **Conflicts with `--no-cache`** (warming *is* caching). |
@@ -186,12 +186,14 @@ plugin's lowest one, and when build tools are missing.
   config `container-engine`, else Docker, or Podman if Docker cannot be used.
 - PHP: always the lowest the plugin supports (`Requires PHP` of the commit; none given: 7.4 and a `⚠`).
 - First build: `Making the build image, once: about 90 MB to download, 370 MB of disk while it is
-  made, 210 MB kept by docker (apvm container clean removes it)`. It does not ask.
+  made, 210 MB kept by docker (apvm container clean removes it)`. It does not ask. Another PHP, or an
+  apvm version with another image, makes one again; old ones are removed by themselves.
 - Summary, after `Version:`: `Container: PHP 7.4 (docker)`; `Container: yes` when all came from the
   cache. Container and system builds are cached apart; a cached one needs no engine.
 - `release:…`, or a bare version with a release, is a download: no container, no engine, no note.
 - **Protects** your files, environment, keys, apvm's token and cache. **Does not** keep scripts from
-  the internet, your network, services on this machine, or from putting anything into the zip. So
+  the internet, your network, services on this machine (on macOS and Windows count on those that listen
+  only on `127.0.0.1` too), or from putting anything into the zip. So
   the trust question stays: `Building it runs that fork's npm/composer scripts in a container: …`.
 - No usable engine: exit 1 (`container_unavailable`), **never built on the system instead**, also
   when a container is only the default. Trusted code gets the line `Or use --no-container: it builds
@@ -697,7 +699,7 @@ The images apvm makes in Docker or Podman for builds
 
 | Subcommand | Does |
 | ---------- | ---- |
-| `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers and volumes. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
+| `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers and volumes. Makes nothing. **Exit 0 also without a usable engine**, then with the reason; exit 1 only for a config file that cannot be read or names another `container-engine` (`clean` too) |
 | `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too), leftover containers and volumes, without asking, and names each. No usable engine: exit 1, `container_unavailable` |
 
 - Engine: config `container-engine`; else Docker, or Podman if Docker is missing or cannot be used.

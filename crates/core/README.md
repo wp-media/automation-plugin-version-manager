@@ -655,6 +655,7 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 `.container(Some(ContainerRequest::new().engine(Option<Kind>)))` on `BuildRequest`, `WarmRequest` and `BuildPackageRequest` runs the build commands in a container of Docker or Podman, with the lowest PHP the plugin supports (`commands::container`, `build::container`). Everything else stays on this machine and works as described above. `.unknown_engine()` is for a choice this apvm does not know (`Failure::UnknownEngine` once an engine is needed: not for a release or a cached build).
 
+- **Advice for a build on the system:** `.advise(Some(Advisor))` on the same three requests (field `advisor`, default `None`) lets `BuildEvent::SystemBuild` say whether a container could be used instead. It changes nothing that is built.
 - **Where to build** is one rule for all front ends, `Placement::choose(asked, default, inside)`: what the user asked for, else the default, which inside a container means the system (`SystemInsideContainer`: worth a note).
 - **Never on the system instead.** A plugin without a container build is refused, and an apvm that runs in a container itself (`Error::Container`): before any work, and by `install_build` before any site. A front end that runs the steps of an install itself calls `BuildPackageRequest::check_possible` before that, which also refuses a system build that this platform cannot do.
 - **A release that is downloaded is no build:** a container asked for changes nothing then, and neither that nor a platform the plugin cannot be built on (`PlatformUnsupported`) is a reason to refuse. `may_download_release` tells what may be one, `BuildPackageRequest::container_use` the same for a plan and the log line: `release:…`, and a version such as `5.6.8` if the project has releases. A version without a release is a build, so it is refused after that lookup; `install_build` then has planned, but changed no site.
@@ -684,7 +685,7 @@ pub struct BuildOutput {
 }
 ```
 
-`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0, `license` of `BuildRequest` and `BuildOutput` since 3.8.0, `container` of all three since 3.10.0), so prefer the requests' `new` and setters.
+`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0, `license` of `BuildRequest` and `BuildOutput` since 3.8.0, `container` of all three and `advisor` of both requests since 3.10.0), so prefer the requests' `new` and setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
 `PR #123 (branch: feature/x) @ a1b2c3d`; `… (repo: owner/repo)` for another
