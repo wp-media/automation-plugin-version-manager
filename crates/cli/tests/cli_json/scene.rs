@@ -7,6 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use apvm_container::Php;
+use apvm_container::test_support::recipe_hash;
+
 use crate::common::{APVM, Sandbox, assert_exit};
 use crate::lab::{Lab, fake, id};
 use crate::volatile::{self, Account, Person};
@@ -119,18 +122,34 @@ impl Scene {
     /// * `args` - All the arguments, `command` included
     ///
     /// `<SCRATCH>/bin` comes first on its `PATH`: a scene puts stand-ins for
-    /// the tools of a build there.
+    /// the tools of a build there. It is all of it after
+    /// [`Self::without_system_tools`].
     pub fn command(&self, command: &str, args: &[&str]) -> Command {
         let sandbox = self.sandbox();
         let mut run = sandbox.command_for(&self.binary(command));
         let tools = sandbox.scratch().join("bin");
-        run.env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+        let path = if self.no_system_file().exists() {
+            tools.display().to_string()
+        } else {
+            format!("{}:{}", tools.display(), sandbox.path())
+        };
+        run.env("PATH", path)
             .args(args.iter().map(|arg| self.real(arg)))
             // Nothing listens there, so a download by reqwest fails. Not a
             // guard for all: octocrab (GitHub's API) ignores it, hence
             // `NEEDS_NETWORK` in `proof.rs`.
             .env("HTTPS_PROXY", "http://127.0.0.1:9");
         run
+    }
+
+    /// Take the system's programs off the `PATH`: no engine is installed.
+    pub fn without_system_tools(&self) {
+        fs::write(self.no_system_file(), "").expect("a mark");
+    }
+
+    /// The mark of [`Self::without_system_tools`].
+    fn no_system_file(&self) -> PathBuf {
+        self.sandbox().scratch().join("no-system-tools")
     }
 
     /// What every run in this scene gets on stdin, `text` (else nothing).
@@ -218,7 +237,11 @@ impl Scene {
         real.chain(as_given)
             .chain(tools)
             .map(|(name, path)| (name, path.display().to_string()))
-            .chain([("<APVM-VERSION>", env!("CARGO_PKG_VERSION").to_string())])
+            .chain([
+                ("<APVM-VERSION>", env!("CARGO_PKG_VERSION").to_string()),
+                ("<RECIPE>", recipe_hash()),
+                ("<PHP-7.4>", Php::V7_4.digest().to_string()),
+            ])
             .collect()
     }
 }

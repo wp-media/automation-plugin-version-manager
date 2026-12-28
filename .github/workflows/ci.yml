@@ -486,7 +486,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # Built before the engine is touched, so a compile error fails fast.
       - name: Build the engine, image and container tests
-        run: cargo test -p apvm-container --locked --test engine_e2e --test image_e2e --test run_e2e --no-run
+        run: cargo test -p apvm-container --locked --test engine_e2e --test image_e2e --test run_e2e --test upkeep_e2e --no-run
       # A session of the user's systemd for Podman (else it has no limits), and
       # a mirror on the runner that gets each image from Docker Hub once. A
       # limit of Docker Hub ends the job here, under that name.
@@ -508,6 +508,11 @@ jobs:
       - name: Container E2E
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: tests/e2e/container/ci.sh test run_e2e
+      # What `apvm container clean` removes, beside images, containers, tags and a
+      # volume of the user's.
+      - name: Upkeep E2E
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: tests/e2e/container/ci.sh test upkeep_e2e
       - name: Engine logs
         if: failure()
         run: tests/e2e/container/ci.sh logs
