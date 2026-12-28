@@ -1,0 +1,5 @@
+shift 3
+for id; do
+    grep -v "^$id|" "$state/containers" >"$state/left" || :
+    mv "$state/left" "$state/containers"
+done

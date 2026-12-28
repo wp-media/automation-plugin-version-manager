@@ -13,7 +13,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use apvm_container::upkeep::{Cleaned, Purpose, Status, clean, status};
+use apvm_container::upkeep::{Cleaned, Purpose, Status, Thing, clean, status};
 use apvm_container::{Engine, Kind, Php};
 
 use common::engine;
@@ -127,12 +127,12 @@ async fn start_over(engine: &Engine) {
     let kind = Some(engine.kind());
     let mut kept = clean(kind, &[], false).await.expect("a clean-up").kept;
     // Containers first, then the images, a base after those on it
-    kept.sort_by_key(|kept| (!kept.is_container, kept.name.ends_with("-base")));
+    kept.sort_by_key(|kept| (kept.kind != Thing::Container, kept.name.ends_with("-base")));
     for kept in kept {
-        let remove: &[&str] = if kept.is_container {
-            &["rm", "-f", "-v"]
-        } else {
-            &["image", "rm"]
+        let remove: &[&str] = match kept.kind {
+            Thing::Container => &["rm", "-f", "-v"],
+            Thing::Image => &["image", "rm"],
+            Thing::Volume => &["volume", "rm"],
         };
         run(engine, &[remove, &[kept.name.as_str()]].concat()).await;
     }

@@ -9,6 +9,10 @@
     {
       "kind": "reference",
       "message": "branch 'develop' @ 4cb2e9d (local: <SCRATCH>/repo)"
+    },
+    {
+      "kind": "container_advice",
+      "message": "Safer: add --container (docker is installed, but gave no usable answer in time: check that it runs). The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code."
     }
   ]
 }

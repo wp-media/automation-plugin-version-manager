@@ -222,6 +222,11 @@ impl Builder for WpRocketBuilder {
     // Commands and Setup
     // =========================================================================
 
+    /// Windows has no rsync and zip: apvm copies and packs the files there itself.
+    fn has_windows_way(&self) -> bool {
+        true
+    }
+
     fn tool_dependencies(&self) -> Vec<ToolDependency> {
         // On Unix, rsync and zip are required as external shell tools.
         // On Windows, they are replaced by pure Rust implementations

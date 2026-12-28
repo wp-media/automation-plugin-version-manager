@@ -62,6 +62,14 @@ const ANSWERS = {
     fi`,
 };
 
+/** How it answers with a store: the scripts that `FakeEngine::store` uses too. */
+const STORE = Object.fromEntries(
+  ['image-ls', 'image-inspect', 'image-rm', 'ps', 'volume', 'rm'].map((call) => [
+    call,
+    readFileSync(join(ROOT, 'tests/support/fake-engine-store', call), 'utf8'),
+  ]),
+);
+
 /**
  * Child-script prelude, after `dir`, the folder of everything, was defined.
  * Defines, besides `PROCESS_PRELUDE`'s: `at` (a path in `dir`), `rocket` (a
@@ -71,7 +79,9 @@ const ANSWERS = {
  * `until` and `engine(name)`. This installs a fake one, with
  * `answer(call, script)`, `calls()`, `builds()` (of each build container so far
  * the `folder` of its record and its `pid`, 0 if not known yet), `containers()`
- * (those pids) and `letGo()` (whether each one's stdin ended).
+ * (those pids), `letGo()` (whether each one's stdin ended), `store(images,
+ * containers, volumes)` (from now on it has these, as rows like those of
+ * `FakeEngine::store`, and builds nothing) and `stored(kind)` (the rows left).
  */
 const STAGE = `
   ${PROCESS_PRELUDE}
@@ -131,8 +141,17 @@ const STAGE = `
     const builds = () => records()
       .filter(({ args }) => args[0] === 'run' && args.join(' ').includes('keeper'))
       .map(({ folder }) => ({ folder, pid: pidOf(folder) }));
+    const stored = (kind) => fs.readFileSync(path.join(state, kind), 'utf8').split('\\n').slice(0, -1);
+    const store = (images, containers = [], volumes = []) => {
+      for (const [kind, rows] of Object.entries({ images, containers, volumes })) {
+        fs.writeFileSync(path.join(state, kind), rows.map((row) => row + '\\n').join(''));
+      }
+      for (const call of Object.keys(STORE)) answer(call, STORE[call]);
+    };
     return {
       state,
+      store,
+      stored,
       answer,
       calls: () => records().map(({ args }) => args),
       builds,
@@ -185,6 +204,7 @@ function script(dir: string, body: string): string {
     const dir = ${JSON.stringify(dir)};
     const { FAKE_ENGINE, MOUNTS } = ${JSON.stringify(files)};
     const ANSWERS = ${JSON.stringify(ANSWERS)};
+    const STORE = ${JSON.stringify(STORE)};
     ${STAGE}
     const ending = () => fs.writeFileSync(at('ends'), String(Date.now()));
     (async () => { ${body} })().then(ending, (err) => {

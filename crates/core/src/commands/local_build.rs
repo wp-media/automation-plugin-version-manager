@@ -476,7 +476,7 @@ async fn build_variants(
         strip_credentials: ctx.untrusted,
         step_limit: ctx.request.limits.step,
         token: ctx.token,
-        check_php: ctx.request.check_php,
+        advisor: ctx.request.advisor.as_ref(),
         place: Place::of(ctx.request),
     };
     let delivery = Delivery::Output(ctx.request.output_dir.as_path());

@@ -23,11 +23,13 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, IsTerminal};
 
-use apvm_core::projects::{Project, ProjectRegistry};
-use apvm_core::{Error, ForkApproval};
+use apvm_core::projects::Project;
+use apvm_core::{Advisor, Error, ForkApproval};
 use apvm_sites::printable;
 
+use super::advice::{CONTAINER_ADVICE, on_refusal, private_libraries};
 use super::container::advice;
+use super::json::BuildNotes;
 use crate::color::{self, Color};
 use crate::prompt;
 
@@ -45,6 +47,31 @@ pub enum BuildFailure {
     /// not bindable to a commit, or changed since approved. The message
     /// says what to do.
     NotApproved(String),
+    /// Either of them, where a container is recommended
+    /// ([`super::advice::on_refusal`]).
+    Advised {
+        /// Why it failed.
+        failure: Box<BuildFailure>,
+        /// The advice, a line after the message.
+        advice: String,
+    },
+}
+
+impl BuildFailure {
+    /// This failure with `advice` after its message, if there is some.
+    ///
+    /// # Arguments
+    ///
+    /// * `advice` - From [`super::advice::on_refusal`]
+    fn advised(self, advice: Option<&str>) -> Self {
+        match advice {
+            Some(advice) => Self::Advised {
+                failure: Box::new(self),
+                advice: advice.to_string(),
+            },
+            None => self,
+        }
+    }
 }
 
 impl fmt::Display for BuildFailure {
@@ -65,6 +92,7 @@ impl fmt::Display for BuildFailure {
                     .try_for_each(|line| write!(f, "\n{line}"))
             }
             Self::NotApproved(message) => f.write_str(message),
+            Self::Advised { failure, advice } => write!(f, "{failure}\n{advice}"),
         }
     }
 }
@@ -136,6 +164,7 @@ impl std::error::Error for BuildFailure {
         match self {
             Self::Core(error) => error.source(),
             Self::NotApproved(_) => None,
+            Self::Advised { failure, .. } => failure.source(),
         }
     }
 }
@@ -283,12 +312,12 @@ impl Untrusted {
     ///
     /// * `commit` - The commit a yes approves
     /// * `registry` - The plugin's registry repository (`owner/repo`)
-    /// * `in_container` - Whether it would be built in a container
-    fn prompt(&self, commit: &str, registry: &str, in_container: bool) -> String {
+    /// * `place` - Where it would be built
+    fn prompt(&self, commit: &str, registry: &str, place: Place<'_>) -> String {
         match self {
-            Self::Fork(fork) => fork_prompt(fork, commit, registry, in_container),
-            Self::Local(refusal) => local::prompt(refusal, commit, registry, in_container),
-            Self::SourceRepo(repo) => source_repo::prompt(repo, commit, registry, in_container),
+            Self::Fork(fork) => fork_prompt(fork, commit, registry, place),
+            Self::Local(refusal) => local::prompt(refusal, commit, registry, place),
+            Self::SourceRepo(repo) => source_repo::prompt(repo, commit, registry, place),
         }
     }
 
@@ -311,6 +340,30 @@ impl Untrusted {
     }
 }
 
+/// Where refused code would be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place<'a> {
+    /// In a container.
+    Container,
+    /// On this system, with the advice to use a container, if there is some.
+    System(Option<&'a str>),
+}
+
+impl<'a> Place<'a> {
+    /// The place the core refused.
+    ///
+    /// # Arguments
+    ///
+    /// * `in_container` - Whether it is a container
+    /// * `advice` - The advice for a build on this system
+    fn of(in_container: bool, advice: Option<&'a str>) -> Self {
+        match in_container {
+            true => Self::Container,
+            false => Self::System(advice),
+        }
+    }
+}
+
 /// What a yes to a question means: whose scripts run where, and what they can
 /// do there. The three questions share it.
 ///
@@ -318,30 +371,33 @@ impl Untrusted {
 ///
 /// * `whose` - Whose scripts: `that fork's`, `that code's`
 /// * `registry` - The plugin's registry repository (`owner/repo`)
-/// * `in_container` - Whether they would run in a container
+/// * `place` - Where they would run
 ///
 /// # Returns
 ///
 /// Its lines, but for the first one indented as in the question, without the
 /// last one's end.
-fn what_runs(whose: &str, registry: &str, in_container: bool) -> String {
-    if in_container {
+fn what_runs(whose: &str, registry: &str, place: Place<'_>) -> String {
+    let Place::System(advice) = place else {
         let libraries =
             gets_libraries(registry).map_or_else(String::new, |line| format!("\n   {line}"));
-        format!(
+        return format!(
             "Building it runs {whose} npm/composer scripts in a container: they cannot read your \
              files,\n   \
              keys or token, but they can reach the internet, your network and services on this \
              machine.\n   \
              The zip holds this code: continue only if you trust it on the sites you install it on.\
              {libraries}"
-        )
-    } else {
-        format!(
-            "Building it runs {whose} npm/composer scripts on this machine, with your\n   \
-             permissions (files, SSH keys, tokens). Continue only if you trust this code."
-        )
-    }
+        );
+    };
+    // A sentence a line, as the rest of the question has short ones
+    let advice = advice.map_or_else(String::new, |advice| {
+        format!("\n   {}", advice.replace(". ", ".\n   "))
+    });
+    format!(
+        "Building it runs {whose} npm/composer scripts on this machine, with your\n   \
+         permissions (files, SSH keys, tokens). Continue only if you trust this code.{advice}"
+    )
 }
 
 /// What code of others gets in a container besides itself, if its plugin needs
@@ -351,18 +407,8 @@ fn what_runs(whose: &str, registry: &str, in_container: bool) -> String {
 ///
 /// * `registry` - The plugin's registry repository (`owner/repo`)
 fn gets_libraries(registry: &str) -> Option<String> {
-    let known = ProjectRegistry::with_known_projects();
-    let project = known
-        .list()
-        .find(|project| registry_name(project) == registry)?;
-    let count = project.builder.private_libraries().len();
-    (count > 0).then(|| {
-        format!(
-            "It also gets the {count} private libraries {} needs, with their history, and could \
-             send them out.",
-            project.name
-        )
-    })
+    let libraries = private_libraries(|project| registry_name(project) == registry)?;
+    Some(format!("It also gets {libraries}."))
 }
 
 /// What a refused fork PR is: the fields of [`Error::ForkNotApproved`].
@@ -376,14 +422,28 @@ struct Fork {
     head_label: Option<String>,
 }
 
+/// What [`run_approved`] has to know of a build besides how to run it.
+#[derive(Clone, Copy)]
+pub struct Terms<'a> {
+    /// `--trust-fork`: start with [`ForkApproval::Any`], never ask.
+    pub trust: bool,
+    /// The plugin's registry repository (`owner/repo`).
+    pub registry: &'a str,
+    /// Whether a container may be recommended when the build is refused. It
+    /// changes neither what is asked nor what an answer does.
+    pub advisor: &'a Advisor,
+    /// Keeps that advice for the document or the run log; `None`: nobody needs
+    /// it.
+    pub told: Option<&'a BuildNotes>,
+}
+
 /// Run `attempt` under the user's approval of untrusted code: the whole
 /// prompt/approve/retry flow (see the module docs). At most one retry: a
 /// refusal under any approval but [`ForkApproval::Deny`] is final.
 ///
 /// # Arguments
 ///
-/// * `trust` - `--trust-fork`: start with [`ForkApproval::Any`], never ask
-/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `terms` - What to know of it
 /// * `ask` - Asks the question ([`Ask`])
 /// * `attempt` - Runs the build with an approval; its `bool` is `true` on
 ///   the first run only (a retry must not repeat what the first one showed)
@@ -398,8 +458,7 @@ struct Fork {
 /// [`next_step`]); [`BuildFailure::Core`] for any other error, and when the
 /// question cannot be asked or answered (I/O).
 pub async fn run_approved<T, F, Fut>(
-    trust: bool,
-    registry: &str,
+    terms: Terms<'_>,
     ask: Ask<'_>,
     mut attempt: F,
 ) -> Result<T, BuildFailure>
@@ -407,11 +466,27 @@ where
     F: FnMut(ForkApproval, bool) -> Fut,
     Fut: Future<Output = apvm_core::Result<T>>,
 {
-    let mut approval = initial_approval(trust);
+    let mut approval = initial_approval(terms.trust);
     let mut first = true;
     loop {
         let result = attempt(approval.clone(), first).await;
-        match next_step(result, &approval, registry, &mut *ask)? {
+        let advice = match &result {
+            Err(error) => {
+                let is_it = |project: &Project| registry_name(project) == terms.registry;
+                on_refusal(error, terms.advisor, is_it).await
+            }
+            Ok(_) => None,
+        };
+        if let (Some(told), Some(advice)) = (terms.told, &advice) {
+            told.add(CONTAINER_ADVICE, advice);
+        }
+        match next_step(
+            result,
+            &approval,
+            terms.registry,
+            advice.as_deref(),
+            &mut *ask,
+        )? {
             Step::Done(output) => return Ok(output),
             Step::Retry(next) => {
                 approval = next;
@@ -443,6 +518,8 @@ pub fn initial_approval(trust: bool) -> ForkApproval {
 /// * `result` - The attempt's result
 /// * `approval` - The approval it ran with
 /// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `advice` - To use a container ([`on_refusal`]): in the question, or
+///   after a refusal nobody was asked about
 /// * `ask` - Asks the question ([`Ask`])
 ///
 /// # Returns
@@ -464,6 +541,7 @@ fn next_step<T>(
     result: apvm_core::Result<T>,
     approval: &ForkApproval,
     registry: &str,
+    advice: Option<&str>,
     ask: Ask<'_>,
 ) -> Result<Step<T>, BuildFailure> {
     match result {
@@ -476,7 +554,8 @@ fn next_step<T>(
             in_container,
         }) if *approval == ForkApproval::Deny => {
             let Some(commit) = commit else {
-                return Err(BuildFailure::NotApproved(unknown_commit_message(pr)));
+                let refused = BuildFailure::NotApproved(unknown_commit_message(pr));
+                return Err(refused.advised(advice));
             };
             let fork = Fork {
                 pr,
@@ -484,10 +563,11 @@ fn next_step<T>(
                 head_label,
             };
             let untrusted = Untrusted::Fork(fork);
-            approve(&untrusted, commit, registry, in_container, ask).map(Step::Retry)
+            let place = Place::of(in_container, advice);
+            approve(&untrusted, commit, registry, place, ask).map(Step::Retry)
         }
         Err(error @ Error::LocalRepoNotTrusted { .. }) => {
-            local_step(error, approval, registry, ask).map(Step::Retry)
+            local_step(error, approval, registry, advice, ask).map(Step::Retry)
         }
         Err(Error::SourceRepoNotTrusted {
             repo,
@@ -496,12 +576,12 @@ fn next_step<T>(
             in_container,
         }) if *approval == ForkApproval::Deny => {
             let Some(commit) = commit else {
-                return Err(BuildFailure::NotApproved(
-                    source_repo::unknown_commit_message(&repo, &reference),
-                ));
+                let message = source_repo::unknown_commit_message(&repo, &reference);
+                return Err(BuildFailure::NotApproved(message).advised(advice));
             };
             let untrusted = Untrusted::SourceRepo(repo);
-            approve(&untrusted, commit, registry, in_container, ask).map(Step::Retry)
+            let place = Place::of(in_container, advice);
+            approve(&untrusted, commit, registry, place, ask).map(Step::Retry)
         }
         Err(Error::SourceRepoApprovalStale {
             repo,
@@ -528,7 +608,8 @@ fn next_step<T>(
         }) => Err(BuildFailure::NotApproved(local::stale_message(
             &path, &approved, &current,
         ))),
-        Err(other) => Err(BuildFailure::Core(other)),
+        // Only for a platform that cannot build the plugin there is some left
+        Err(other) => Err(BuildFailure::Core(other).advised(advice)),
     }
 }
 
@@ -543,6 +624,7 @@ fn next_step<T>(
 /// * `error` - The core's [`Error::LocalRepoNotTrusted`]
 /// * `approval` - The approval the attempt ran with
 /// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `advice` - As for [`next_step`]
 /// * `ask` - Asks the question ([`Ask`])
 ///
 /// # Returns
@@ -558,6 +640,7 @@ fn local_step(
     error: Error,
     approval: &ForkApproval,
     registry: &str,
+    advice: Option<&str>,
     ask: Ask<'_>,
 ) -> Result<ForkApproval, BuildFailure> {
     // The core never refuses under `Any`; if it did, asking could loop.
@@ -586,7 +669,8 @@ fn local_step(
         ))),
         _ => {
             let untrusted = Untrusted::Local(refusal);
-            approve(&untrusted, commit, registry, in_container, ask)
+            let place = Place::of(in_container, advice);
+            approve(&untrusted, commit, registry, place, ask)
         }
     }
 }
@@ -598,7 +682,7 @@ fn local_step(
 /// * `untrusted` - The refused code
 /// * `commit` - The full commit SHA a yes approves
 /// * `registry` - The plugin's registry repository (`owner/repo`)
-/// * `in_container` - Whether it would be built in a container
+/// * `place` - Where it would be built
 /// * `ask` - Asks the question ([`Ask`])
 ///
 /// # Returns
@@ -614,16 +698,20 @@ fn approve(
     untrusted: &Untrusted,
     commit: String,
     registry: &str,
-    in_container: bool,
+    place: Place<'_>,
     ask: Ask<'_>,
 ) -> Result<ForkApproval, BuildFailure> {
-    let question = untrusted.prompt(&commit, registry, in_container);
+    let question = untrusted.prompt(&commit, registry, place);
     match ask(&question).map_err(Error::Io)? {
         Some(true) => Ok(ForkApproval::Commit(commit)),
         Some(false) => Err(BuildFailure::NotApproved(untrusted.declined())),
-        None => Err(BuildFailure::NotApproved(
-            untrusted.non_interactive(registry),
-        )),
+        None => {
+            let refused = BuildFailure::NotApproved(untrusted.non_interactive(registry));
+            Err(refused.advised(match place {
+                Place::System(advice) => advice,
+                Place::Container => None,
+            }))
+        }
     }
 }
 
@@ -637,14 +725,14 @@ fn approve(
 /// * `fork` - The refused fork PR
 /// * `commit` - The commit a yes approves (shown shortened)
 /// * `registry` - The plugin's registry repository (`owner/repo`)
-/// * `in_container` - Whether it would be built in a container
-fn fork_prompt(fork: &Fork, commit: &str, registry: &str, in_container: bool) -> String {
+/// * `place` - Where it would be built
+fn fork_prompt(fork: &Fork, commit: &str, registry: &str, place: Place<'_>) -> String {
     format!(
         "⚠  PR #{pr} comes from a fork ({origin}), not from {registry}.\n   \
          {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
-        runs = what_runs("that fork's", registry, in_container),
+        runs = what_runs("that fork's", registry, place),
         pr = fork.pr,
         origin = fork_origin(fork),
         commit = short(commit),
@@ -730,13 +818,29 @@ pub fn short(commit: &str) -> String {
 mod tests {
     use std::cell::RefCell;
 
+    use apvm_core::container::{Kind, Presence};
+
     use super::*;
+    use crate::commands::inventory::Note;
     use crate::prompt;
 
     /// The head commit of the fork PR in these tests.
     const SHA: &str = "c45bc8f0123456789abcdef0123456789abcdef0";
     /// The registry repository in these tests.
     const REGISTRY: &str = "wp-media/wp-rocket";
+
+    /// Recommends nothing.
+    const SILENT: Advisor = Advisor::warn_only();
+
+    /// The terms of a build of [`REGISTRY`]'s plugin.
+    fn terms(trust: bool, advisor: &Advisor) -> Terms<'_> {
+        Terms {
+            trust,
+            registry: REGISTRY,
+            advisor,
+            told: None,
+        }
+    }
 
     /// The core's refusal of PR #9172 from a fork at `commit`.
     fn not_approved(commit: Option<&str>) -> Error {
@@ -784,7 +888,7 @@ mod tests {
                 asked = question.to_string();
                 Ok(Some(false))
             };
-            let step = next_step::<()>(Err(refusal), &ForkApproval::Deny, registry, &mut ask);
+            let step = next_step::<()>(Err(refusal), &ForkApproval::Deny, registry, None, &mut ask);
             assert!(matches!(step, Err(BuildFailure::NotApproved(_))));
             asked
         };
@@ -842,7 +946,8 @@ mod tests {
                     asked = question.to_string();
                     Ok(Some(true))
                 };
-                let step = next_step::<()>(Err(refusal), &ForkApproval::Deny, REGISTRY, &mut ask);
+                let step =
+                    next_step::<()>(Err(refusal), &ForkApproval::Deny, REGISTRY, None, &mut ask);
                 let approved = Step::Retry(ForkApproval::Commit(SHA.to_string()));
                 assert_eq!(step.expect("approved"), approved);
                 let expected = if is_inside {
@@ -876,7 +981,7 @@ mod tests {
             questions.borrow_mut().push(question.to_string());
             ask(question)
         };
-        let result = run_approved(trust, REGISTRY, &mut recording, |approval, first| {
+        let result = run_approved(terms(trust, &SILENT), &mut recording, |approval, first| {
             attempts.borrow_mut().push((approval.clone(), first));
             // A regression that retries forever fails here instead of hanging.
             assert!(attempts.borrow().len() <= 2, "more than one retry");
@@ -914,6 +1019,217 @@ mod tests {
         }
     }
 
+    /// The refusal of a platform that cannot build the plugin.
+    fn elsewhere() -> Error {
+        Error::PlatformUnsupported {
+            project: "imagify".into(),
+            platform: "windows".into(),
+            reason: "Build it in a container.".into(),
+        }
+    }
+
+    /// What the core refuses first is advised about with `advisor`, and
+    /// answered `answer`: how it ends, what was asked and what is kept.
+    async fn run_advised(
+        advisor: &Advisor,
+        refusal: &dyn Fn() -> Error,
+        answer: Option<bool>,
+    ) -> (Result<ForkApproval, BuildFailure>, Vec<String>, Vec<Note>) {
+        let mut questions = Vec::new();
+        let mut ask = |question: &str| {
+            questions.push(question.to_string());
+            Ok(answer)
+        };
+        let told = BuildNotes::default();
+        let terms = Terms {
+            told: Some(&told),
+            ..terms(false, advisor)
+        };
+        let result = run_approved(terms, &mut ask, |approval, _| async {
+            match approval {
+                ForkApproval::Deny => Err(refusal()),
+                given => Ok(given),
+            }
+        })
+        .await;
+        (result, questions, told.take(true))
+    }
+
+    #[tokio::test]
+    async fn the_advice_is_in_the_question_or_after_a_refusal_nobody_was_asked_about() {
+        let tail = [
+            "The scripts then run in a container and cannot read your files, keys or token.",
+            "They still reach the internet and your network, and the zip still holds this code.",
+        ];
+        for (presence, first) in [
+            (Presence::Usable(Kind::Docker), "Safer: add --container."),
+            (
+                Presence::Silent(Kind::Podman),
+                "Safer: add --container (podman is installed, but gave no usable answer in time: \
+                 check that it runs).",
+            ),
+            (
+                Presence::Absent { wanted: None },
+                "Safer: install Docker, or Podman 4.0 or later, and add --container.",
+            ),
+            (
+                Presence::Absent {
+                    wanted: Some(Kind::Podman),
+                },
+                "Safer: install podman 4.0 or later, or choose no engine (apvm config unset \
+                 container-engine), and add --container.",
+            ),
+        ] {
+            let advisor = Advisor::knowing(presence);
+            let lines = [first, tail[0], tail[1]];
+            let note = Note {
+                kind: "container_advice",
+                message: lines.join(" "),
+            };
+            for index in 0..3 {
+                let refusal = || refusals(false).into_iter().nth(index).expect("three");
+                let (plain, unadvised, nothing) = run_advised(&SILENT, &refusal, None).await;
+                assert!(nothing.is_empty());
+
+                let (result, asked, told) = run_advised(&advisor, &refusal, None).await;
+                let refused = result.expect_err("nobody to ask").to_string();
+                let expected = format!("{}\n{}", plain.expect_err("refused"), note.message);
+                assert_eq!(refused, expected);
+                assert_eq!(told, std::slice::from_ref(&note));
+                // Asked as before, but for the lines before the commit's
+                let commit = "   Commit: c45bc8f\nBuild it? [y/N] ";
+                let (before, _) = unadvised[0].split_once(commit).expect("a commit");
+                let lines = lines.map(|line| format!("   {line}\n")).concat();
+                assert_eq!(asked, [format!("{before}{lines}{commit}")]);
+
+                let (result, _, told) = run_advised(&advisor, &refusal, Some(false)).await;
+                let declined = result.expect_err("declined").to_string();
+                assert!(!declined.contains("--container"), "{declined}");
+                assert_eq!(told, std::slice::from_ref(&note));
+                let (result, asked, _) = run_advised(&advisor, &refusal, Some(true)).await;
+                assert_eq!(result.expect("built"), ForkApproval::Commit(SHA.into()));
+                assert_eq!(asked.len(), 1);
+            }
+        }
+    }
+
+    /// Who follows the advice gives them to that code: in the question a line
+    /// more, and after the refusal.
+    #[tokio::test]
+    async fn the_advice_tells_of_the_private_libraries_that_the_code_would_get() {
+        let line = "They also get the 3 private libraries backwpup needs, with their history, and \
+                    could send them out.";
+        let advisor = Advisor::knowing(Presence::Usable(Kind::Docker));
+        for (registry, count) in [("wp-media/backwpup-pro", 1), (REGISTRY, 0)] {
+            for index in 0..3 {
+                for answer in [None, Some(false)] {
+                    let told = BuildNotes::default();
+                    let terms = Terms {
+                        told: Some(&told),
+                        registry,
+                        ..terms(false, &advisor)
+                    };
+                    let mut asked = String::new();
+                    let mut ask = |question: &str| {
+                        asked = question.to_string();
+                        Ok(answer)
+                    };
+                    let refuse = |_, _| async {
+                        Err::<(), _>(refusals(false).into_iter().nth(index).expect("three"))
+                    };
+                    let refused = run_approved(terms, &mut ask, refuse).await;
+                    let refused = refused.expect_err("refused").to_string();
+                    let end = format!("holds this code.\n   {line}\n   Commit: ");
+                    assert_eq!(asked.matches(&end).count(), count, "{asked}");
+                    let after = if answer.is_none() { count } else { 0 };
+                    assert_eq!(refused.matches(line).count(), after, "{refused}");
+                    let notes = told.take(true);
+                    assert_eq!(notes[0].message.ends_with(line), count == 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_known_commit_the_advice_follows_the_refusal() {
+        let advisor = Advisor::knowing(Presence::Absent { wanted: None });
+        let refusals: [&dyn Fn() -> Error; 2] = [&|| not_approved(None), &|| source_refused(None)];
+        for refusal in refusals {
+            let (result, asked, told) = run_advised(&advisor, refusal, Some(true)).await;
+            let refused = result.expect_err("no commit to approve").to_string();
+            assert!(
+                refused.contains("\nSafer: install Docker, or Podman"),
+                "{refused}"
+            );
+            assert_eq!((asked.len(), told.len()), (0, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_container_is_recommended_for_one_or_where_it_would_not_help() {
+        let advisor = Advisor::knowing(Presence::Usable(Kind::Docker));
+        for index in 0..3 {
+            let refusal = || refusals(true).into_iter().nth(index).expect("three");
+            for answer in [None, Some(false)] {
+                let (result, asked, told) = run_advised(&advisor, &refusal, answer).await;
+                let refused = result.expect_err("refused").to_string();
+                assert!(
+                    !format!("{refused}{asked:?}").contains("Safer"),
+                    "{refused}"
+                );
+                assert!(told.is_empty());
+            }
+        }
+        let broken = || Error::Build("npm ci".into());
+        let (result, _, told) = run_advised(&advisor, &broken, None).await;
+        assert_eq!(
+            result.expect_err("broken").to_string(),
+            broken().to_string()
+        );
+        assert!(told.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_platform_that_cannot_build_it_is_followed_by_how_to_add_a_container() {
+        for (presence, line) in [
+            (
+                Presence::Usable(Kind::Podman),
+                "Add --container (podman is ready).",
+            ),
+            (
+                Presence::Silent(Kind::Docker),
+                "Add --container (docker is installed, but gave no usable answer in time: check that \
+                 it runs).",
+            ),
+            (
+                Presence::Absent { wanted: None },
+                "Install Docker, or Podman 4.0 or later, and add --container.",
+            ),
+            (
+                Presence::Foreign {
+                    wanted: Some(Kind::Docker),
+                },
+                "Let docker work with Docker (DOCKER_HOST, docker context), or choose no engine \
+                 (apvm config unset container-engine), and add --container.",
+            ),
+        ] {
+            let advisor = Advisor::knowing(presence);
+            let (result, asked, told) = run_advised(&advisor, &elsewhere, Some(true)).await;
+            let refused = result.expect_err("refused");
+            assert_eq!(refused.to_string(), format!("{}\n{line}", elsewhere()));
+            assert!(asked.is_empty());
+            let note = Note {
+                kind: "container_advice",
+                message: line.into(),
+            };
+            assert_eq!(told, [note]);
+        }
+        let (result, _, told) = run_advised(&SILENT, &elsewhere, None).await;
+        let refused = result.expect_err("refused").to_string();
+        assert_eq!(refused, elsewhere().to_string());
+        assert!(told.is_empty());
+    }
+
     #[test]
     fn fork_prompt_names_the_fork_the_registry_and_the_commit() {
         let fork = Fork {
@@ -922,7 +1238,7 @@ mod tests {
             head_label: Some("jay23606:fix".to_string()),
         };
         assert_eq!(
-            fork_prompt(&fork, SHA, REGISTRY, false),
+            fork_prompt(&fork, SHA, REGISTRY, Place::System(None)),
             "⚠  PR #9172 comes from a fork (jay23606/wp-rocket), not from wp-media/wp-rocket.\n   \
              Building it runs that fork's npm/composer scripts on this machine, with your\n   \
              permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
@@ -949,7 +1265,7 @@ mod tests {
             &fork(Some("a/r\n\u{1b}[2J"), None),
             "\u{202e}x",
             REGISTRY,
-            false,
+            Place::System(None),
         );
         assert!(prompt.contains("(a/r\\u{a}\\u{1b}[2J)"), "{prompt}");
         assert!(prompt.contains("Commit: \\u{202e}x\n"), "{prompt}");
@@ -1028,7 +1344,7 @@ mod tests {
         };
         let mut attempts = 0;
         let mut yes = |_: &str| Ok(Some(true));
-        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+        let result: Result<(), _> = run_approved(terms(false, &SILENT), &mut yes, |approval, _| {
             attempts += 1;
             // A regression that retries forever fails here instead of hanging.
             assert!(attempts <= 2, "more than one retry");
@@ -1155,7 +1471,13 @@ mod tests {
                 asked = true;
                 Ok(Some(true))
             };
-            let step = next_step::<()>(Err(not_approved(Some(SHA))), &approval, REGISTRY, &mut ask);
+            let step = next_step::<()>(
+                Err(not_approved(Some(SHA))),
+                &approval,
+                REGISTRY,
+                None,
+                &mut ask,
+            );
             assert!(
                 matches!(step, Err(BuildFailure::Core(Error::ForkNotApproved { .. }))),
                 "{approval:?}"
@@ -1233,7 +1555,7 @@ mod tests {
     async fn a_local_repository_that_moved_after_the_approval_is_refused() {
         let mut attempts = 0;
         let mut yes = |_: &str| Ok(Some(true));
-        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+        let result: Result<(), _> = run_approved(terms(false, &SILENT), &mut yes, |approval, _| {
             attempts += 1;
             // A regression that retries forever fails here instead of hanging.
             assert!(attempts <= 2, "more than one retry");
@@ -1279,7 +1601,7 @@ mod tests {
             asked += 1;
             Ok(Some(true))
         };
-        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+        let result: Result<(), _> = run_approved(terms(false, &SILENT), &mut yes, |approval, _| {
             attempts.push(approval.clone());
             assert!(attempts.len() <= 2, "more than one retry");
             async move {
@@ -1312,7 +1634,13 @@ mod tests {
             asked = true;
             Ok(Some(true))
         };
-        let step = next_step::<()>(Err(local_refused()), &ForkApproval::Any, REGISTRY, &mut ask);
+        let step = next_step::<()>(
+            Err(local_refused()),
+            &ForkApproval::Any,
+            REGISTRY,
+            None,
+            &mut ask,
+        );
         assert!(
             matches!(
                 step,
@@ -1342,7 +1670,7 @@ mod tests {
                 approved: SHA.to_string(),
                 current: "869d030".repeat(5) + "869d0",
             };
-            let step = next_step::<()>(Err(stale), &approval, REGISTRY, &mut ask);
+            let step = next_step::<()>(Err(stale), &approval, REGISTRY, None, &mut ask);
             let Err(BuildFailure::NotApproved(message)) = step else {
                 panic!("{approval:?}: expected a refusal, got {step:?}");
             };
@@ -1451,7 +1779,7 @@ mod tests {
     async fn a_source_repo_that_moved_after_the_approval_is_refused() {
         let mut attempts = 0;
         let mut yes = |_: &str| Ok(Some(true));
-        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+        let result: Result<(), _> = run_approved(terms(false, &SILENT), &mut yes, |approval, _| {
             attempts += 1;
             // A regression that retries forever fails here instead of hanging.
             assert!(attempts <= 2, "more than one retry");
@@ -1488,7 +1816,7 @@ mod tests {
                     Ok(Some(true))
                 };
                 let stale = source_stale(current.as_deref());
-                let step = next_step::<()>(Err(stale), &approval, REGISTRY, &mut ask);
+                let step = next_step::<()>(Err(stale), &approval, REGISTRY, None, &mut ask);
                 assert!(
                     matches!(&step, Err(BuildFailure::NotApproved(message))
                         if message.starts_with("Repository jay23606/wp-rocket changed since")),
@@ -1512,7 +1840,7 @@ mod tests {
                     Ok(Some(true))
                 };
                 let refused = Err(source_refused(commit));
-                let step = next_step::<()>(refused, &approval, REGISTRY, &mut ask);
+                let step = next_step::<()>(refused, &approval, REGISTRY, None, &mut ask);
                 assert!(
                     matches!(
                         step,
@@ -1541,7 +1869,7 @@ mod tests {
             questions.push(question.to_string());
             Ok(Some(true))
         };
-        let result = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+        let result = run_approved(terms(false, &SILENT), &mut yes, |approval, _| {
             let outcome = gates(&approval);
             async move { outcome }
         })

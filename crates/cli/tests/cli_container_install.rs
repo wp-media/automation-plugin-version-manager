@@ -298,25 +298,23 @@ fn a_config_file_that_can_not_be_read_stops_the_build_and_not_the_plan() {
             "no",
         ),
     ] {
-        let is_read = option != ["--no-container"];
-        let count = usize::from(is_read);
         let dry_run = [ROCKET, &["--dry-run"], option].concat();
         let before = shop.lab.run_logs();
         let out = shop.run(&dry_run, 0);
         let (text, errors) = (stdout(&out), stderr(&out));
         assert!(text.contains(source), "{option:?}: {text}");
-        assert_eq!(errors.matches(warning).count(), count, "{errors}");
+        assert_eq!(errors.matches(warning).count(), 1, "{errors}");
         // Why, and where
         let reason = "invalid type: string \"ghp_FAKESECRET\", expected a boolean";
         let is_whole = errors.contains(reason) && errors.contains("config.json");
-        assert_eq!(is_whole, is_read, "{errors}");
+        assert!(is_whole, "{errors}");
         let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
         assert!(build_line(&log).ends_with(logged), "{option:?}: {log}");
 
         let planned = lab::json(&shop.run(&[&dry_run[..], &["--json"]].concat(), 0));
         assert_eq!(planned["source"]["container"], field);
         let warnings = planned["warnings"].as_array().expect("warnings");
-        assert_eq!(warnings.len(), count, "{planned}");
+        assert_eq!(warnings.len(), 1, "{planned}");
 
         // The build is refused with any of them
         let out = shop.run(&[ROCKET, &["--json"], option].concat(), 1);
@@ -326,7 +324,7 @@ fn a_config_file_that_can_not_be_read_stops_the_build_and_not_the_plan() {
         let told = notices
             .iter()
             .filter(|it| it["kind"] == "config_unreadable");
-        assert_eq!(told.count(), count, "{document}");
+        assert_eq!(told.count(), 1, "{document}");
         for told in [planned, document] {
             assert!(!told.to_string().contains("SECRET"), "{told}");
         }
@@ -380,6 +378,101 @@ fn code_of_others_is_asked_about_as_for_a_container_and_yes_to_the_plan_is_no_an
     assert!(told.contains("; not cached; in a container)"), "{told}");
     assert_eq!(shop.places(), [true]);
     assert_eq!(shop.lab.wp_plugins(), "wp-rocket inactive\n");
+}
+
+/// The advice of a build on this system: in the question or after the refusal,
+/// else before its commands; `-y` changes neither. In the run log and the
+/// document too.
+#[test]
+fn an_install_on_this_system_advises_a_container_once_and_logs_it() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let safer = "Safer: add --container. The scripts then run in a container and cannot read your \
+        files, keys or token. They still reach the internet and your network, and the zip still \
+        holds this code.";
+    let logged = |log: &str| {
+        let lines = log.lines().filter_map(|line| line.split_once(" advice: "));
+        let lines: Vec<_> = lines.map(|(_, advice)| advice.to_string()).collect();
+        lines
+    };
+    let origin = "https://github.com/jay/wp-rocket";
+    git(&shop.repo, &["remote", "add", "origin", origin]);
+    let repo = shop.repo.to_str().expect("UTF-8");
+    let clone = [
+        "wp-rocket",
+        "HEAD",
+        "--ver",
+        "1.0",
+        "--repo",
+        repo,
+        "--force",
+    ];
+
+    // Nobody to ask
+    for (more, count) in [(&["-y"][..], 1), (&["-y", "--no-container"], 0)] {
+        let before = shop.lab.run_logs();
+        let args = [&clone[..], more, &["--json"]].concat();
+        let out = shop.run(&args, 1);
+        let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+        assert_eq!(logged(&log), vec![safer; count], "{log}");
+        assert!(log.contains("failed: not_approved: Local repository"));
+        let errors = stderr(&out);
+        assert_eq!(errors.matches(safer).count(), count, "{errors}");
+        let document = lab::json(&out);
+        let error = document["error"]["message"].as_str().expect("text");
+        assert!(error.ends_with("re-run with --trust-fork to build it"));
+        let notice = json!({"kind": "container_advice", "message": safer});
+        let notices = document["notices"].as_array().expect("notices");
+        let told = notices.iter().filter(|it| **it == notice).count();
+        assert_eq!(told, count, "{document}");
+    }
+    shop.assert_site_untouched();
+
+    // In the question
+    let asked = calls(&docker);
+    let args = [&clone[..], &["-y"]].concat();
+    for (answer, exit) in [(&b"n\n"[..], 1), (b"y\n", 0)] {
+        let before = shop.lab.run_logs();
+        let terminal = Terminal::with(b"").then_at("[y/N]", answer);
+        let out = terminal.run_on(shop.command(&args), Streams::ALL);
+        let told = terminal.told().replace("\r\n", "\n");
+        assert_eq!(out.status.code(), Some(exit), "{told}");
+        let lines = format!("   {}\n   Commit: ", safer.replace(". ", ".\n   "));
+        assert!(told.contains(&lines), "{told}");
+        assert_eq!(told.matches("--container").count(), 1, "{told}");
+        let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+        assert_eq!(logged(&log), [safer], "{log}");
+    }
+    assert_eq!(calls(&docker), 3 * asked, "one look for each command");
+
+    // Approved up front, then trusted code with another PHP
+    let (_, errors, log) = {
+        let before = shop.lab.run_logs();
+        let out = shop.run(&[&args[..], &["--trust-fork"]].concat(), 0);
+        let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+        (stdout(&out), stderr(&out), log)
+    };
+    assert!(errors.contains(&format!("⚠ {safer}\n")), "{errors}");
+    assert_eq!(logged(&log), [safer]);
+
+    let main = shop.repo.join("wp-rocket.php");
+    let source = fs::read_to_string(&main).expect("the plugin");
+    fs::write(main, source.replace("PHP: 7.4", "PHP: 8.0")).expect("the plugin");
+    git(&shop.repo, &["commit", "-q", "-a", "-m", "PHP 8.0"]);
+    let advice = "To build with PHP 8.0, add --container (docker is ready).";
+    let (_, errors, log) = shop.install(&[]);
+    assert!(errors.contains(&format!("⚠ {advice}\n")), "{errors}");
+    assert!(!errors.contains("Safer"), "{errors}");
+    let logged = logged(&log);
+    assert_eq!(logged.len(), 2, "{log}");
+    assert!(logged[0].starts_with("This system builds with PHP 7.4"));
+    assert_eq!(logged[1], advice);
+
+    // Nothing to build
+    let asked = calls(&docker);
+    let (_, errors, _) = shop.install(&[]);
+    assert!(!errors.contains(advice), "{errors}");
+    assert_eq!(calls(&docker), asked);
 }
 
 /// The three private libraries of BackWPup: the question names them (T7), and

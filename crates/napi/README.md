@@ -219,7 +219,7 @@ console.log(output.container); // { php: '7.4', engine: 'docker' }
 |---|---|
 | `container` in the options of `build()`, `warmCache()` and `installBuild()`, and in the last argument of [`buildFrom*()`](#convenience-methods) | `true`: in a container; `false`: on this system; absent or `null`: the instance's default |
 | `container` in [`ApvmConfig`](#apvmconfig) | The instance's default (`false` if absent) |
-| `containerEngine` in `ApvmConfig` | `'docker'` or `'podman'`: the only one to use. Absent: the first that can be used, Docker before Podman. Only there: a call that builds refuses it (`InvalidArg`) |
+| `containerEngine` in `ApvmConfig` | `'docker'` or `'podman'`: the only one to use, by `containerStatus()` and `cleanContainers()` too. Absent: the first that can be used, Docker before Podman. Only there: a call that builds or cleans refuses it (`InvalidArg`) |
 
 The CLI's settings (`apvm config set container …`) are not read.
 
@@ -227,11 +227,11 @@ The CLI's settings (`apvm config set container …`) are not read.
 
 - **Code of others:** an untrusted fork PR, `repoPath` or `fromRepo`.
 - **This system's PHP is not the plugin's lowest** ([why it matters](#the-systems-php)): the container has the lowest PHP the plugin supports, read from `Requires PHP` in its main file at the built commit.
-- **Windows:** `imagify` can only be built this way there. The other plugins are packaged there in a way of their own; in a container as on macOS and Linux.
+- **Windows:** `imagify` can only be built this way there. `wp-rocket` is packaged there in another way; in a container as on macOS and Linux.
 
 **What it protects, and what not.** The scripts cannot read this machine's files, environment and keys, nor apvm's token, licenses and cache: nothing is mounted, and only the sources of the built commit go in. But they **reach the internet, your network and services on this machine**, can send the sources away, on a cloud server probably also reach its metadata service, and see the proxy addresses of the engine's settings, a password in them included. The zip holds what they made: it is only as trustworthy as its code, on every site that gets it. So code of others is refused as on the system until `approvedForkCommit` or `trustFork` approves it. If the engine's own settings give every container something of this machine (Podman's `volumes`, `mounts`, `devices`), such code is not built at all (`hostMounts`).
 
-**What it costs.** The first build makes an image: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by the engine. Another PHP version adds about 40 to 65 MB. A `container_image` event tells the numbers before the download, `image: { engine, download, peak, kept }` (the last three in bytes), only of what is missing; nothing asks, so abort the [`signal`](#cancelling) to stop it. The CLI removes the images (`apvm container clean`). A build has at most 4 GiB of memory, and no fixed limit of disk while it runs. The container and its volume are removed when the build ends.
+**What it costs.** The first build makes an image: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by the engine. Another PHP version adds about 40 to 65 MB. A `container_image` event tells the numbers before the download, `image: { engine, download, peak, kept }` (the last three in bytes), only of what is missing; nothing asks, so abort the [`signal`](#cancelling) to stop it. [`cleanContainers()`](#what-apvm-keeps-in-the-engine) removes the images. A build has at most 4 GiB of memory, and no fixed limit of disk while it runs. The container and its volume are removed when the build ends.
 
 - **Never on this system instead:** without a usable engine the build rejects.
 - **BackWPup** needs three private libraries. apvm fetches them on this system with `githubToken`, also for a `repoPath` build, and copies them in; the token stays outside. Without a token that can read them, or without a `composer.lock` that names their archives, the build rejects with `GenericFailure` (code of others is told of in a `warning` event: it gets them too). Versions before 4.1.1 need other private libraries and cannot be built this way.
@@ -247,6 +247,30 @@ Errors have `err.reason` and `err.engine` (`'docker'`, `'podman'`, or `null` whe
 |---|---|
 | `ContainerUnavailable` | `insideContainer`; `noEngine` (none installed, or not the chosen one); `notRunning` (it does not answer); `noPermission` (this user may not use Docker); `notDocker` (`docker` works with another engine); `tooOld` (Podman before 4.0) |
 | `ContainerFailed` | `notSupported` (the plugin has no container build); `phpUnknown` (it needs a newer PHP than this version has); `image` (it could not be made: download limit, network, …); `start`; `hostMounts` (above); `diskFull`; `died` (the container ended, or a step was killed, most likely for memory); `badResult` (no usable zip) |
+
+#### What apvm keeps in the engine
+
+```ts
+const { engine, problem, images, bytes } = await apvm.containerStatus();
+console.log(problem ? problem.message : `${engine}: ${images.length} images, ${bytes} bytes`);
+
+const preview = await apvm.cleanContainers({ dryRun: true }); // removes nothing
+const { bytesFreed, kept } = await apvm.cleanContainers();
+for (const { name, message } of kept) console.log(`${name} stays: ${message}`);
+```
+
+| Method | CLI | Resolves with |
+|---|---|---|
+| `apvm.containerStatus()` | `apvm container status` | `JsContainerStatus`: `{ inside, engine, context, address, otherEngine, problem, images, leftoverContainers, leftoverVolumes, bytes }`. Changes nothing |
+| `apvm.cleanContainers(options?)` | `apvm container clean [--dry-run]` | `JsContainerCleanReport`: `{ dryRun, engine, context, address, otherEngine, imagesRemoved, containersRemoved, volumesRemoved, bytesFreed, kept }`. Removes apvm's images, also those of other versions, and its leftover containers and volumes; the next build makes its image again. No prompt: the call is the consent |
+
+Both look into the engine that the instance's builds would use, whatever its `container`; `otherEngine` is installed too, and left alone. Sizes are in bytes.
+
+- **Without a usable engine** a status resolves: `problem: { reason, message }` has the reasons of `ContainerUnavailable`, `engine` is the one it is about (or `null`), `inside` tells that apvm runs in a container itself. `cleanContainers()` rejects with `ContainerUnavailable`; if the engine stopped answering midway, the message says that something may be gone already.
+- **`images`** (and `imagesRemoved`): `{ tag, kind, php, bytes, created, current, shared }`. `kind` is `'base'`, `'php'`, or, left over, `'nameless'` or `'download'`; `current: false` is of another apvm version, or `nameless`. `bytes` is without the image it stands on, so they add up. `shared: true`: an image of your own has all of it too, so removing it frees nothing, and `bytesFreed` leaves it out.
+- **`kept`**, what stays of apvm's: `{ kind: 'image' | 'container' | 'volume', name, reason, message }`. `reason` is `running` or `starting` (containers), `in_use` (by any container), `needed` (an image on it stays), `making` (an image is being made), `young` (under 10 minutes old, an image may just be being made with it) or `refused` (by the engine; `message` has its words, if known; the only one for a volume). The call resolves all the same. Later versions may add reasons.
+- **Options are read strictly:** an unknown key (`dryrun`), a `dryRun` that is no boolean (`undefined` and `null` too), or anything but a plain object rejects with `InvalidArg`, and nothing is asked or removed. `undefined` or `null` as the whole argument means no options: it removes.
+- **Time:** seconds; with an engine that hangs, at most a minute for a status and about 5 for a clean-up. Neither can be cancelled. When the process or worker ends during a clean-up, some of it may be gone.
 
 #### Time limits
 
@@ -900,14 +924,14 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
 | `BuildTimedOut`                  | `GenericFailure`  | The build reached a [time limit](#time-limits); `err.code` is the variant's name, with `timeoutMs` and `step` (`null`: the whole build) |
 | `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
-| `Container`                      | `GenericFailure`  | The build cannot run [in a container](#builds-in-a-container), or did not end well there; `err.code` is `ContainerUnavailable` or `ContainerFailed`, with `reason` and `engine` |
+| `Container`                      | `GenericFailure`  | The build cannot run [in a container](#builds-in-a-container), or did not end well there, or [`cleanContainers()`](#what-apvm-keeps-in-the-engine) has no engine; `err.code` is `ContainerUnavailable` or `ContainerFailed`, with `reason` and `engine` |
 | `PlatformUnsupported`            | `GenericFailure`  | The plugin cannot be built on this platform (`installBuild()`: before any site is contacted); a release is downloaded all the same |
 | `Cache`                          | `GenericFailure`  | `warmCache()` of an untrusted fork PR (such builds are never cached) |
 | `Update`, `Uninstall`, `Skill`   | `GenericFailure`  | CLI-only, mapped for completeness |
 
 A call aborted through its [`signal`](#cancelling) rejects with `err.code` `BuildCancelled`; no Rust error stands for it.
 
-Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
+Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)); so does `cleanContainers()`. `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
 
 ```ts
 try {
@@ -995,7 +1019,7 @@ main().catch(console.error);
 
 - **`apvm.rs`** — Main `Apvm` class exposed to JS. Wraps `apvm_core::Apvm` in `Arc` for safe concurrent access.
 - **`config.rs`** — `ApvmConfig` JS object mapped to `apvm_config::Config`.
-- **`container.rs`** — Builds in a container: an instance's defaults, where a call's build runs, and their JS types.
+- **`container.rs`** — Builds in a container: an instance's defaults, where a call's build runs, and their JS types. **`container_upkeep.rs`** — `containerStatus()` and `cleanContainers()`: views of `apvm_core::container::upkeep`.
 - **`types.rs`** — All JS-compatible types: `JsBuildOutput`, `JsBuildEvent`, `JsBuildPhase`, etc.
 - **`progress.rs`** — Bridges `ProgressReporter` trait to a JS callback via `ThreadsafeFunction`.
 - **`abort.rs`** — Cancels a call when its `AbortSignal` aborts: adds the listener, and removes it before the promise settles.
@@ -1033,6 +1057,6 @@ npm run build:debug
 npm test
 ```
 
-Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, time limits, cancelling (`abort.test.ts`), licenses (`license.test.ts`), builds in a container (`container.test.ts`, with a fake engine: no test reaches a real one), the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR`, `APVM_INVENTORY` and `APVM_LICENSES` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
+Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, time limits, cancelling (`abort.test.ts`), licenses (`license.test.ts`), builds in a container and what they leave in the engine (`container.test.ts`, with a fake engine: no test reaches a real one), the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR`, `APVM_INVENTORY` and `APVM_LICENSES` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
 
 For full TypeScript type definitions, see [`index.d.ts`](../../index.d.ts) in the repository root.

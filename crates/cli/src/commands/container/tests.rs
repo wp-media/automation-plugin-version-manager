@@ -120,8 +120,8 @@ fn an_engine_elsewhere_is_told_without_its_user() {
 #[test]
 fn a_reason_of_several_lines_stays_with_its_item() {
     let kept = Kept {
+        kind: Thing::Image,
         name: "localhost/apvm-build:x-base".into(),
-        is_container: false,
         why: Why::Refused {
             said: Some(Shown::text("one\ntwo")),
         },
@@ -180,6 +180,9 @@ fn an_image_whose_time_is_not_known_has_a_row_too() {
     assert!(image_rows(&images).ends_with(
         "left over, without a name; an image of yours has it too: removing it frees nothing\n"
     ));
-    assert_eq!((size(&images), freed(&images)), (2048, 1024));
-    assert_eq!(freed_text(&images), "1.0 KiB freed");
+    let cleaned = Cleaned {
+        images: images.to_vec(),
+        ..cleaned(Vec::new())
+    };
+    assert_eq!(freed_text(&cleaned), "1.0 KiB freed");
 }

@@ -38,8 +38,8 @@ use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::git::GitHubRepo;
 use apvm_core::projects::ProjectRegistry;
 use apvm_core::{
-    Apvm, ArtifactOrigin, BuildLimits, ForkApproval, License, LocalOrigin, ProducedArtifact,
-    RefSource, ResolvedRef, Result,
+    Advisor, Apvm, ArtifactOrigin, BuildLimits, ForkApproval, License, LocalOrigin,
+    ProducedArtifact, RefSource, ResolvedRef, Result,
 };
 use apvm_sites::printable;
 
@@ -51,7 +51,7 @@ use crate::color::{self, Color};
 use crate::status;
 
 pub use approval::BuildFailure;
-use container::{BuildContainerArgs, Placed};
+use container::{BuildContainerArgs, Placed, Recommend};
 use json::BuildNotes;
 
 /// The longest time limit `--timeout` and `--step-timeout` take, and
@@ -252,6 +252,8 @@ pub struct BuildSetup<'a> {
     /// Tells whether apvm runs in a container itself, where that default is
     /// not followed.
     pub is_inside: fn() -> bool,
+    /// Makes what recommends a container for a build without one.
+    pub recommend: Recommend,
 }
 
 /// Read `--timeout` or `--step-timeout` (`apvm wp install`: `--build-timeout`
@@ -388,6 +390,9 @@ struct Job {
     /// Where it runs: the same for an approved retry, as the question was about
     /// exactly that.
     placed: Placed,
+    /// Tells about a build on this system. One for all attempts, so an engine
+    /// is looked for once.
+    advisor: Advisor,
 }
 
 /// How a run of `apvm build` is shown.
@@ -762,6 +767,13 @@ impl BuildArgs {
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
         let placed = self.container.place(setup.containers, setup.is_inside);
+        let advisor = self.container.advisor(
+            &placed,
+            project,
+            setup.containers,
+            setup.is_inside,
+            setup.recommend,
+        );
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).
@@ -769,17 +781,21 @@ impl BuildArgs {
         let job = Job {
             license,
             placed,
+            advisor,
             ..self.job(builder, local)
         };
         self.announce(builder, &job, view);
 
         let registry = approval::registry_name(project);
-        let result = approval::run_approved(
-            self.origin.trust_fork,
-            &registry,
-            ask,
-            |approval, show_reference| self.attempt(apvm, &job, approval, view, show_reference),
-        )
+        let terms = approval::Terms {
+            trust: self.origin.trust_fork,
+            registry: &registry,
+            advisor: &job.advisor,
+            told: view.notes.as_ref(),
+        };
+        let result = approval::run_approved(terms, ask, |approval, show_reference| {
+            self.attempt(apvm, &job, approval, view, show_reference)
+        })
         .await?;
         // Separates the live/header area from what follows.
         view.say("");
@@ -983,8 +999,8 @@ impl BuildArgs {
     /// from "none"), the variants
     /// ([`resolve_variants`](Self::resolve_variants)), the normalized ref,
     /// the absolute output directory (empty when warming), where the code
-    /// comes from and the time limits. No license, and on this system:
-    /// [`run`](Self::run) adds both.
+    /// comes from and the time limits. No license, on this system, and
+    /// nothing to recommend: [`run`](Self::run) adds these.
     ///
     /// # Arguments
     ///
@@ -1005,6 +1021,7 @@ impl BuildArgs {
             limits: self.limits(),
             license: None,
             placed: Placed::default(),
+            advisor: Advisor::warn_only(),
         }
     }
 
@@ -1057,6 +1074,8 @@ impl BuildArgs {
         let view = view.clone();
         let plugin = self.plugin.clone();
         let is_nested = job.placed.is_nested;
+        // Only after a question, which had the advice
+        let is_retry = !show_reference;
         if view.verbose {
             // Verbose mode: print everything, no spinner
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
@@ -1064,7 +1083,7 @@ impl BuildArgs {
                     view.keep(event, &suffix);
                     verbose_event(event, &suffix);
                     let show = |warning: &BuildEvent| verbose_event(warning, "");
-                    advice::tell(&plugin, event, view.notes.as_ref(), &show);
+                    advice::tell(&plugin, event, is_retry, view.notes.as_ref(), &show);
                     let show = |line: &str| status::print_line(line);
                     container::tell(event, is_nested, view.notes.as_ref(), &show);
                 }
@@ -1084,7 +1103,7 @@ impl BuildArgs {
                         view.say(&spinner_reference(line, &suffix))
                     });
                     let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
-                    advice::tell(&plugin, event, view.notes.as_ref(), &show);
+                    advice::tell(&plugin, event, is_retry, view.notes.as_ref(), &show);
                     let show = |line: &str| sp.suspend(|| status::print_line(line));
                     container::tell(event, is_nested, view.notes.as_ref(), &show);
                 }
@@ -1120,8 +1139,8 @@ impl BuildArgs {
     }
 
     /// The core request of a cache warm: the job's version, variants, time
-    /// limits and place, and `approval`. It has no output directory and no
-    /// `--no-cache`. The system's PHP is checked.
+    /// limits, place and advisor, and `approval`. It has no output directory and
+    /// no `--no-cache`.
     ///
     /// # Arguments
     ///
@@ -1134,14 +1153,14 @@ impl BuildArgs {
             .fork_approval(approval)
             .limits(job.limits)
             .container(job.placed.request.clone())
-            .check_php(true)
+            .advise(Some(job.advisor.clone()))
     }
 
     /// The core request of a build: the job's version, variants (the same
     /// resolved set for registry and `--repo` builds), output and time limits, the
     /// per-invocation cache override, `approval`, the local repository for
-    /// `--repo`, the other repository for `--from-repo`, the license and the
-    /// place. The system's PHP is checked.
+    /// `--repo`, the other repository for `--from-repo`, the license, the place
+    /// and the advisor.
     ///
     /// # Arguments
     ///
@@ -1162,7 +1181,7 @@ impl BuildArgs {
         .limits(job.limits)
         .license(job.license.clone())
         .container(job.placed.request.clone())
-        .check_php(true)
+        .advise(Some(job.advisor.clone()))
     }
 
     /// Print the results summary for a normal build ([`build_summary`]).
@@ -2144,23 +2163,28 @@ mod tests {
         let args = parse_build(&["--timeout", "120", "--step-timeout", "60"]).expect("valid");
         let seen = std::cell::RefCell::new(Vec::new());
         let mut yes = |_: &str| Ok(Some(true));
-        let result =
-            approval::run_approved(false, "wp-media/wp-rocket", &mut yes, |approval, _| {
-                let refused = approval == ForkApproval::Deny;
-                seen.borrow_mut().push(requested_limits(&args, approval));
-                async move {
-                    if refused {
-                        return Err(apvm_core::Error::ForkNotApproved {
-                            pr: 7,
-                            head_repo: None,
-                            head_label: None,
-                            commit: Some("c".repeat(40)),
-                            in_container: false,
-                        });
-                    }
-                    Ok(())
+        let terms = approval::Terms {
+            trust: false,
+            registry: "wp-media/wp-rocket",
+            advisor: &Advisor::warn_only(),
+            told: None,
+        };
+        let result = approval::run_approved(terms, &mut yes, |approval, _| {
+            let refused = approval == ForkApproval::Deny;
+            seen.borrow_mut().push(requested_limits(&args, approval));
+            async move {
+                if refused {
+                    return Err(apvm_core::Error::ForkNotApproved {
+                        pr: 7,
+                        head_repo: None,
+                        head_label: None,
+                        commit: Some("c".repeat(40)),
+                        in_container: false,
+                    });
                 }
-            });
+                Ok(())
+            }
+        });
         result.await.expect("built once approved");
         assert_eq!(seen.into_inner(), [[limits(120, 60); 2]; 2]);
     }

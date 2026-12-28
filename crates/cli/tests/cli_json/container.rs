@@ -48,6 +48,10 @@ pub const ROWS: &[Row] = &[
                 ..sample(with_users_copies, &[])
             },
             Sample {
+                case: "refused",
+                ..sample(volume_refused, &[])
+            },
+            Sample {
                 case: "nothing",
                 ..sample(empty, &[])
             },
@@ -67,7 +71,14 @@ fn with_images() -> Option<Scene> {
     Some(scene)
 }
 
-/// The same, with a build that runs.
+/// The same, which does not remove the volume.
+fn volume_refused() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    engine_with_images(scene.sandbox(), "docker").refuse_volumes();
+    Some(scene)
+}
+
+/// A Docker with images of apvm's and a build that runs.
 fn at_work() -> Option<Scene> {
     let scene = Scene::bare()?;
     engine_at_work(scene.sandbox(), "docker");

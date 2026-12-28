@@ -12,6 +12,8 @@
 //! - **Cancellable**: `build()` and `warmCache()` take an `AbortSignal`.
 //! - **Containers**: with `container`, a build's commands run in a throwaway
 //!   container of Docker or Podman, with the plugin's lowest PHP.
+//!   `apvm.containerStatus()` and `apvm.cleanContainers()` tell and remove what
+//!   apvm keeps there, at parity with `apvm container`.
 //! - **Type-safe**: Full TypeScript type definitions are generated automatically.
 //! - **Error-safe**: All Rust errors are converted to JavaScript exceptions
 //!   without crashing the Node.js process.
@@ -81,6 +83,7 @@ mod cache_input;
 mod cache_types;
 mod config;
 mod container;
+mod container_upkeep;
 mod error;
 mod intrinsics;
 mod license;

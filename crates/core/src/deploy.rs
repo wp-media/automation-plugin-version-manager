@@ -48,7 +48,7 @@ use crate::build::progress::ProgressReporter;
 use crate::commands::container::{container_possible, may_be_release};
 use crate::commands::licensed::refuse_install_in_cache;
 use crate::commands::{
-    BuildLimits, BuildOutput, BuildRequest, ContainerRequest, ContainerUse, ForkApproval,
+    Advisor, BuildLimits, BuildOutput, BuildRequest, ContainerRequest, ContainerUse, ForkApproval,
     LocalSource, is_release_ref, may_download_release,
 };
 use crate::error::{Error, Result, limit_text};
@@ -509,10 +509,10 @@ pub struct BuildPackageRequest {
     /// ([`LicenseError::NotSupported`](crate::LicenseError::NotSupported)).
     /// Default `None`.
     pub license: Option<License>,
-    /// Tell when the system's PHP is not the lowest one the plugin supports
-    /// (as [`BuildRequest::check_php`]). Not in [`Self::log_line`]: it changes
-    /// nothing that is built. Default `false`.
-    pub check_php: bool,
+    /// Tell what is to know about a build on this system (as
+    /// [`BuildRequest::advisor`]). Not in [`Self::log_line`]: it changes
+    /// nothing that is built. Default `None`.
+    pub advisor: Option<Advisor>,
     /// Build in a container (as [`BuildRequest::container`]). Default `None`.
     /// A front end that runs the steps itself calls [`Self::check_possible`]
     /// before it contacts any site.
@@ -540,7 +540,7 @@ impl BuildPackageRequest {
             from_repo: None,
             limits: BuildLimits::default(),
             license: None,
-            check_php: false,
+            advisor: None,
             container: None,
         }
     }
@@ -608,11 +608,11 @@ impl BuildPackageRequest {
         self
     }
 
-    /// Tell when the system's PHP is not the plugin's lowest one. See
-    /// [`check_php`](Self::check_php).
+    /// Tell what is to know about a build on this system (`None`: nothing).
+    /// See [`advisor`](Self::advisor).
     #[must_use]
-    pub fn check_php(mut self, check_php: bool) -> Self {
-        self.check_php = check_php;
+    pub fn advise(mut self, advisor: Option<Advisor>) -> Self {
+        self.advisor = advisor;
         self
     }
 
@@ -1395,7 +1395,7 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 /// The build request of `request` into `dir`: the variants only for a
 /// project with several (a builder with fewer ignores them); the
 /// approval, the local source, the other repository, the time limits, the
-/// license, the question for the PHP and the container passed on as given.
+/// license, the advisor and the container passed on as given.
 ///
 /// # Arguments
 ///
@@ -1412,7 +1412,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .from_repo(request.from_repo.clone())
         .limits(request.limits)
         .license(request.license.clone())
-        .check_php(request.check_php)
+        .advise(request.advisor.clone())
         .container(request.container.clone())
 }
 

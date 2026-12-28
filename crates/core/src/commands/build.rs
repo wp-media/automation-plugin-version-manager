@@ -8,6 +8,7 @@ use crate::build::plugins::VersionOverride;
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
 use crate::cache_status::CacheStatus;
+use crate::commands::advisor::Advisor;
 use crate::commands::build_target::BuildTarget;
 use crate::commands::cache::{
     self, CacheKey, FastPathHit, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob,
@@ -93,12 +94,14 @@ pub struct BuildRequest {
     /// license, so it changes neither what is built nor what is reused.
     /// Default `None`.
     pub license: Option<License>,
-    /// Tell with a [`BuildEvent::SystemBuild`] when the build commands run with
-    /// another PHP than the lowest one the plugin supports. It never fails a
-    /// build. Asks `composer` for its PHP right before the first build command
-    /// (10 s at most), never for artifacts of the cache or a release. Default
-    /// `false`: nothing is asked or told.
-    pub check_php: bool,
+    /// Tell with a [`BuildEvent::SystemBuild`] what is to know about a build on
+    /// this system: another PHP than the lowest one the plugin supports, code
+    /// of others, and whether a container can be recommended. It never fails a
+    /// build. Asks `composer` for its PHP (10 s at most), and an engine only if
+    /// there is a reason ([`Advisor::presence`]), right before the first build
+    /// command; never for artifacts of the cache, a release, or a build in a
+    /// container. Default `None`: nothing is asked or told.
+    pub advisor: Option<Advisor>,
     /// Run the build commands in a container instead of on this system, or
     /// fail: never on the system instead. An engine is only asked once there
     /// is something to build, not for artifacts of the cache or a release.
@@ -128,7 +131,7 @@ impl BuildRequest {
             from_repo: None,
             limits: BuildLimits::default(),
             license: None,
-            check_php: false,
+            advisor: None,
             container: None,
         }
     }
@@ -193,11 +196,11 @@ impl BuildRequest {
         self
     }
 
-    /// Tell when the system's PHP is not the plugin's lowest one. See
-    /// [`check_php`](Self::check_php).
+    /// Tell what is to know about a build on this system (`None`: nothing).
+    /// See [`advisor`](Self::advisor).
     #[must_use]
-    pub fn check_php(mut self, check_php: bool) -> Self {
-        self.check_php = check_php;
+    pub fn advise(mut self, advisor: Option<Advisor>) -> Self {
+        self.advisor = advisor;
         self
     }
 
@@ -261,9 +264,9 @@ pub struct WarmRequest {
     /// How long the warm may take, its cache write included (see
     /// [`BuildLimits`]). Default: 1 h, and 30 min for each step.
     pub limits: BuildLimits,
-    /// Tell when the system's PHP is not the lowest one the plugin supports
-    /// (as [`BuildRequest::check_php`]). Default `false`.
-    pub check_php: bool,
+    /// Tell what is to know about a build on this system (as
+    /// [`BuildRequest::advisor`]). Default `None`.
+    pub advisor: Option<Advisor>,
     /// Build in a container (as [`BuildRequest::container`]), and warm the
     /// cache for such builds only. Default `None`.
     pub container: Option<ContainerRequest>,
@@ -280,7 +283,7 @@ impl WarmRequest {
             variants: Vec::new(),
             fork_approval: ForkApproval::Deny,
             limits: BuildLimits::default(),
-            check_php: false,
+            advisor: None,
             container: None,
         }
     }
@@ -316,11 +319,11 @@ impl WarmRequest {
         self
     }
 
-    /// Tell when the system's PHP is not the plugin's lowest one. See
-    /// [`check_php`](Self::check_php).
+    /// Tell what is to know about a build on this system (`None`: nothing).
+    /// See [`advisor`](Self::advisor).
     #[must_use]
-    pub fn check_php(mut self, check_php: bool) -> Self {
-        self.check_php = check_php;
+    pub fn advise(mut self, advisor: Option<Advisor>) -> Self {
+        self.advisor = advisor;
         self
     }
 
@@ -345,7 +348,7 @@ impl WarmRequest {
     ///
     /// `fork_approval` carries over unchanged, though an untrusted fork PR
     /// warm is refused before the gate (such builds are never cached);
-    /// `limits`, `check_php` and `container` carry over too.
+    /// `limits`, `advisor` and `container` carry over too.
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -360,7 +363,7 @@ impl WarmRequest {
             limits: self.limits,
             // Nothing is delivered that could carry one.
             license: None,
-            check_php: self.check_php,
+            advisor: self.advisor,
             container: self.container,
         }
     }
@@ -2313,7 +2316,7 @@ impl<'a> BuildCommand<'a> {
                 strip_credentials: target.strips_credentials(&resolved),
                 step_limit: request.limits.step,
                 token: self.config.github_token.as_deref(),
-                check_php: request.check_php,
+                advisor: request.advisor.as_ref(),
                 place: Place::of(request),
             };
             let keep = Delivery::KeepInWorkspace;
@@ -3954,15 +3957,17 @@ mod tests {
     }
 
     #[test]
-    fn requests_ask_about_the_php_only_when_told_to() {
+    fn requests_have_an_advisor_only_when_given_one() {
         let build = BuildRequest::new("p", "main", "/out");
-        assert!(!build.check_php);
-        assert!(build.check_php(true).check_php);
-        for asked in [false, true] {
+        assert_eq!(build.advisor, None);
+        let advisor = Advisor::knowing(apvm_container::Presence::Absent { wanted: None });
+        let given = build.advise(Some(advisor.clone()));
+        assert_eq!(given.advisor, Some(advisor.clone()));
+        for given in [None, Some(advisor)] {
             let warm = WarmRequest::new("p", "main");
-            assert!(!warm.check_php);
-            let lowered = warm.check_php(asked).into_build_request();
-            assert_eq!(lowered.check_php, asked, "a warm carries it over");
+            assert_eq!(warm.advisor, None);
+            let lowered = warm.advise(given.clone()).into_build_request();
+            assert_eq!(lowered.advisor, given, "a warm carries it over");
         }
     }
 

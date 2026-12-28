@@ -146,9 +146,10 @@ The key is absent when there are none.
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
+| `container_advice` | `build`, `wp install` | a build on this system would better run in a container (`--container`), and whether an engine is ready, silent or missing: for untrusted code (also when the question said it, or the build was refused), after `php_differs`, for WP Rocket and Imagify on Windows. One per build |
 | `container_image` | `build`, `wp install` | the image for builds in a container is made now, once: what is downloaded, needed and kept, by which engine |
 | `container_not_nested` | `build`, `wp install` | `container` is `true` in config, but apvm runs in a container itself, so it built there |
-| `config_unreadable` | `wp install` | the config file cannot be read or is not valid, so the build will be refused until it is repaired, with `--no-container` too. The plan goes on. Why is only on stderr, as it may quote a secret. Not told when `--no-container` is typed: the file is then read only by the build |
+| `config_unreadable` | `wp install` | the config file cannot be read or is not valid, so the build will be refused until it is repaired, with `--no-container` too. The plan goes on. Why is only on stderr, as it may quote a secret |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
 | `default_license_not_used` | `build`, `wp install` | a default license is set, but not used: never with `--json`, nor for installs. The zip has no license; `--license <NAME>` puts one into it, `--no-license` silences this |
 | `default_license_unusable` | `license add`, `edit`, `list`, `show`, `remove` | the default license can't be used, and why; or this change dropped one that was not stored any more |
@@ -292,7 +293,7 @@ container clean
   {container: {dry_run: bool, engine, context, address, other_engine,
                images_removed: [Image], containers_removed: [name], volumes_removed: [name],
                bytes_freed,
-               kept: [{kind: "image"|"container", name, reason, message}]}}
+               kept: [{kind: "image"|"container"|"volume", name, reason, message}]}}
 Image
   {tag, kind: "base"|"php"|"nameless"|"download", php: "7.4"|null, bytes,
    created: time|null, current: bool, shared: bool}
@@ -314,7 +315,7 @@ Image
   `bytes_freed` leaves it out.
 - `kept[].reason`: `running`, `starting` (containers), `in_use`, `needed` (an image on it
   stays), `making`, `young` (under 10 minutes, may just be being made), `refused` (by the
-  engine). Things that stay do not fail the command. The user's own are not listed.
+  engine; the only one for a volume). Things that stay do not fail the command. The user's own are not listed.
 - With `dry_run: true` nothing was removed, and the rest is what would be.
 
 ## license

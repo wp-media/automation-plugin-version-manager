@@ -10,7 +10,6 @@ use apvm_core::container::Error;
 use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Used};
 
 use super::settings::with_advice;
-use super::{freed, size};
 use crate::commands::inventory::Failure;
 use crate::commands::json::Reply;
 
@@ -107,7 +106,7 @@ struct CleanedView<'a> {
 /// Something that stays.
 #[derive(Serialize)]
 struct KeptView<'a> {
-    /// `image` or `container`.
+    /// `image`, `container` or `volume`.
     kind: &'static str,
     /// Its name.
     name: &'a str,
@@ -164,13 +163,9 @@ impl<'a> From<&'a Image> for ImageView<'a> {
 impl<'a> From<&'a Kept> for KeptView<'a> {
     /// The view of `kept`.
     fn from(kept: &'a Kept) -> Self {
-        let Kept {
-            name,
-            is_container,
-            why,
-        } = kept;
+        let Kept { kind, name, why } = kept;
         Self {
-            kind: if *is_container { "container" } else { "image" },
+            kind: kind.name(),
             name,
             reason: why.name(),
             message: why.to_string(),
@@ -211,7 +206,7 @@ pub fn status(status: &Status) -> Result<Reply, Failure> {
         images: images.iter().map(ImageView::from).collect(),
         leftover_containers: *leftover_containers,
         leftover_volumes: *leftover_volumes,
-        bytes: size(images),
+        bytes: status.bytes(),
     };
     Reply::document(&Document { container }, Ok(()))
 }
@@ -240,7 +235,7 @@ pub fn cleaned(cleaned: &Cleaned, dry_run: bool) -> Result<Reply, Failure> {
         images_removed: images.iter().map(ImageView::from).collect(),
         containers_removed: containers,
         volumes_removed: volumes,
-        bytes_freed: freed(images),
+        bytes_freed: cleaned.bytes_freed(),
         kept: kept.iter().map(KeptView::from).collect(),
     };
     Reply::document(&Document { container }, Ok(()))

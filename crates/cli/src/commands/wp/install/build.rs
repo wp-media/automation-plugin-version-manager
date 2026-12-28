@@ -35,8 +35,8 @@ use std::pin::Pin;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::projects::ProjectRegistry;
 use apvm_core::{
-    Apvm, BuildLimits, BuildPackageRequest, BuiltPackages, ForkApproval, License, LocalOrigin,
-    LocalSource,
+    Advisor, Apvm, BuildLimits, BuildPackageRequest, BuiltPackages, ForkApproval, License,
+    LocalOrigin, LocalSource,
 };
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
@@ -45,8 +45,8 @@ use apvm_sites::{SiteReporter, Targets, printable};
 
 use super::json::{BuildRecord, CacheUse, Finished, InContainer, Source, without_directory};
 use crate::commands::build::advice;
-use crate::commands::build::approval::{self, Ask};
-use crate::commands::build::container::{self, Placed};
+use crate::commands::build::approval::{self, Ask, Terms};
+use crate::commands::build::container::{self, Placed, Recommend};
 use crate::commands::build::json::BuildNotes;
 use crate::commands::build::{
     OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, shows_event,
@@ -75,10 +75,22 @@ pub type Connect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Apvm, Fail
 pub type CacheDir = Box<dyn Fn() -> Result<PathBuf, Failure>>;
 
 /// Reads from the config file whether builds run in a container, and with which
-/// engine: called before the plan, which shows it, for every build without
-/// `--no-container`. Its failure stops the build, not the plan
-/// ([`ApvmPackager::placed`]).
+/// engine: called before the plan, which shows it, for every build. Its
+/// failure stops the build, not the plan ([`ApvmPackager::placed`]).
 pub type Containers = Box<dyn Fn() -> Result<ContainerSettings, Failure>>;
+
+/// Where an install's build runs, fixed before the plan.
+#[derive(Debug)]
+pub struct Place {
+    /// Where, as far as it is known.
+    pub placed: Placed,
+    /// Tells about a build on this system.
+    pub advisor: Advisor,
+    /// Why the config file, which every build needs, could not be read.
+    pub unreadable: Option<Failure>,
+    /// Whether that file alone would tell where it is built.
+    pub is_unknown: bool,
+}
 
 /// What `apvm wp install <PLUGIN> <GIT_REF>` needs besides the sites.
 pub struct BuildContext {
@@ -94,6 +106,8 @@ pub struct BuildContext {
     ///
     /// [`BuildContainerArgs::place`]: container::BuildContainerArgs::place
     pub is_inside: fn() -> bool,
+    /// Makes what recommends a container for a build without one.
+    pub recommend: Recommend,
     /// Makes the apvm instance (its failure is the command's, `--json`
     /// included: [`Failure::unusable_config`] for the config file).
     pub connect: Connect,
@@ -246,6 +260,9 @@ pub struct ApvmPackager {
     /// Whether it is built here only because apvm runs in a container itself
     /// ([`Placed::is_nested`]).
     is_nested: bool,
+    /// Tells about a build on this system. One for all attempts, so an engine
+    /// is looked for once.
+    advisor: Advisor,
     /// Why the config file could not be read when the place was chosen
     /// ([`Self::placed`]).
     unreadable: RefCell<Option<Failure>>,
@@ -280,6 +297,7 @@ impl ApvmPackager {
             verbose: context.verbose,
             json,
             is_nested: false,
+            advisor: Advisor::warn_only(),
             unreadable: RefCell::new(None),
             is_place_unknown: false,
             notes: RefCell::new(Vec::new()),
@@ -325,22 +343,27 @@ impl ApvmPackager {
         self
     }
 
-    /// This packager building where `placed` says: every attempt at the same
+    /// This packager building where `place` says: every attempt at the same
     /// place, as the question about untrusted code was about exactly that.
     ///
     /// # Arguments
     ///
-    /// * `placed` - Where
-    /// * `unreadable` - Why the config file, which may ask for a container,
-    ///   could not be read. [`Packager::make`] then fails with it, even if the
-    ///   file can be read by then: nothing is built where nobody wanted it
+    /// * `place` - Where. With a [`Place::unreadable`] config file
+    ///   [`Packager::make`] fails, even if it can be read by then: nothing is
+    ///   built where nobody wanted it
     #[must_use]
-    pub fn placed(mut self, placed: Placed, unreadable: Option<Failure>) -> Self {
-        self.is_place_unknown = unreadable.is_some() && placed.request.is_none();
-        self.request = self.request.container(placed.request);
-        self.is_nested = placed.is_nested;
-        self.unreadable = RefCell::new(unreadable);
+    pub fn placed(mut self, place: Place) -> Self {
+        self.is_place_unknown = place.is_unknown;
+        self.request = self.request.container(place.placed.request);
+        self.is_nested = place.placed.is_nested;
+        self.advisor = place.advisor;
+        self.unreadable = RefCell::new(place.unreadable);
         self
+    }
+
+    /// What tells about its build on this system.
+    pub fn advisor(&self) -> &Advisor {
+        &self.advisor
     }
 
     /// What it builds: the request the plan's `Source` line and the run
@@ -423,7 +446,8 @@ impl ApvmPackager {
         approval: ForkApproval,
         show_reference: bool,
     ) -> apvm_core::Result<BuiltPackages> {
-        let request = self.request.clone().fork_approval(approval).check_php(true);
+        let request = self.request.clone().fork_approval(approval);
+        let request = request.advise(Some(self.advisor.clone()));
         let events = self.events(show_reference);
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
@@ -493,7 +517,9 @@ impl Events {
         let told = Some(&self.told);
         self.told.keep(event, &self.suffix);
         show_event(event, &self.suffix);
-        advice::tell(&self.plugin, event, told, &|warning| {
+        // A retry comes after a question, which had the advice
+        let is_retry = !self.show_reference;
+        advice::tell(&self.plugin, event, is_retry, told, &|warning| {
             show_event(warning, "");
         });
         container::tell(event, self.is_nested, told, show_line);
@@ -576,9 +602,14 @@ impl Packager for ApvmPackager {
         let registry = approval::registry_name(project);
         self.show(&format!("\n{}", build_header(&self.request)));
         let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
+        let terms = Terms {
+            trust: self.request.fork_approval == ForkApproval::Any,
+            registry: &registry,
+            advisor: &self.advisor,
+            told: Some(&self.told),
+        };
         let built = build_approved(
-            self.request.fork_approval == ForkApproval::Any,
-            &registry,
+            terms,
             &mut approval::ask_on_terminal,
             &note,
             |approval, first| self.attempt(&apvm, approval, first),
@@ -625,8 +656,7 @@ impl Packager for ApvmPackager {
 ///
 /// # Arguments
 ///
-/// * `trust` - `--trust-fork`
-/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `terms` - What to know of the build ([`Terms`])
 /// * `ask` - Asks the question ([`Ask`]; `None`: nobody can answer)
 /// * `note` - Takes a run log line
 /// * `build` - Runs one attempt with an approval; its `bool` is `true` on
@@ -643,8 +673,7 @@ impl Packager for ApvmPackager {
 /// no commit to bind, or changed since approved (never asked again); the
 /// build's error otherwise ([`Failure::from`]).
 pub async fn build_approved<T, F, Fut>(
-    trust: bool,
-    registry: &str,
+    terms: Terms<'_>,
     ask: Ask<'_>,
     note: &dyn Fn(&str),
     mut build: F,
@@ -660,7 +689,7 @@ where
         }
         build(approval, first)
     };
-    Ok(approval::run_approved(trust, registry, ask, attempt).await?)
+    Ok(approval::run_approved(terms, ask, attempt).await?)
 }
 
 /// The run log line of an approval given at the prompt: `build approved:

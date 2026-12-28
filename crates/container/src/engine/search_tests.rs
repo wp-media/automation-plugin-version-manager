@@ -25,6 +25,9 @@ const DOCKERS_CALLS: [&[&str]; 4] = [&["--version"], &CONTEXT, &ANSWERS, &SERVER
 /// The calls of a search that finds Podman.
 const PODMANS_CALLS: [&[&str]; 2] = [&["--version"], &ANSWERS];
 
+/// None is installed that could be used, and the user chose none.
+const NONE: Presence = Presence::Absent { wanted: None };
+
 /// How long advice may take here: long enough for a busy machine. The tests of
 /// time move the clock.
 const PATIENT: Duration = Duration::from_secs(60);
@@ -106,7 +109,8 @@ fn a_chosen_engine_is_the_only_one_tried() {
             wanted: Some(PODMAN)
         }
     );
-    assert_eq!(presence(&folder, Some(PODMAN)), Presence::Absent);
+    let wanted = Some(PODMAN);
+    assert_eq!(presence(&folder, wanted), Presence::Absent { wanted });
     assert_eq!(docker.calls(), Vec::<Vec<String>>::new());
 
     FakeEngine::install(folder.path(), "podman");
@@ -124,7 +128,7 @@ fn without_any_engine_there_is_none() {
     let folder = folder();
     let missing = Error::NoEngine { wanted: None };
     assert_eq!(find(&folder, None).expect_err("none"), missing);
-    assert_eq!(presence(&folder, None), Presence::Absent);
+    assert_eq!(presence(&folder, None), NONE);
     // Not even a `PATH`
     let nowhere = Search {
         path: None,
@@ -264,7 +268,7 @@ fn dockers_program_at_a_podman_is_left_for_podmans_own() {
     docker.answer("version", PODMAN_SERVICE);
     for wanted in [None, Some(DOCKER)] {
         assert_eq!(find(&folder, wanted).expect_err("a Podman"), at_podman());
-        assert_eq!(presence(&folder, wanted), Presence::Absent);
+        assert_eq!(presence(&folder, wanted), Presence::Foreign { wanted });
     }
     assert_eq!(docker.calls()[..4], DOCKERS_CALLS);
 
@@ -275,6 +279,11 @@ fn dockers_program_at_a_podman_is_left_for_podmans_own() {
         find(&folder, Some(DOCKER)).expect_err("chosen"),
         at_podman()
     );
+
+    // One that is too old is no way out: Docker's program still is the matter
+    podman.answer("--version", "echo 'podman version 3.4.4'");
+    assert_eq!(presence(&folder, None), Presence::Foreign { wanted: None });
+    podman.answer("--version", "echo 'podman version 5.4.2'");
 
     // Its own program is the way out, so what is wrong with that is told
     podman.answer("ps", "echo 'Error: broken' >&2; exit 125");
@@ -360,9 +369,14 @@ fn a_podman_before_4_is_never_used() {
                 let found = runtime().block_on(search.find(None));
                 assert_eq!(found.expect_err(version), too_old(version));
             }
-            assert_eq!(presence(&folder, None), Presence::Absent);
+            assert_eq!(presence(&folder, None), NONE);
+            let wanted = Kind::ALL.into_iter().find(|kind| kind.name() == name);
+            assert_eq!(presence(&folder, wanted), Presence::Absent { wanted });
         }
-        assert!(podman.calls().iter().all(|call| call[0] == "--version"));
+        // Under Docker's name, advice asks for its context before it is known
+        let harmless = ["--version", "context"];
+        let asked = podman.calls();
+        assert!(asked.iter().all(|call| harmless.contains(&&*call[0])));
         for version in ["4.0.0", "4.0.0-dev", "10.1"] {
             podman.answer("--version", &format!("echo 'podman version {version}'"));
             assert_eq!(find(&folder, None).expect(version).kind(), PODMAN);
@@ -506,6 +520,71 @@ fn two_hanging_engines_delay_advice_by_its_limit_together() {
             assert_all_gone(recorded_pids(&pids), "an engine").await;
         });
     });
+}
+
+/// Each program of a pair ends only once the other one was started: one after
+/// the other they would take all the time there is. So a machine where each
+/// needs a quarter of a second has a usable engine.
+#[test]
+fn advice_asks_at_once_what_does_not_depend_on_each_other() {
+    must_end(|| {
+        let folder = folder();
+        let docker = FakeEngine::install(folder.path(), "docker");
+        let meet = |call: &str, other: &str, answer: &str| {
+            let at = folder.path().display();
+            let wait = format!("until [ -e '{at}/{other}' ]; do sleep 0.02; done");
+            docker.answer(call, &format!("touch '{at}/{call}'; {wait}; {answer}"));
+        };
+        let version = "echo 'Docker version 29.10.2, build 57d3ebd'";
+        let context = "echo 'apvm-context default unix:///var/run/docker.sock'";
+        let server = "echo 'apvm-server Engine;containerd;runc;'";
+        meet("--version", "context-inspect", version);
+        meet("context-inspect", "--version", context);
+        meet("ps", "version", ":");
+        meet("version", "ps", server);
+        assert_eq!(presence(&folder, None), Presence::Usable(DOCKER));
+        let mut calls = docker.calls();
+        let mut expected = DOCKERS_CALLS.map(|call| call.join(" "));
+        // In which order those of a pair come is open
+        calls.sort();
+        expected.sort();
+        let calls: Vec<String> = calls.iter().map(|call| call.join(" ")).collect();
+        assert_eq!(calls, expected);
+    });
+}
+
+#[test]
+fn an_engine_that_hangs_at_two_questions_leaves_nothing_behind() {
+    must_end(|| {
+        let folder = folder();
+        let pids = folder.path().join("pids");
+        let docker = FakeEngine::install(folder.path(), "docker");
+        hang(&docker, "ps", &pids);
+        hang(&docker, "version", &pids);
+        runtime().block_on(async {
+            let search = search(folder.path());
+            let clock = async {
+                lines_written(&pids, 4).await;
+                jump(PATIENT);
+            };
+            let presence = during(search.presence(None), clock).await;
+            assert_eq!(presence, Presence::Silent(DOCKER));
+            assert_all_gone(recorded_pids(&pids), "an engine").await;
+        });
+    });
+}
+
+/// Its name does not tell that it has one, so it is asked for it afterwards.
+#[test]
+fn a_program_called_podman_that_is_docker_is_asked_for_its_context_too() {
+    let folder = folder();
+    let docker = FakeEngine::install(folder.path(), "podman");
+    docker.answer("--version", "echo 'Docker version 29.10.2, build 57d3ebd'");
+    assert_eq!(presence(&folder, None), Presence::Usable(DOCKER));
+    assert_eq!(docker.calls()[..2], DOCKERS_CALLS[..2]);
+    docker.answer("version", PODMAN_SERVICE);
+    let wanted = Some(PODMAN);
+    assert_eq!(presence(&folder, wanted), Presence::Foreign { wanted });
 }
 
 #[test]

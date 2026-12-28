@@ -234,7 +234,11 @@ impl Engine {
     /// Removes what is left of apvm's containers, with their volumes, and
     /// volumes that lost their container. Never fails: what cannot be removed
     /// stays.
-    pub(crate) async fn remove_leftovers(&self) {
+    ///
+    /// # Returns
+    ///
+    /// The volumes that the engine did not remove, and why.
+    pub(crate) async fn remove_leftovers(&self) -> Vec<(String, Shown)> {
         let mut listed = self.containers().await.unwrap_or_default();
         listed.retain(|it| it.state == State::LeftOver);
         if !listed.is_empty() {
@@ -243,7 +247,7 @@ impl Engine {
                 .args(listed.into_iter().map(|it| it.id));
             let _ = apvm_process::output_tail(&mut rm, LIST_KEPT).await;
         }
-        volumes::remove_lost(self).await;
+        volumes::remove_lost(self).await
     }
 
     /// The names of apvm's volumes that lost their container; none if the

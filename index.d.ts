@@ -297,6 +297,53 @@ export declare class Apvm {
    */
   cacheStatus(): Promise<JsCacheStatus>
   /**
+   * The Docker or Podman that this instance's builds in a container use (its
+   * `containerEngine`, else the first that can be used), and what apvm keeps
+   * there: `apvm container status`. Changes nothing, and needs no
+   * `container: true`.
+   *
+   * Without a usable engine it resolves too: `problem` says why.
+   * Takes a second or less; at most a minute with an engine that hangs.
+   *
+   * # TypeScript
+   *
+   * ```typescript
+   * const { engine, problem, images, bytes } = await apvm.containerStatus();
+   * console.log(problem ? problem.message : `${engine}: ${images.length} images, ${bytes} bytes`);
+   * ```
+   */
+  containerStatus(): Promise<JsContainerStatus>
+  /**
+   * Remove what apvm keeps in that engine: its images, also those of other
+   * versions of apvm, and its leftover containers and volumes
+   * (`apvm container clean`). There is no prompt: the call is the consent.
+   * With `dryRun: true`, only reports them. The next build in a container
+   * makes its image again.
+   *
+   * Nothing else is touched. What an apvm works with, or any container uses,
+   * stays, and so does what the engine does not remove: `kept` says why, and
+   * the call resolves all the same.
+   *
+   * Takes seconds; at most about 5 minutes with an engine that hangs.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for options that are not a plain object, have an
+   * unknown key, or a `dryRun` that is no boolean (`undefined` and `null`
+   * too: omit it instead), before any engine is asked;
+   * `ContainerUnavailable`, with `reason` and `engine`, when there is no
+   * engine to clean, or it stops answering: the message says so if something
+   * may be gone by then.
+   *
+   * # TypeScript
+   *
+   * ```typescript
+   * const { bytesFreed, kept } = await apvm.cleanContainers();
+   * for (const { name, message } of kept) console.log(`${name} stays: ${message}`);
+   * ```
+   */
+  cleanContainers(options?: CleanContainersOptions | undefined | null): Promise<JsContainerCleanReport>
+  /**
    * List all registered project names.
    *
    * Returns the names of projects that can be built (e.g., `["backwpup", "wp-rocket"]`).
@@ -1347,8 +1394,9 @@ export interface ApvmConfig {
    */
   container?: boolean
   /**
-   * The only engine that container builds use. Omitted: the first that can
-   * be used, Docker before Podman. Another name rejects with `InvalidArg`.
+   * The only engine that container builds use, and that `containerStatus()`
+   * and `cleanContainers()` look into. Omitted: the first that can be used,
+   * Docker before Podman. Another name rejects with `InvalidArg`.
    */
   containerEngine?: 'docker' | 'podman'
 }
@@ -1612,15 +1660,14 @@ export interface BuildOptions {
    *   the built commit (`output.container.php`).
    * - **Disk:** the first build makes an image: about 90 MB to download, 370
    *   MB while it is made, 210 MB kept (`container_image` event, with the
-   *   numbers). `apvm container clean` (CLI) removes it. Memory: 4 GiB at
+   *   numbers). `cleanContainers()` removes it. Memory: 4 GiB at
    *   most.
    *
    * Cached apart from builds on this system; a cached one needs no engine.
    * For a release that is downloaded it changes nothing. Rejects with
    * `ContainerUnavailable` without a usable engine or where apvm runs in a
-   * container itself, with `ContainerFailed` for `backwpup` (no container
-   * build yet) and what else can go wrong (`JsContainerError`): it never
-   * builds on this system instead.
+   * container itself, with `ContainerFailed` for what else can go wrong
+   * (`JsContainerError`): it never builds on this system instead.
    */
   container?: boolean | null
   /**
@@ -1642,6 +1689,24 @@ export interface BuildOptions {
    * `InvalidArg`. `null` is absent.
    */
   signal?: { readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null
+}
+
+/**
+ * Options for `Apvm.cleanContainers()`. Without any, it removes everything it
+ * may.
+ *
+ * Read strictly, since that is the default: an unknown key, a wrong type, or
+ * a `dryRun` set to `undefined` / `null` rejects with `code: 'InvalidArg'`.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * const preview = await apvm.cleanContainers({ dryRun: true }); // removes nothing
+ * ```
+ */
+export interface CleanContainersOptions {
+  /** Report what would be removed without removing anything. Default `false`. */
+  dryRun?: boolean
 }
 
 /**
@@ -2150,9 +2215,37 @@ export interface JsCommandEvent {
   elapsedMs: number
 }
 
+/** What `cleanContainers()` did or, with `dryRun`, would do. */
+export interface JsContainerCleanReport {
+  /** Whether nothing was removed, and the rest is what would be. */
+  dryRun: boolean
+  /** The engine. */
+  engine: 'docker' | 'podman'
+  /** As in `JsContainerStatus`. */
+  context: string | null
+  /** As in `JsContainerStatus`. */
+  address: string | null
+  /** The other engine, if it is installed too. Nothing is removed from it. */
+  otherEngine: 'docker' | 'podman' | null
+  /** The images that went. */
+  imagesRemoved: Array<JsContainerImage>
+  /** The names of the leftover containers that went. */
+  containersRemoved: Array<string>
+  /** The names of the leftover volumes that went. */
+  volumesRemoved: Array<string>
+  /**
+   * The space that frees, in bytes: the images that went, without `shared`
+   * ones.
+   */
+  bytesFreed: number
+  /** What stays of apvm's, and why. */
+  kept: Array<JsContainerKept>
+}
+
 /**
  * The `Error` a call rejects with when its build cannot run in a container,
- * or does not end well there. A build command that fails is none: it rejects
+ * or does not end well there, and `cleanContainers()` when there is no engine
+ * to clean (`ContainerUnavailable`). A build command that fails is none: it rejects
  * with `GenericFailure`, as in a build on the system.
  *
  * `message` says what to do, where that is known.
@@ -2203,6 +2296,60 @@ export interface JsContainerError {
   engine: 'docker' | 'podman' | null
 }
 
+/** An image that apvm has in an engine. */
+export interface JsContainerImage {
+  /**
+   * Its full name with its tag; with its digest for a `download`; the id of
+   * a `nameless` one.
+   */
+  tag: string
+  /**
+   * What it is for:
+   * - `base`: the ground of those with PHP
+   * - `php`: builds run in it
+   * - `nameless`: it lost its name to one made at the same time
+   * - `download`: images are made of it; an interrupted making left it
+   */
+  kind: 'base' | 'php' | 'nameless' | 'download'
+  /**
+   * The PHP of a `php` one, such as `"7.4"`; `null` if this version of apvm
+   * does not know it.
+   */
+  php: string | null
+  /** Its size in bytes, without the image it stands on: so they add up. */
+  bytes: number
+  /** When it was made (RFC 3339), if known. */
+  created: string | null
+  /** Whether this version of apvm uses it. */
+  current: boolean
+  /**
+   * Whether an image of your own has all of it too (a tag of yours, or one
+   * built on it): removing it frees nothing.
+   */
+  shared: boolean
+}
+
+/** Something of apvm's that `cleanContainers()` left alone. */
+export interface JsContainerKept {
+  /** What it is. */
+  kind: 'image' | 'container' | 'volume'
+  /** Its name. */
+  name: string
+  /**
+   * Why it stays. A later version may add reasons.
+   * - `running`: a container that an apvm works in
+   * - `starting`: a container that an apvm may just be starting
+   * - `in_use`: a container uses the image, perhaps one of your own
+   * - `needed`: an image that stays is built on it
+   * - `making`: an apvm is making an image and may need it
+   * - `young`: under 10 minutes old, an apvm may be making an image with it
+   * - `refused`: the engine did not remove it
+   */
+  reason: 'running' | 'starting' | 'in_use' | 'needed' | 'making' | 'young' | 'refused'
+  /** The reason in words, for `refused` with those of the engine, if known. */
+  message: string
+}
+
 /**
  * The container that a build's artifacts were made in (`JsBuildOutput`'s
  * `container`).
@@ -2224,6 +2371,41 @@ export interface JsContainerOrigin {
   php: string | null
   /** The engine that ran it. */
   engine: 'docker' | 'podman' | null
+}
+
+/** Why no engine can be used. */
+export interface JsContainerProblem {
+  /** As the `reason` of `JsContainerError`. A later version may add some. */
+  reason: 'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld'
+  /** The reason in words, with what to do where that is known. */
+  message: string
+}
+
+/** What `containerStatus()` found. */
+export interface JsContainerStatus {
+  /** Whether apvm itself runs in a container: then no engine is asked. */
+  inside: boolean
+  /** The engine; with a `problem`, the one it is about, if any. */
+  engine: 'docker' | 'podman' | null
+  /** Docker's context, unless it is `default`. */
+  context: string | null
+  /**
+   * Where the engine listens, if known, without a user or password. It may
+   * be another machine's.
+   */
+  address: string | null
+  /** The other engine, if it is installed too. It is not looked into. */
+  otherEngine: 'docker' | 'podman' | null
+  /** Why no engine can be used; `null` if one can. */
+  problem: JsContainerProblem | null
+  /** apvm's images, a base before those on it. */
+  images: Array<JsContainerImage>
+  /** How many of apvm's containers are left over. */
+  leftoverContainers: number
+  /** How many of apvm's volumes lost their container. */
+  leftoverVolumes: number
+  /** The size of all `images`, in bytes. */
+  bytes: number
 }
 
 /** `deactivate()`'s options. */
@@ -2513,10 +2695,10 @@ export interface JsInstallBuildOptions {
    * Run the build commands in a throwaway container instead of on this
    * system, as `build()`'s `container`: what it protects, what it does not
    * and what it costs is said there. Only the build runs in it: the
-   * connections to the sites do not. A build that cannot run in one at all
-   * (apvm runs in a container itself, `backwpup`) rejects before any site
-   * is contacted, also with `dryRun`; the engine is looked for when the
-   * build starts, after the plan, and no site has changed when that rejects.
+   * connections to the sites do not. Where apvm runs in a container itself it
+   * rejects before any site is contacted, also with `dryRun`; the engine is
+   * looked for when the build starts, after the plan, and no site has changed
+   * when that rejects.
    * `null` is absent: the instance's default.
    */
   container?: boolean | null

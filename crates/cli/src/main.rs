@@ -33,11 +33,11 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand};
 use tokio::runtime::Runtime;
 
-use apvm_core::Apvm;
 use apvm_core::config_io::load_config_file_raw;
 use apvm_core::container::{Kind, inside_container};
 use apvm_core::license;
 use apvm_core::projects::ProjectRegistry;
+use apvm_core::{Advisor, Apvm};
 use apvm_sites::PluginHints;
 use apvm_sites::inventory::io as inventory_io;
 
@@ -455,6 +455,7 @@ async fn reply(
                 licenses: &licenses(),
                 containers: &containers,
                 is_inside: inside_container,
+                recommend: Advisor::recommend,
             };
             args.reply(&apvm, setup, cli.verbose, console).await
         }
@@ -587,6 +588,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
                 licenses: &licenses(),
                 containers: &containers,
                 is_inside: inside_container,
+                recommend: Advisor::recommend,
             };
             args.execute(&apvm, setup, cli.verbose).await?;
         }
@@ -733,6 +735,7 @@ async fn wp(
         cache_dir: build_cache_dir(paths.clone()),
         containers: build_containers(paths.clone()),
         is_inside: inside_container,
+        recommend: Advisor::recommend,
         connect: build_connect(paths.clone()),
         verbose,
     });

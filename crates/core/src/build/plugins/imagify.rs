@@ -49,8 +49,8 @@
 //! **Imagify is Unix-only** on the system itself. [`ensure_platform_supported`](Builder::ensure_platform_supported)
 //! rejects a Windows build up front with an actionable
 //! [`Error::PlatformUnsupported`]
-//! rather than failing partway through the script. Build on macOS or Linux, or
-//! use WSL (Windows Subsystem for Linux). This mirrors the Rust
+//! rather than failing partway through the script. There, build it in a container,
+//! or in WSL (Windows Subsystem for Linux). This mirrors the Rust
 //! `imagify_build_e2e` integration test, which is itself `#![cfg(unix)]`.
 //!
 //! A build in a container has that toolchain on every host. Before the script it
@@ -113,6 +113,20 @@ const ARTIFACT_SUBDIR: &str = "generatedpackages";
 /// Used by `pre_build_hook` and, in a container, [`clean_artifacts`] to clean
 /// up artifacts from previous builds regardless of which version produced them.
 const ARTIFACT_GLOB: &str = "imagify-*.zip";
+
+/// Why Imagify cannot be built on Windows itself, and where it can be. A
+/// function of its own, so that every system tests the text.
+#[cfg(any(windows, test))]
+fn unsupported_on_windows() -> Error {
+    Error::PlatformUnsupported {
+        project: "imagify".to_string(),
+        platform: "windows".to_string(),
+        reason: "Imagify is packaged by its official Bash script (bin/build-zip.sh), which \
+                 requires a Unix-like toolchain (bash, rsync, zip) unavailable on Windows. Build \
+                 it in a container, on macOS or Linux, or in WSL (Windows Subsystem for Linux)."
+            .to_string(),
+    }
+}
 
 /// The step that does in a container what `pre_build_hook` does on the system:
 /// it removes the zips the sources came with. The packaging script of v2.2.9 to
@@ -221,20 +235,12 @@ impl Builder for ImagifyBuilder {
     /// of which ship with Windows. Rather than let the build fail partway
     /// through the script (or fail the up-front tool check with a cryptic
     /// "missing rsync/zip"), reject Windows here with an actionable error.
-    /// Build on macOS/Linux, or use WSL (Windows Subsystem for Linux).
+    /// It can be built in a container, on macOS or Linux, or in WSL (Windows
+    /// Subsystem for Linux).
     fn ensure_platform_supported(&self) -> Result<()> {
         #[cfg(windows)]
         {
-            Err(Error::PlatformUnsupported {
-                project: "imagify".to_string(),
-                platform: std::env::consts::OS.to_string(),
-                reason: "Imagify is packaged by its official Bash script \
-                         (bin/build-zip.sh), which requires a Unix-like \
-                         toolchain (bash, rsync, zip) unavailable on Windows. \
-                         Build on macOS or Linux, or use WSL (Windows \
-                         Subsystem for Linux)."
-                    .to_string(),
-            })
+            Err(unsupported_on_windows())
         }
         #[cfg(not(windows))]
         {
@@ -563,21 +569,22 @@ mod tests {
     // Platform Support
     // =========================================================================
 
-    /// On Windows the builder must reject up front with an actionable message
-    /// naming the project and pointing at WSL.
+    /// On Windows the builder rejects up front.
     #[test]
     #[cfg(windows)]
     fn test_ensure_platform_supported_errors_on_windows() {
         let err = builder().ensure_platform_supported().unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("imagify"), "message should name the project");
-        assert!(
-            msg.contains("not supported"),
-            "message should state it is unsupported"
-        );
-        assert!(
-            msg.contains("WSL"),
-            "message should suggest WSL as a remedy"
+        assert_eq!(err.to_string(), unsupported_on_windows().to_string());
+    }
+
+    #[test]
+    fn the_refusal_on_windows_says_why_and_ends_with_the_ways_out() {
+        assert_eq!(
+            unsupported_on_windows().to_string(),
+            "Building 'imagify' is not supported on windows.\n\
+             Imagify is packaged by its official Bash script (bin/build-zip.sh), which requires \
+             a Unix-like toolchain (bash, rsync, zip) unavailable on Windows. Build it in a \
+             container, on macOS or Linux, or in WSL (Windows Subsystem for Linux)."
         );
     }
 

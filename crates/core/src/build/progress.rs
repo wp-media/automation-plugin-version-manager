@@ -47,6 +47,7 @@
 
 use std::path::PathBuf;
 
+use apvm_container::Presence;
 use apvm_container::image::Cost;
 
 use crate::git::ResolvedRef;
@@ -227,8 +228,8 @@ pub enum BuildEvent {
     /// something to know about it.
     ///
     /// At most once per build, right before its first command: never when
-    /// everything comes from the cache or a release. Only for a request that
-    /// asks for it ([`BuildRequest::check_php`](crate::BuildRequest::check_php)).
+    /// everything comes from the cache or a release. Only for a request with an
+    /// advisor ([`BuildRequest::advise`](crate::BuildRequest::advise)).
     SystemBuild(SystemBuild),
 
     /// The image a container build runs in is missing and is about to be made:
@@ -257,6 +258,15 @@ pub struct SystemBuild {
     /// The system's PHP is not the lowest one the plugin supports; `None`
     /// when it is, or when one of them is not known.
     pub php: Option<PhpDiffers>,
+    /// The code is not trusted by its source: an approval let it run here.
+    pub untrusted: bool,
+    /// This system is Windows, where this plugin is packaged in another way than
+    /// on macOS, on Linux and in a container
+    /// ([`Builder::has_windows_way`](crate::build::plugins::Builder::has_windows_way)).
+    pub windows_way: bool,
+    /// The engine for a container, where one can be recommended for any of
+    /// these reasons; else `None`, and no engine was asked.
+    pub presence: Option<Presence>,
 }
 
 // =============================================================================

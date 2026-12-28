@@ -17,8 +17,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use apvm_container::test_support::FakeEngine;
+use apvm_process::test_support::running;
 
 use common::key::{self, KEY, find_key};
 use common::placed::{self, COST, WAY_OUT, calls, is_idle, until};
@@ -488,6 +490,201 @@ fn code_of_others_asks_what_is_true_of_a_container_and_is_never_sent_to_the_syst
             "{told}"
         );
         assert!(!told.contains("no-container"), "{told}");
+    }
+}
+
+/// Make the plugin of `lab` need PHP 8.0, where this system's Composer has 7.4.
+fn needing_php_8(lab: &Lab) {
+    let main = lab.repo.join("wp-rocket.php");
+    let source = fs::read_to_string(&main).expect("the plugin");
+    fs::write(
+        main,
+        source.replace("Requires PHP: 7.4", "Requires PHP: 8.0"),
+    )
+    .expect("the plugin");
+    git(&lab.repo, &["commit", "-q", "-a", "-m", "PHP 8.0"]);
+}
+
+/// The warning of a build in [`needing_php_8`].
+const OLDER_PHP: &str = "⚠ This system builds with PHP 7.4, but wp-rocket needs PHP 8.0 or later \
+    at this commit: the build may fail, or the zip may lack what it needs.\n";
+
+/// What follows `Safer: …` for code of others.
+const TAIL: &str = "The scripts then run in a container and cannot read your files, keys or \
+    token. They still reach the internet and your network, and the zip still holds this code.";
+
+/// The arguments of a build of code of others.
+fn clone_of(lab: &Lab) -> [String; 6] {
+    let repo = of_others(lab).to_string();
+    let out = lab.out().display().to_string();
+    ["build", "wp-rocket", "HEAD", &out, "--repo", &repo].map(String::from)
+}
+
+#[test]
+fn another_php_is_followed_by_one_advice_and_the_cache_asks_no_engine() {
+    let lab = Lab::new();
+    let docker = lab.engine("docker");
+    needing_php_8(&lab);
+    let advice = "⚠ To build with PHP 8.0, add --container (docker is ready).\n";
+    let (text, errors) = lab.build(&[]);
+    assert_eq!(errors, format!("{OLDER_PHP}{advice}"));
+    assert!(!text.contains("ontainer"), "{text}");
+    let asked = calls(&docker);
+    assert!(asked > 0);
+
+    let (_, errors) = lab.build(&[]);
+    assert_eq!((errors.as_str(), calls(&docker)), ("", asked), "cached");
+
+    // Declined, and with an engine that nobody knows: the warning alone
+    let (_, errors) = lab.build(&["--no-container", "--no-cache"]);
+    assert_eq!(errors, OLDER_PHP);
+    lab.set("container-engine", "docker");
+    let config = lab.sandbox.config_file();
+    let unknown = r#"{"container_engine": "nerdctl"}"#;
+    assert!(
+        fs::read_to_string(&config)
+            .expect("config")
+            .contains("container_engine")
+    );
+    fs::write(config, unknown).expect("config");
+    let (_, errors) = lab.build(&["--no-cache"]);
+    assert_eq!(errors, OLDER_PHP);
+    assert_eq!(calls(&docker), asked);
+    assert_eq!(lab.places(), [false; 3]);
+
+    // And the advice can be followed
+    lab.set("container-engine", "docker");
+    let (text, errors) = lab.build(&["--container"]);
+    assert!(text.contains("  Container: PHP 8.0 (docker)\n"), "{text}");
+    assert!(!errors.contains("This system"), "{errors}");
+}
+
+/// With an engine that no build would use, the advice names the way out that
+/// there is, also of the choice in the config file.
+#[test]
+fn advice_without_a_usable_engine_can_be_followed() {
+    let lab = Lab::new();
+    needing_php_8(&lab);
+    let docker = lab.engine("docker");
+    docker.answer("version", "echo 'apvm-server Podman Engine;Conmon;Engine;'");
+    let podman = lab.engine("podman");
+    podman.answer("--version", "echo 'podman version 3.4.4'");
+    let unset = "or choose no engine (apvm config unset container-engine),";
+    let back = "let docker work with Docker (DOCKER_HOST, docker context),";
+    for (chosen, way) in [
+        (None, format!("install Podman 4.0 or later, or {back}")),
+        (
+            Some("podman"),
+            format!("install podman 4.0 or later, {unset}"),
+        ),
+        (Some("docker"), format!("{back} {unset}")),
+    ] {
+        if let Some(engine) = chosen {
+            lab.set("container-engine", engine);
+        }
+        let (_, errors) = lab.build(&["--no-cache"]);
+        let advice = format!("⚠ To build with PHP 8.0, {way} and add --container.\n");
+        assert_eq!(errors, format!("{OLDER_PHP}{advice}"), "{chosen:?}");
+    }
+
+    // Followed: Docker's program works with Docker again
+    docker.answer("version", "echo 'apvm-server Engine;containerd;runc;'");
+    let (text, _) = lab.build(&["--container"]);
+    assert!(text.contains("  Container: PHP 8.0 (docker)\n"), "{text}");
+}
+
+#[test]
+fn code_of_others_is_advised_once_before_it_runs_and_the_question_stays() {
+    let lab = Lab::new();
+    let docker = lab.engine("docker");
+    needing_php_8(&lab);
+    let clone = clone_of(&lab);
+    let clone: Vec<&str> = clone.iter().map(String::as_str).collect();
+    let safer = format!("Safer: add --container. {TAIL}");
+
+    // Nobody to ask: after the refusal
+    let refused = lab.run(&clone);
+    assert_exit(&refused, 1);
+    let told = stderr(&refused);
+    let end = format!("; re-run with --trust-fork to build it\n{safer}\n");
+    assert!(told.ends_with(&end), "{told}");
+    let first = calls(&docker);
+
+    // Approved up front: before its commands, instead of the advice about PHP
+    let (_, errors) = lab.told(&[&clone[..], &["--trust-fork"]].concat());
+    assert_eq!(errors, format!("{OLDER_PHP}⚠ {safer}\n"));
+    assert_eq!(calls(&docker), 2 * first);
+
+    // Asked: in the question, and not again once it is answered
+    let ask = |more: &[&str], answer: &[u8]| {
+        let terminal = Terminal::with(b"").then_at("[y/N]", answer);
+        let command = lab.command(&[&clone[..], more].concat());
+        let out = terminal.run_on(command, Streams::ALL);
+        (out.status.code(), terminal.told().replace("\r\n", "\n"))
+    };
+    let question = "Continue only if you trust this code.\n   \
+        Safer: add --container.\n   \
+        The scripts then run in a container and cannot read your files, keys or token.\n   \
+        They still reach the internet and your network, and the zip still holds this code.\n   \
+        Commit: ";
+    for (answer, exit) in [(&b"\n"[..], 1), (b"y\n", 0)] {
+        let built = lab.places().len();
+        let before = calls(&docker);
+        let (ended, told) = ask(&[], answer);
+        assert_eq!(ended, Some(exit), "{told}");
+        assert!(told.contains(question), "{told}");
+        assert_eq!(told.matches("--container").count(), 1, "{told}");
+        assert_eq!(told.contains(OLDER_PHP), exit == 0, "{told}");
+        assert_eq!(lab.places().len() - built, usize::from(exit == 0));
+        // One look for both attempts
+        assert_eq!(calls(&docker) - before, first);
+    }
+
+    // Declined
+    let before = calls(&docker);
+    let (_, told) = ask(&["--no-container"], b"n\n");
+    assert!(told.contains("trust this code.\n   Commit: "), "{told}");
+    let refused = stderr(&lab.run(&[&clone[..], &["--no-container"]].concat()));
+    let approved = [&clone[..], &["--no-container", "--trust-fork"]].concat();
+    let (_, warned) = lab.told(&approved);
+    for told in [told, refused, warned] {
+        assert!(!told.contains("Safer"), "{told}");
+    }
+    assert_eq!(calls(&docker), before);
+}
+
+/// Whatever stands in for an engine: the build goes on after a second, nothing
+/// it started is left, and none of its words is repeated.
+#[test]
+fn an_engine_that_hangs_or_babbles_is_not_called_ready_and_delays_nothing() {
+    let lab = Lab::new();
+    let docker = lab.engine("docker");
+    let clone = clone_of(&lab);
+    let approved: Vec<&str> = clone.iter().map(String::as_str).collect();
+    let approved = [&approved[..], &["--trust-fork"]].concat();
+    let advice = format!(
+        "⚠ Safer: add --container (docker is installed, but gave no usable answer in time: \
+         check that it runs). {TAIL}\n"
+    );
+    let pids = lab.sandbox.scratch().join("pids");
+    let hangs = format!(
+        "sleep 120 & echo $! >>'{0}'; echo $$ >>'{0}'; wait",
+        pids.display()
+    );
+    let babbles = "printf '\\033]52;c;ZXZpbA==\\007 EVIL {{'; printf 'EVIL\\033[2J' >&2; exit 3";
+    for (call, answer) in [("--version", &*hangs), ("ps", &hangs), ("ps", babbles)] {
+        docker.answer("--version", "echo 'Docker version 29.10.2, build 57d3ebd'");
+        docker.answer(call, answer);
+        let start = Instant::now();
+        let (_, errors) = lab.told(&approved);
+        // The look is over after 1 s; the rest is for a busy machine
+        assert!(start.elapsed() < Duration::from_secs(60), "{call}");
+        assert_eq!(errors, advice, "{call}: {answer}");
+    }
+    let pids = fs::read_to_string(pids).expect("it was started");
+    assert_eq!(pids.lines().count(), 4, "{pids}");
+    for pid in pids.lines() {
+        until("the engine's programs ended", || !running(pid));
     }
 }
 

@@ -704,6 +704,7 @@ describe('strict options', () => {
     ['an undefined dryRun', { dryRun: undefined }],
     ['a wrongly typed dryRun', { dryRun: 'yes' }],
     ['a wrongly typed project', { project: 42 }],
+    ['a misspelled key that is not enumerable', Object.defineProperty({}, 'dryrun', { value: true })],
   ];
 
   it.each(badClean)('clean() rejects %s with InvalidArg and deletes nothing', async (_label, options) => {
@@ -721,8 +722,18 @@ describe('strict options', () => {
       return true;
     }
   }
+  class FromNull extends (null as unknown as ObjectConstructor) {
+    get dryRun(): boolean {
+      return true;
+    }
+  }
   const notPlain: Array<[string, () => unknown]> = [
     ['Object.create(defaults)', () => Object.create({ dryRun: true })],
+    [
+      'Object.create(defaults) with defaults that inherit nothing',
+      () => Object.create(Object.assign(Object.create(null) as object, { dryRun: true })),
+    ],
+    ['an instance of a class without a parent', () => Object.create(FromNull.prototype)],
     ['a class instance with getters', () => new GetterOptions()],
     ['a Map', () => new Map([['dryRun', true]])],
     ['a Date', () => new Date()],
@@ -784,6 +795,23 @@ describe('strict options', () => {
       expect(ApvmCache.open({ cacheDir }).dir()).toBe(cacheDir);
     } finally {
       delete proto.legacyHelper;
+    }
+  });
+
+  it('an option on Object.prototype is not read, and does not replace one that is given', async () => {
+    const cache = await seed();
+    const proto = Object.prototype as Record<string, unknown>;
+    const hidden = Object.defineProperty({}, 'dryRun', { value: true });
+    try {
+      proto.dryRun = false;
+      expect((await cache.clean({ dryRun: true })).dryRun).toBe(true);
+      expect((await cache.clean(hidden)).dryRun).toBe(true);
+      expect((await cache.info()).buildCount).toBe(2);
+      proto.dryRun = true;
+      expect((await cache.clean({})).dryRun).toBe(false);
+      expect((await cache.info()).buildCount).toBe(0);
+    } finally {
+      delete proto.dryRun;
     }
   });
 

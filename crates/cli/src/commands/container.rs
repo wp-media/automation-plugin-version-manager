@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use clap::{Args, Subcommand};
 
-use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Used};
+use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Thing, Used};
 use apvm_core::container::{Error, Kind};
 use apvm_core::{clean_containers, container_status};
 
@@ -157,7 +157,7 @@ fn status_text(status: &Status, wanted: Option<Kind>) -> String {
     } else {
         text.push_str("  Images:\n");
         text.push_str(&image_rows(&status.images));
-        let _ = writeln!(text, "  Total: {}", human_bytes(size(&status.images)));
+        let _ = writeln!(text, "  Total: {}", human_bytes(status.bytes()));
     }
     if status.leftover_containers > 0 {
         let count = status.leftover_containers;
@@ -295,7 +295,7 @@ fn cleaned_text(cleaned: &Cleaned, wanted: Option<Kind>, dry_run: bool) -> Strin
         format!(
             "{verb} {} image(s) ({}), {} leftover container(s) and {} leftover volume(s) from {}.\n",
             images.len(),
-            freed_text(images),
+            freed_text(cleaned),
             cleaned.containers.len(),
             cleaned.volumes.len(),
             used.kind,
@@ -323,10 +323,10 @@ fn cleaned_text(cleaned: &Cleaned, wanted: Option<Kind>, dry_run: bool) -> Strin
 ///
 /// # Arguments
 ///
-/// * `images` - The images
-fn freed_text(images: &[Image]) -> String {
-    let space = human_bytes(freed(images));
-    if images.iter().any(|image| image.shared) {
+/// * `cleaned` - The clean-up
+fn freed_text(cleaned: &Cleaned) -> String {
+    let space = human_bytes(cleaned.bytes_freed());
+    if cleaned.images.iter().any(|image| image.shared) {
         format!("{space} freed")
     } else {
         space
@@ -344,30 +344,15 @@ fn kept_text(kept: &[Kept]) -> String {
     }
     let mut text = format!("  Left {} item(s) in place:\n", kept.len());
     for item in kept {
-        let kind = if item.is_container { "container " } else { "" };
+        let kind = match item.kind {
+            Thing::Image => "",
+            Thing::Container => "container ",
+            Thing::Volume => "volume ",
+        };
         let why = item.why.to_string().replace('\n', "\n      ");
         let _ = writeln!(text, "    - {kind}{}: {why}", short(&item.name));
     }
     text
-}
-
-/// The size of images together.
-///
-/// # Arguments
-///
-/// * `images` - The images
-fn size(images: &[Image]) -> u64 {
-    images.iter().map(|image| image.bytes).sum()
-}
-
-/// The space that the removal of images frees.
-///
-/// # Arguments
-///
-/// * `images` - The images
-fn freed(images: &[Image]) -> u64 {
-    let alone = images.iter().filter(|image| !image.shared);
-    alone.map(|image| image.bytes).sum()
 }
 
 #[cfg(test)]

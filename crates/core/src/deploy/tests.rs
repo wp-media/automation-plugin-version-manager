@@ -636,16 +636,16 @@ fn the_build_carries_the_request_approval() {
 }
 
 #[test]
-fn the_build_carries_the_question_for_the_php_which_is_not_logged() {
+fn the_build_carries_the_advisor_which_is_not_logged() {
     let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
     let plain = BuildPackageRequest::new("solo", "pr:7");
-    for asked in [false, true] {
-        let request = plain.clone().check_php(asked);
+    for given in [None, Some(crate::Advisor::warn_only())] {
+        let request = plain.clone().advise(given.clone());
         let build = build_request(&request, &selection, Path::new("/private/out"));
-        assert_eq!(build.check_php, asked);
+        assert_eq!(build.advisor, given);
         assert_eq!(request.log_line(), plain.log_line());
     }
-    assert!(!plain.check_php);
+    assert_eq!(plain.advisor, None);
 }
 
 #[test]

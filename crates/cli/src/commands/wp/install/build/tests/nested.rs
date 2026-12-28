@@ -109,7 +109,7 @@ fn told(show_reference: bool, event: &BuildEvent) -> (usize, Vec<String>, Vec<&'
         is_nested: true,
     };
     let packager = ApvmPackager::new(context(), &source, &OriginArgs::default(), false);
-    let packager = packager.placed(placed, None);
+    let packager = packager.placed(at(placed));
     let (events, lines) = (Cell::new(0), RefCell::new(Vec::new()));
     packager
         .events(show_reference)
