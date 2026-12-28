@@ -153,6 +153,18 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether a container did not start because its image is not there, in the
+    /// words of Docker 29 and Podman 5.4. Making it again helps then.
+    #[must_use]
+    pub fn is_missing_image(&self) -> bool {
+        const WORDS: [&str; 2] = ["no such image", "image not known"];
+        let Self::Start { detail, .. } = self else {
+            return false;
+        };
+        let detail = detail.as_str().to_lowercase();
+        WORDS.iter().any(|words| detail.contains(words))
+    }
+
     /// The kind of the failure, for programs: `err.reason` in Node.js.
     #[must_use]
     pub const fn reason(&self) -> &'static str {
@@ -385,6 +397,36 @@ mod tests {
     /// The first part of a text and `detail()` as shown, and the rest.
     fn with_detail(before: &str, after: &str) -> String {
         format!("{before}it\\u{{1b}}[2J says\nno{after}")
+    }
+
+    #[test]
+    fn a_missing_image_is_told_from_other_failures_of_a_start() {
+        let start = |said| Error::Start {
+            engine: Kind::Docker,
+            detail: Shown::text(said),
+        };
+        for (said, is_missing) in [
+            (
+                "docker: Error response from daemon: No such image: localhost/apvm-build:a-php7.4",
+                true,
+            ),
+            (
+                "Error: localhost/apvm-build:a-php7.4: image not known",
+                true,
+            ),
+            (
+                "docker: Error response from daemon: No such container: a",
+                false,
+            ),
+            ("Error: crun: /bin/bash: not found", false),
+        ] {
+            assert_eq!(start(said).is_missing_image(), is_missing, "{said}");
+        }
+        let other = Error::BadResult {
+            engine: Kind::Docker,
+            why: Shown::line("no such image"),
+        };
+        assert!(!other.is_missing_image());
     }
 
     /// `Error::Image` for a cause.

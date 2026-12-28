@@ -334,6 +334,18 @@ devices = ["/dev/zero:/dev/leak:r"]
 
 #[tokio::test]
 #[ignore = "needs a real engine"]
+async fn a_missing_image_is_told_as_such() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let started = engine.start("localhost/apvm-build:none", Limits::of(None));
+    let error = started.await.expect_err("no image");
+    println!("{error}");
+    assert!(error.is_missing_image(), "{error}");
+    nothing_is_left(&engine, "no image").await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real engine"]
 async fn what_podmans_settings_add_is_told() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };

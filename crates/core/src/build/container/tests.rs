@@ -15,7 +15,7 @@ use crate::build::plugins::{
     WpRocketBuilder,
 };
 use crate::build::progress::{ClosureReporter, ProgressReporter};
-use crate::build::stand_ins::{StandIns, in_child};
+use crate::build::stand_ins::{StandIns, in_child, in_child_with};
 use crate::commands::checked_out::{CheckedOut, Delivery, Place, build_checked_out};
 use crate::deploy::error_code;
 use crate::git::BuildWorkspace;
@@ -38,7 +38,7 @@ const IMAGES: &str = r#"
 case "$*" in *dangling*) exit 0 ;; *until=*) cat "$state/old" 2>/dev/null || :; exit 0 ;; esac
 for arg; do case $arg in label=dev.apvm.image=*) hash=${arg##*=} ;; esac; done
 if [ -e "$state/complete" ]; then
-	for tag in base php7.4 php8.1; do echo "localhost/apvm-build:$hash-$tag"; done
+	for tag in base php7.4 php8.0 php8.1; do echo "localhost/apvm-build:$hash-$tag"; done
 fi
 cat "$state/images" 2>/dev/null || :"#;
 
@@ -379,12 +379,13 @@ impl Setup {
 /// Runs the test `name` with a [`Setup`], in a process of its own; a hanging
 /// one fails.
 fn test(name: &str, check: impl AsyncFnOnce(Setup) + Send + 'static) {
-    in_child(module_path!(), name, |tools| {
-        must_end(move || {
-            let setup = Setup::new(&tools);
-            runtime().block_on(async { check(setup).await });
-        });
-    });
+    in_child(module_path!(), name, |tools| check_with(&tools, check));
+}
+
+/// The part of [`test`] in that process.
+fn check_with(tools: &StandIns, check: impl AsyncFnOnce(Setup) + Send + 'static) {
+    let setup = Setup::new(tools);
+    must_end(move || runtime().block_on(async { check(setup).await }));
 }
 
 /// The error of the container that a build ended with.
@@ -436,6 +437,9 @@ fn a_whole_build_runs_in_order_and_delivers_the_zip() {
                     "ps",
                     "image ls",
                     "image ls",
+                    // The old images
+                    "image ls",
+                    "image ls",
                     "ps",
                     "volume",
                     "run php7.4",
@@ -444,9 +448,7 @@ fn a_whole_build_runs_in_order_and_delivers_the_zip() {
                     &format!("step {PACK}"),
                     "find",
                     "cat /work/out/p-1.2.zip",
-                    // The old images, once the container is gone
-                    "image ls",
-                    "image ls",
+                    // And no more: a finished build waits for nothing
                 ]
             );
             setup.all_let_go();
@@ -513,13 +515,28 @@ fn a_failing_step_ends_the_build_with_its_messages_made_harmless() {
                 error.to_string(),
                 format!(
                     "Build error: Command '{step}' failed with exit code Some(3): \
-                     a\tb\nc\\u{{d}}d \\u{{1b}}]52;c;QUJD\\u{{7}} [REDACTED] \\u{{1b}}[2J\n"
+                     a\tb\nd \\u{{1b}}]52;c;QUJD\\u{{7}} [REDACTED] \\u{{1b}}[2J\n"
                 )
             );
             assert_eq!(error_code(&error), "build_failed");
             assert!(!setup.work("after").exists(), "it went on");
             assert_eq!(setup.delivered(), Vec::<String>::new());
             setup.all_let_go();
+        },
+    );
+}
+
+#[test]
+fn a_failing_steps_messages_can_be_read() {
+    test(
+        "a_failing_steps_messages_can_be_read",
+        async |setup: Setup| {
+            let step = "printf '\\r  0  0\\r100 12\\n404 GET https://r.test/@acme%%2fnope\\n\
+                        no access to https://qa:s3cret@h.test/x\\n' >&2; exit 1";
+            let error = setup.refusal(&Scripted::new([step])).await.to_string();
+            let said = "Some(1): 100 12\n404 GET https://r.test/@acme%2fnope\n\
+                        no access to https://[REDACTED]@h.test/x\n";
+            assert!(error.ends_with(said), "{error}");
         },
     );
 }
@@ -635,11 +652,11 @@ fn a_dropped_build_leaves_neither_container_nor_files() {
 }
 
 #[test]
-fn an_engine_that_hangs_at_the_end_does_not_fail_a_good_build() {
+fn an_engine_that_hangs_while_it_removes_does_not_fail_a_good_build() {
     test(
-        "an_engine_that_hangs_at_the_end_does_not_fail_a_good_build",
+        "an_engine_that_hangs_while_it_removes_does_not_fail_a_good_build",
         async |setup: Setup| {
-            // The container does not see the end of stdin, no image is removed
+            // No image is removed, the container does not see the end of stdin
             let run = r#"echo $$ >>"$state/pids"; echo ready; exec sleep 60"#;
             setup.docker.answer("run", run);
             setup.docker.answer(
@@ -650,11 +667,13 @@ fn an_engine_that_hangs_at_the_end_does_not_fail_a_good_build() {
             let builder = Scripted::packing();
             let pids = setup.state.join("pids");
             let clock = async {
+                lines_written(&pids, 1).await;
+                assert!(setup.calls().iter().all(|call| !call.starts_with("run")));
+                jump(Duration::from_secs(60));
                 // Copying the zip out: the last call before the end
                 while !setup.calls().iter().any(|call| call.starts_with("cat ")) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                lines_written(&pids, 1).await;
                 while !setup.told().contains(&"Build done".to_string()) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -796,6 +815,7 @@ fn the_image_has_the_plugins_lowest_php() {
             for (header, tag, warned) in [
                 ("Requires PHP: 8.1", "run php8.1", false),
                 ("Requires PHP: 5.6", "run php7.4", false),
+                ("Requires PHP: 8", "run php8.0", false),
                 ("Requires PHP: new", "run php7.4", true),
             ] {
                 setup.write("p.php", main_file(header));
@@ -805,8 +825,8 @@ fn the_image_has_the_plugins_lowest_php() {
                 let calls = setup.calls();
                 let run = calls.iter().rfind(|call| call.starts_with("run"));
                 assert_eq!(run.map(String::as_str), Some(tag), "{header}");
-                let warning = "warning: p does not say which PHP it needs (no 'Requires PHP' in \
-                               p.php): building with PHP 7.4, the oldest a container can have";
+                let warning = "warning: p does not say which PHP it needs (no usable 'Requires \
+                               PHP' in p.php): building with PHP 7.4, the oldest a container can have";
                 assert_eq!(setup.told()[0] == warning, warned, "{header}");
             }
         },
@@ -847,6 +867,125 @@ fn what_fails_without_an_engine_asks_none() {
 }
 
 #[test]
+fn only_the_chosen_engine_is_asked() {
+    test("only_the_chosen_engine_is_asked", async |setup: Setup| {
+        let podman = FakeEngine::install(setup.state.parent().unwrap(), "podman");
+        podman.answer("ps", "echo 'no machine' >&2; exit 125");
+        let builder = Scripted::packing();
+        let mut spec = setup.spec(&builder);
+        spec.place = Place::Container {
+            plugin: "p",
+            wanted: Some(Kind::Podman),
+            limit: None,
+        };
+        let error = setup.build(&spec, &[]).await.unwrap_err();
+        let engine = Kind::Podman;
+        let detail = Shown::text("no machine");
+        assert_eq!(failure(error), Failure::NotRunning { engine, detail });
+        assert_eq!(setup.calls(), Vec::<String>::new());
+    });
+}
+
+#[test]
+fn the_container_outlives_the_limit_of_the_build_by_a_minute() {
+    test(
+        "the_container_outlives_the_limit_of_the_build_by_a_minute",
+        async |setup: Setup| {
+            let builder = Scripted::packing();
+            let mut spec = setup.spec(&builder);
+            for (limit, seconds) in [(Some(HOUR), "3660"), (None, "86400")] {
+                let _ = std::fs::remove_dir_all(setup.work(""));
+                spec.place = Place::Container {
+                    plugin: "p",
+                    wanted: Some(Kind::Docker),
+                    limit,
+                };
+                setup.build(&spec, &[]).await.unwrap();
+                let calls = setup.docker.calls();
+                let run = calls.iter().rfind(|call| call[0] == "run").unwrap();
+                // Then the free KiB, the seconds without sources, the folder
+                let last = &run[run.len() - 4..];
+                assert_eq!(last, [seconds, "1048576", "600", "/work"]);
+            }
+        },
+    );
+}
+
+/// A `run` that finds no image, as another apvm removed it since it was seen.
+const REMOVED: &str = r#"rm -f "$state/complete" "$state/images"
+echo 'docker: Error response from daemon: No such image: localhost/apvm-build:x' >&2; exit 125"#;
+
+#[test]
+fn an_image_that_was_just_removed_is_made_once_more() {
+    test(
+        "an_image_that_was_just_removed_is_made_once_more",
+        async |setup: Setup| {
+            setup.docker.answer("run.1", REMOVED);
+
+            let builder = Scripted::packing();
+            setup.build(&setup.spec(&builder), &[]).await.unwrap();
+
+            assert_eq!(setup.delivered(), ["p-1.2.zip"]);
+            let told = setup.told();
+            // Its cost is told before the download, which `build` checks
+            assert!(told[1].starts_with("image: about 90 MB"), "{told:?}");
+            assert_eq!(
+                told[2..4],
+                [
+                    "> Making the container image (docker, PHP 7.4)",
+                    "< Making the container image"
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+fn an_image_that_is_removed_again_and_again_is_an_error() {
+    test(
+        "an_image_that_is_removed_again_and_again_is_an_error",
+        async |setup: Setup| {
+            // Those that become an image start; no container of a build does
+            let run = format!("case \"$*\" in *keeper*) {REMOVED} ;; *) hold up ;; esac");
+            setup.docker.answer("run", &run);
+
+            let builder = Scripted::packing();
+            let built = setup.build(&setup.spec(&builder), &[]).await;
+            let error = built.unwrap_err();
+
+            assert!(failure(error).is_missing_image());
+            assert_eq!(builds_started(&setup), 2);
+        },
+    );
+}
+
+#[test]
+fn a_start_that_fails_for_another_reason_is_not_repeated() {
+    test(
+        "a_start_that_fails_for_another_reason_is_not_repeated",
+        async |setup: Setup| {
+            setup
+                .docker
+                .answer("run", "echo 'no cgroups' >&2; exit 125");
+            let builder = Scripted::packing();
+            let built = setup.build(&setup.spec(&builder), &[]).await;
+            let error = built.unwrap_err();
+            let engine = Kind::Docker;
+            let detail = Shown::text("no cgroups");
+            assert_eq!(failure(error), Failure::Start { engine, detail });
+            assert_eq!(builds_started(&setup), 1);
+        },
+    );
+}
+
+/// How often the container of a build was started, or tried to.
+fn builds_started(setup: &Setup) -> usize {
+    let calls = setup.docker.calls();
+    let is_build = |call: &&Vec<String>| call[0] == "run" && call.join(" ").contains(KEEPER);
+    calls.iter().filter(is_build).count()
+}
+
+#[test]
 fn an_engine_that_does_not_answer_is_told() {
     test(
         "an_engine_that_does_not_answer_is_told",
@@ -868,9 +1007,10 @@ fn an_engine_that_does_not_answer_is_told() {
 /// all users can read, and so out of the container.
 #[test]
 fn nothing_of_this_machine_is_in_an_argument() {
-    test(
-        "nothing_of_this_machine_is_in_an_argument",
-        async |setup: Setup| {
+    let credentials = CREDENTIAL_ENV_VARS.map(|name| (name, "fake-credential"));
+    let name = "nothing_of_this_machine_is_in_an_argument";
+    in_child_with(module_path!(), name, &credentials, |tools| {
+        check_with(&tools, async |setup: Setup| {
             let builder = Scripted::new(["env > ../env", PACK]);
             let mut spec = setup.spec(&builder);
             spec.token = Some("fake-token-1");
@@ -882,6 +1022,7 @@ fn nothing_of_this_machine_is_in_an_argument() {
             let home = std::env::var("HOME").unwrap_or("/home/nobody".into());
             let hidden = [
                 "fake-token-1".to_string(),
+                "fake-credential".to_string(),
                 home,
                 setup.workspace.path().display().to_string(),
                 setup.out.path().display().to_string(),
@@ -904,12 +1045,15 @@ fn nothing_of_this_machine_is_in_an_argument() {
             // Nor does the engine's program get apvm's credentials
             for n in 1..=calls.len() {
                 let env = setup.docker.env(n);
+                assert!(env.contains("PATH="), "control: {env}");
                 for name in CREDENTIAL_ENV_VARS {
-                    assert!(!env.contains(&format!("\n{name}=")), "{name}");
+                    let value = std::env::var(name);
+                    assert_eq!(value.as_deref(), Ok("fake-credential"), "control: {name}");
                 }
+                assert!(!env.contains("fake-credential"), "{env}");
             }
-        },
-    );
+        });
+    });
 }
 
 /// Each plugin's own header decides, whatever its builder.
@@ -954,7 +1098,7 @@ fn every_plugin_gets_the_php_of_its_own_header() {
         (Err(too_new.into()), None)
     );
     assert_eq!(asked(rocket, "Requires PHP: 5.6"), (Ok(Php::V7_4), None));
-    let unknown = "wp-rocket does not say which PHP it needs (no 'Requires PHP' in \
+    let unknown = "wp-rocket does not say which PHP it needs (no usable 'Requires PHP' in \
                    wp-rocket.php): building with PHP 7.4, the oldest a container can have";
     assert_eq!(
         asked(rocket, "Version: 1.2"),
@@ -1019,7 +1163,7 @@ fn a_context_is_in_the_message_of_the_phase() {
 fn a_builder_without_a_main_file_is_warned_about_too() {
     let text = unknown_php_text("p", None);
     assert!(
-        text.contains("(no 'Requires PHP' in its main file)"),
+        text.contains("(no usable 'Requires PHP' in its main file)"),
         "{text}"
     );
 }

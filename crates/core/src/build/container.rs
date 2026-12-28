@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use apvm_container::image::Image;
 use apvm_container::run::{Container, Limits};
-use apvm_container::shown::{Shown, escaped};
+use apvm_container::shown::{Shown, output};
 use apvm_container::{Engine, Error as Failure, Kind, Php};
 use apvm_sites::ops::staging;
 use apvm_sites::package::{MAX_PACKAGE_BYTES, PackageWarning};
@@ -95,9 +95,7 @@ impl InContainer<'_> {
         let engine = Engine::find(self.wanted, &CREDENTIAL_ENV_VARS).await;
         let engine = engine.map_err(|e| self.refused(e))?;
         self.start_phase(BuildPhase::PrepareContainer, preparing(&engine, php));
-        let image = self.image(&engine, php).await?;
-        let started = engine.start(image.name(), Limits::of(self.limit)).await;
-        let mut container = started.map_err(|e| self.refused(e))?;
+        let mut container = self.container(&engine, php).await?;
         let built = self
             .build_in(&mut container, sources, &context, &expected)
             .await;
@@ -105,7 +103,6 @@ impl InContainer<'_> {
         container.finish().await;
         let zips = built?;
 
-        engine.remove_old_images().await;
         let check = self.check(engine.kind(), &zips);
         self.limited(step::CHECK_ZIPS, check).await?;
         self.end_phase(BuildPhase::CollectArtifacts);
@@ -155,6 +152,32 @@ impl InContainer<'_> {
         let context = &self.runner.context;
         let packed = pack(context.repo_dir(), None, context.workspace_dir());
         within(self.runner.step_limit, Some(step::PACK), packed).await
+    }
+
+    /// The container to build in, started.
+    ///
+    /// The clean-up of old images comes before it: after the build it could
+    /// take the rest of the build's time, and with it a finished zip.
+    ///
+    /// Somebody may remove the image just before the start (`apvm container
+    /// clean`, another clean-up). Then it is made once more, never twice.
+    ///
+    /// # Arguments
+    ///
+    /// * `engine` - The engine
+    /// * `php` - The PHP of its image
+    async fn container(&self, engine: &Engine, php: Php) -> Result<Container> {
+        let limits = Limits::of(self.limit);
+        let image = self.image(engine, php).await?;
+        engine.remove_old_images().await;
+        let started = match engine.start(image.name(), limits).await {
+            Err(error) if error.is_missing_image() => {
+                let image = self.image(engine, php).await?;
+                engine.start(image.name(), limits).await
+            }
+            started => started,
+        };
+        started.map_err(|e| self.refused(e))
     }
 
     /// The image to build in. One that is missing is made, after its cost was
@@ -252,7 +275,7 @@ impl InContainer<'_> {
             return Err(self.refused(error));
         }
         // First the credentials: escaped, they would not be found
-        let said = escaped(&self.runner.stderr_of(&ran));
+        let said = output(&self.runner.stderr_of(&ran));
         Err(command_failed(&step.command, &ran.output, &said))
     }
 
@@ -399,8 +422,8 @@ fn php_for(plugin: &str, lowest: Option<PhpVersion>) -> apvm_container::Result<P
 fn unknown_php_text(plugin: &str, main_file: Option<&str>) -> String {
     let file = main_file.unwrap_or("its main file");
     format!(
-        "{plugin} does not say which PHP it needs (no 'Requires PHP' in {file}): building with \
-         PHP {PHP_IF_UNKNOWN}, the oldest a container can have"
+        "{plugin} does not say which PHP it needs (no usable 'Requires PHP' in {file}): building \
+         with PHP {PHP_IF_UNKNOWN}, the oldest a container can have"
     )
 }
 

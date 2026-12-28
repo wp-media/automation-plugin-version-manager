@@ -57,6 +57,20 @@ impl StandIns {
 /// * `name` - The test
 /// * `check` - The test's checks
 pub(crate) fn in_child(module: &str, name: &str, check: impl FnOnce(StandIns)) {
+    in_child_with(module, name, &[], check);
+}
+
+/// [`in_child`] with more variables in the environment.
+///
+/// # Arguments
+///
+/// * `env` - The names, each with its value
+pub(crate) fn in_child_with(
+    module: &str,
+    name: &str,
+    env: &[(&'static str, &str)],
+    check: impl FnOnce(StandIns),
+) {
     if std::env::var_os(CHILD_ENV).is_some() {
         let dir = std::env::var_os(DIR).expect("the directory of the stand-ins");
         return check(StandIns(dir.into()));
@@ -65,5 +79,7 @@ pub(crate) fn in_child(module: &str, name: &str, check: impl FnOnce(StandIns)) {
     let machine = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&machine));
     let path = std::env::join_paths(dirs).unwrap();
-    rerun(module, name, [("PATH", path), (DIR, dir.path().into())]);
+    let more = env.iter().map(|(name, value)| (*name, value.into()));
+    let env = [("PATH", path), (DIR, dir.path().into())];
+    rerun(module, name, env.into_iter().chain(more));
 }

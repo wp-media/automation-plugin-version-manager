@@ -6,6 +6,12 @@ use std::fmt;
 /// The most characters a [`Shown`] has.
 const MOST: usize = 2_000;
 
+/// What starts an address, after its kind.
+const SCHEME: &str = "://";
+
+/// Stands for the user and the password of an address.
+const REDACTED: &str = "[REDACTED]";
+
 /// Text that cannot drive a terminal: control and invisible formatting
 /// characters in it are written as `\u{…}`. What stands before the `@` of an
 /// address, a user and maybe a password, is `[REDACTED]`: engines repeat
@@ -55,15 +61,164 @@ impl fmt::Display for Shown {
     }
 }
 
-/// `raw` of any length, escaped as [`Shown::text`] does, for output that is
-/// shown whole.
+/// What a program printed, of any length: escaped as [`Shown::text`] does, but
+/// made for reading it whole.
+///
+/// - Progress that later text overwrote after a `\r` is left out.
+/// - Only what is a user in a well-formed address is hidden: programs name
+///   many packages and files with an `@`, and hardly a malformed address.
 ///
 /// # Arguments
 ///
-/// * `raw` - The text as it came
+/// * `raw` - The output as it came
 #[must_use]
-pub fn escaped(raw: &str) -> String {
-    escape(&without_users(raw).replace("\r\n", "\n"), stays_in_text)
+pub fn output(raw: &str) -> String {
+    let left = without_overwritten(&raw.replace("\r\n", "\n"));
+    escape(&without_real_users(&left), stays_in_text)
+}
+
+/// `raw` without what later text of the same line overwrote after a `\r`.
+///
+/// As on a terminal of any width, with one difference: a text that is
+/// overwritten only in part, a long error by a short word, stays whole, on a
+/// line of its own. So nothing is hidden that a terminal would show.
+///
+/// # Arguments
+///
+/// * `raw` - The text, with `\n` for a newline
+fn without_overwritten(raw: &str) -> String {
+    let mut left = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let (text, end) = match line.strip_suffix('\n') {
+            Some(text) => (text, "\n"),
+            None => (line, ""),
+        };
+        if text.contains('\r') {
+            left.push_str(&still_seen(text).join("\n"));
+        } else {
+            left.push_str(text);
+        }
+        left.push_str(end);
+    }
+    left
+}
+
+/// The texts of a line with `\r` between them that are not overwritten as a
+/// whole, the first one first. Each is longer than all after it.
+///
+/// # Arguments
+///
+/// * `line` - The line
+fn still_seen(line: &str) -> Vec<&str> {
+    let mut overwritten = 0;
+    let mut seen: Vec<&str> = Vec::new();
+    for text in line.rsplit('\r') {
+        if most_columns(text.trim_end()) > overwritten {
+            seen.push(text);
+        }
+        overwritten = overwritten.max(least_columns(text));
+    }
+    seen.reverse();
+    seen
+}
+
+/// The most columns a text takes on a terminal: East Asian characters take
+/// two, others one or none.
+fn most_columns(text: &str) -> usize {
+    let columns = |c| if is_narrow(c) { 1 } else { 2 };
+    text.chars().map(columns).sum()
+}
+
+/// The columns a text overwrites for sure: those before the first character
+/// that may take none, or, as in an escape sequence, does something else.
+fn least_columns(text: &str) -> usize {
+    text.chars().take_while(|&c| is_narrow(c)).count()
+}
+
+/// Whether `c` takes exactly one column: ASCII, and the blocks that progress
+/// bars are made of (arrows, lines, blocks, symbols, braille).
+fn is_narrow(c: char) -> bool {
+    matches!(c, ' '..='~' | '\u{2190}'..='\u{22FF}' | '\u{2500}'..='\u{25FC}' | '\u{2800}'..='\u{28FF}')
+}
+
+/// `raw` with the user and the password of every well-formed address hidden:
+/// a user ends before the first `/`, `?` or `#`, so
+/// `https://h/@scope%2fname` has none.
+///
+/// # Arguments
+///
+/// * `raw` - The text
+fn without_real_users(raw: &str) -> String {
+    // What no address can hold as it is. A `'` it can
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>');
+    let mut clean = String::with_capacity(raw.len());
+    for word in raw.split_inclusive(ends) {
+        let mut rest = word;
+        let mut has_scheme = false;
+        while let Some(scheme) = scheme_in(rest) {
+            hide_real_user(&rest[..scheme.start], has_scheme, &mut clean);
+            clean.push_str(&rest[scheme.clone()]);
+            rest = &rest[scheme.end..];
+            has_scheme = true;
+        }
+        hide_real_user(rest, has_scheme, &mut clean);
+    }
+    clean
+}
+
+/// Where the first `://` of a word is, also as PHP writes it in JSON.
+fn scheme_in(word: &str) -> Option<std::ops::Range<usize>> {
+    let found = [SCHEME, r":\/\/"].into_iter().filter_map(|scheme| {
+        let at = word.find(scheme)?;
+        Some(at..at + scheme.len())
+    });
+    found.min_by_key(|range| range.start)
+}
+
+/// Adds a part of a word to `clean`, without the user it may start with.
+///
+/// # Arguments
+///
+/// * `part` - The part: an address after its `://`, or what stands before one
+/// * `has_scheme` - Whether a `://` stands before it
+/// * `clean` - The text so far
+fn hide_real_user(part: &str, has_scheme: bool, clean: &mut String) {
+    let end = part.find(['/', '?', '#', '\\']).unwrap_or(part.len());
+    match real_user_in(&part[..end], has_scheme) {
+        Some(user) => {
+            clean.push_str(&part[..user.start]);
+            clean.push_str(REDACTED);
+            clean.push_str(&part[user.end..]);
+        }
+        None => clean.push_str(part),
+    }
+}
+
+/// Where the part of an address before its path has a user.
+///
+/// # Arguments
+///
+/// * `start` - That part: `user:password@host:port`
+/// * `has_scheme` - Whether a `://` stands before it. Without one it is only
+///   an address if it has a password: `name@1.2` is a package. So is
+///   `npm:name@1.2`, npm's way to give one another name
+fn real_user_in(start: &str, has_scheme: bool) -> Option<std::ops::Range<usize>> {
+    let from = start.len() - start.trim_start_matches('\'').len();
+    let at = last_at(start).filter(|&at| at > from)?;
+    let user = &start[from..at];
+    let is_package = user.starts_with("npm:") || user.contains("@npm:");
+    let has_password = || {
+        user.split_once(':')
+            .is_some_and(|(_, word)| !word.is_empty())
+    };
+    (has_scheme || (has_password() && !is_package)).then_some(from..at)
+}
+
+/// The last `@` that starts no image's digest.
+fn last_at(text: &str) -> Option<usize> {
+    let is_user = |&(at, _): &(usize, &str)| !text[at..].starts_with("@sha256:");
+    let (at, _) = text.rmatch_indices('@').find(is_user)?;
+    Some(at)
 }
 
 /// `raw` with the user and the password of every address hidden.
@@ -101,7 +256,7 @@ fn hide_user(word: &str, clean: &mut String) {
     match user_in(word) {
         Some(user) => {
             clean.push_str(&word[..user.start]);
-            clean.push_str("[REDACTED]");
+            clean.push_str(REDACTED);
             clean.push_str(&word[user.end..]);
         }
         None => clean.push_str(word),
@@ -116,9 +271,7 @@ fn hide_user(word: &str, clean: &mut String) {
 ///
 /// * `word` - The word
 fn user_in(word: &str) -> Option<std::ops::Range<usize>> {
-    const SCHEME: &str = "://";
-    let is_user = |&(at, _): &(usize, &str)| !word[at..].starts_with("@sha256:");
-    let (end, _) = word.rmatch_indices('@').find(is_user)?;
+    let end = last_at(word)?;
     let scheme = word[..end].find(SCHEME).map(|at| at + SCHEME.len());
     let start = scheme.or_else(|| word[..end].contains(':').then_some(0))?;
     Some(start..end)
@@ -219,11 +372,13 @@ mod tests {
             ("a\0\u{7f}b", "a\\u{0}\\u{7f}b"),
         ] {
             assert_eq!(Shown::text(raw).as_str(), shown);
-            assert_eq!(escaped(raw), shown);
+            if !raw.contains("\rc") {
+                assert_eq!(output(raw), shown);
+            }
         }
         assert_eq!(Shown::text("\n a \r\n\n").to_string(), "a");
-        // For output that is shown whole, nothing is taken away
-        assert_eq!(escaped("\n a \r\n"), "\n a \n");
+        // For output that is shown whole, no blank space is taken away
+        assert_eq!(output("\n a \r\n"), "\n a \n");
     }
 
     #[test]
@@ -259,12 +414,105 @@ mod tests {
         ] {
             assert_eq!(Shown::text(raw).as_str(), shown);
             assert_eq!(Shown::line(raw).as_str(), shown);
-            assert_eq!(escaped(raw), shown);
         }
         // Not even a part of it when the text is cut there
         let long = format!("ssh://qa:{}@h{}", "s".repeat(3_000), "a".repeat(1_990));
         let shown = Shown::text(&long);
         assert!(shown.as_str().starts_with("EDACTED]@haa"), "{shown}");
+    }
+
+    #[test]
+    fn a_program_can_name_packages_and_files_with_an_at() {
+        for said in [
+            "npm error 404 Not Found - GET https://registry.npmjs.org/@acme-nope%2fx - Not found",
+            "npm error 404  '@acme-nope/x@1.0.0' is not in this registry.",
+            "at file:///work/repo/node_modules/@wordpress/x.js:12:5",
+            "see https://h?q=a@b, https://h#a@b and https://h/a:b@c",
+            "in webpack://@wordpress/x/index.js and node:internal/x@1",
+            "npm error notarget no match for cjs@npm:string-width@^9, npm:react@17 or npm:@a/b@1",
+            r#"{"url":"https://h","name":"x@1.2"}"#,
+            "alpine:3.23@sha256:4b7c git@github.com:o/r @ qa@example.test: a:@b",
+        ] {
+            assert_eq!(output(said), said);
+        }
+    }
+
+    #[test]
+    fn the_password_of_a_real_address_is_hidden_in_output_too() {
+        for (raw, shown) in [
+            (
+                "unable to access 'https://qa:s3cret@h.test/o/r.git/': 403",
+                "unable to access 'https://[REDACTED]@h.test/o/r.git/': 403",
+            ),
+            ("https://t0ken@h/@a/b", "https://[REDACTED]@h/@a/b"),
+            ("https://qa:s3@c'r%2Fet@h:1?x", "https://[REDACTED]@h:1?x"),
+            ("https://qa:s3cret@h", "https://[REDACTED]@h"),
+            // JSON made by PHP
+            (
+                r#"{"url":"https:\/\/qa:s3cret@h\/@a\/b"}"#,
+                r#"{"url":"https:\/\/[REDACTED]@h\/@a\/b"}"#,
+            ),
+            (
+                "<ssh://qa:a@h>\"ssh://b@h\"",
+                "<ssh://[REDACTED]@h>\"ssh://[REDACTED]@h\"",
+            ),
+            // Each of several in one word
+            (
+                "http://qa:s3@p/?to=https://qa:s3@h/,a:b@c",
+                "http://[REDACTED]@p/?to=https://[REDACTED]@h/,a:b@c",
+            ),
+            // A proxy may be written without a scheme
+            (
+                "proxy 'qa:s3cret@proxy.test:3128'",
+                "proxy '[REDACTED]@proxy.test:3128'",
+            ),
+            ("qa@x.test:s3cret@proxy.test/", "[REDACTED]@proxy.test/"),
+        ] {
+            assert_eq!(output(raw), shown);
+        }
+    }
+
+    #[test]
+    fn progress_that_was_overwritten_is_left_out() {
+        for (raw, left) in [
+            // curl
+            ("a\n\r  0  0 0\r 50  9 1\r100 18 1\nb\n", "a\n100 18 1\nb\n"),
+            // A line that ends with one keeps its text
+            ("50%\r100%\r\nb\r", "100%\nb"),
+            ("100%\r\r\nb", "100%\nb"),
+            // Cleared with spaces
+            ("50% of it\r         \rdone", "done"),
+            (
+                "\u{280b} [\u{2588}\u{2591}]\r\u{2819} [\u{2588}\u{2588}]",
+                "\u{2819} [\u{2588}\u{2588}]",
+            ),
+            ("\r\r\n", "\n"),
+        ] {
+            assert_eq!(output(raw), left, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_terminal_still_shows_in_part_stays_whole() {
+        for (raw, left) in [
+            (
+                "error: no such package\rok\n",
+                "error: no such package\nok\n",
+            ),
+            ("error: a\r100%\r9%\r8%", "error: a\n100%\n8%"),
+            // None of these moves over the error
+            ("error\r\u{1b}[0m\u{1b}[0m", "error\n\\u{1b}[0m\\u{1b}[0m"),
+            ("error\ra\tbcdef", "error\na\tbcdef"),
+            (
+                "error\r\u{301}\u{301}\u{301}\u{301}\u{301}",
+                "error\n\u{301}\u{301}\u{301}\u{301}\u{301}",
+            ),
+            // Two columns each
+            ("\u{8a71}\u{8a71}\rabc", "\u{8a71}\u{8a71}\nabc"),
+            ("\u{8a71}\u{8a71}\rabcd", "abcd"),
+        ] {
+            assert_eq!(output(raw), left, "{raw:?}");
+        }
     }
 
     #[test]
@@ -278,7 +526,7 @@ mod tests {
         let exact = "é".repeat(MOST);
         assert_eq!(Shown::text(&exact).as_str(), exact);
         assert_eq!(Shown::text(&format!("ab{exact}")).as_str(), exact);
-        assert_eq!(escaped(&format!("ab{exact}")).chars().count(), MOST + 2);
+        assert_eq!(output(&format!("ab{exact}")).chars().count(), MOST + 2);
     }
 
     #[test]
