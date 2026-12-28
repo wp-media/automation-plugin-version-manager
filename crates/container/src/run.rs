@@ -218,7 +218,7 @@ impl Engine {
     async fn hold(&self, image: &str, limits: Limits) -> Result<Held> {
         /// How Docker refuses [`CGROUPNS`] for an engine older than 20.10.
         const TOO_OLD: &str = "\"--cgroupns\" requires API version";
-        let args = self.known(run_args(self.kind(), image, limits, volumes::now()));
+        let args = run_args(self.kind(), image, limits, volumes::now());
         let start =
             async |args: &[String]| Held::start(self, held::BUILD, args, READY, READY_LIMIT).await;
         match start(&args).await {

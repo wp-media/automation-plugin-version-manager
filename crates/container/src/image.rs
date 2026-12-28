@@ -30,9 +30,9 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use self::calls::{KEPT, answer, to_its_end};
+use self::calls::{KEPT, to_its_end};
 pub use self::cost::Cost;
-use self::recipe::{BASE, LABEL, PHP_IN, PHP_OUT, Part, Proxy, READY};
+use self::recipe::{BASE, PHP_IN, PHP_OUT, Part, Proxy, READY};
 use crate::engine::message;
 use crate::error::ImageCause;
 use crate::held::{self, Held};
@@ -166,7 +166,8 @@ async fn missing_parts(engine: &Engine, php: Php) -> Result<Vec<Part>> {
     Ok(parts.into_iter().filter(is_missing).collect())
 }
 
-/// The names of the images that are there of this apvm's recipe.
+/// The names of the images that are there with apvm's label, of any recipe: a
+/// name has its recipe's hash in it.
 ///
 /// # Arguments
 ///
@@ -176,14 +177,11 @@ async fn missing_parts(engine: &Engine, php: Php) -> Result<Vec<Part>> {
 ///
 /// [`Error::NotRunning`].
 async fn there(engine: &Engine) -> Result<Vec<String>> {
-    let label = format!("label={LABEL}={}", recipe::hash());
-    let list = ["image", "ls", "--filter", &label, "--format", NAMES];
     let failed = |detail| Error::NotRunning {
         engine: engine.kind(),
         detail,
     };
-    let names = answer(engine, &list).await.map_err(failed)?;
-    Ok(names.lines().map(|name| name.trim().to_string()).collect())
+    tidy::named(engine, None).await.map_err(failed)
 }
 
 /// Makes the images of one PHP.
@@ -448,7 +446,6 @@ impl<'a> Making<'a> {
     /// * `proxies` - Whether it gets the engine's proxies ([`recipe::run`])
     async fn start(&self, image: &str, proxies: bool) -> Result<Held> {
         let args = recipe::run(self.engine.kind(), image, proxies);
-        let args = self.engine.known(args);
         let started = Held::start(self.engine, held::IMAGE, &args, READY, START_LIMIT).await;
         started.map_err(|error| match error {
             Error::Start { detail, .. } => self.failed(detail.as_str()),

@@ -359,9 +359,15 @@ fn a_podman_tells_whether_it_only_passes_its_work_on() {
     assert_eq!(presence(&folder, None), Presence::Usable(PODMAN));
 
     // The one is without what the other has against its settings
-    let args = || ["-i", "--env-host=false", "--unsetenv-all", "img"].map(String::from);
-    assert_eq!(local.known(args().into()), args());
-    assert_eq!(remote.known(args().into()), ["-i", "--unsetenv-all", "img"]);
+    let args = ["-i", "--env-host=false", "--unsetenv-all", "img"];
+    let run = |engine: &Engine| -> Vec<String> {
+        let run = engine.run(args);
+        let args = run.as_std().get_args();
+        args.map(|arg| arg.to_string_lossy().into_owned()).collect()
+    };
+    assert_eq!(run(&local), [&["run"], &args[..]].concat());
+    let known = ["--remote", "run", "-i", "--unsetenv-all", "img"];
+    assert_eq!(run(&remote), known);
 
     podman.answer("version", "echo a wrapper; echo ' apvm-client remote '");
     assert!(find(&folder, None).expect("an engine").is_remote);

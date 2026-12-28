@@ -1,11 +1,12 @@
-nameless='' least=0 of='yes copy'
+# Images have apvm's label, and never another one
+only_label dev.apvm.image "$@" || exit 0
+nameless='' least=0
 for arg; do case $arg in
     dangling=true) nameless=yes ;;
     until=*) least=${arg#until=}; least=${least%s} ;;
-    label=dev.apvm.container=1) of=copy ;;
 esac; done
 while IFS='|' read -r name label age id _; do
-    case $of in *"$label"*) ;; *) continue ;; esac
+    case $label in yes | copy) ;; *) continue ;; esac
     [ "$age" -ge "$least" ] || continue
     case $nameless$name in
         'yes<none>') echo "$id" ;;

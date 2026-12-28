@@ -6,7 +6,7 @@ use std::io::Write;
 use std::sync::Mutex;
 
 use apvm_container::Presence;
-use apvm_container::test_support::{FakeEngine, PODMAN_MOUNTS};
+use apvm_container::test_support::{FakeEngine, PODMAN_MOUNTS, recipe_hash};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
@@ -41,12 +41,12 @@ const HOUR: Duration = Duration::from_secs(3600);
 const KEEPER: &str = "keeper";
 
 /// Answers a listing of images: all of them if the file `complete` is there,
-/// else those that were committed. The tag has the hash the question names.
+/// else those that were committed. `HASH` stands for that of the recipe.
 const IMAGES: &str = r#"
+only_label dev.apvm.image "$@" || exit 0
 case "$*" in *dangling*) exit 0 ;; *until=*) cat "$state/old" 2>/dev/null || :; exit 0 ;; esac
-for arg; do case $arg in label=dev.apvm.image=*) hash=${arg##*=} ;; esac; done
 if [ -e "$state/complete" ]; then
-	for tag in base php7.4 php8.0 php8.1; do echo "localhost/apvm-build:$hash-$tag"; done
+	for tag in base php7.4 php8.0 php8.1; do echo "localhost/apvm-build:HASH-$tag"; done
 fi
 cat "$state/images" 2>/dev/null || :"#;
 
@@ -242,7 +242,7 @@ pub(crate) fn working_engine(tools: &StandIns, kind: Kind) -> (FakeEngine, PathB
     let state = tools.dir().join(format!("{kind}.d"));
     std::fs::write(state.join("complete"), "").unwrap();
     std::fs::write(state.join("mounts"), PODMAN_MOUNTS).unwrap();
-    engine.answer("image-ls", IMAGES);
+    engine.answer("image-ls", &IMAGES.replace("HASH", &recipe_hash()));
     engine.answer("exec", EXEC);
     engine.answer(
         "run",

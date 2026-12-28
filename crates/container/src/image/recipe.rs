@@ -78,7 +78,7 @@ const PASSED_AS: [&str; 10] = [
 /// Options of `run` against settings of Podman (`containers.conf`) that would
 /// write this machine's environment into the image, or make its files
 /// read-only. Docker has no such settings. A remote Podman gets those it knows
-/// ([`Engine::known`](crate::Engine::known)).
+/// ([`Engine::run`](crate::Engine::run)).
 const PODMANS: [&str; 5] = [
     "--env-host=false",
     "--unsetenv-all",

@@ -68,7 +68,8 @@ impl FakeEngine {
     }
 
     /// Makes a `podman` a remote client, as every one on macOS and Windows: it
-    /// refuses the options which that does not have.
+    /// refuses the options which that does not have, and changes the filters of
+    /// `image ls` as one before 5.0 does.
     pub fn work_remotely(&self) {
         fs::write(self.state.join("remote"), "").expect("a mark");
     }
@@ -198,7 +199,8 @@ impl FakeEngine {
 const BUILDS: [(&str, &str); 6] = [
     (
         "image-ls",
-        r#"case "$*" in *dangling*|*until=*) exit 0 ;; esac
+        r#"only_label dev.apvm.image "$@" || exit 0
+        case "$*" in *dangling*|*until=*) exit 0 ;; esac
         cat "$state/images" 2>/dev/null || :"#,
     ),
     ("image-inspect", "exit 1"),

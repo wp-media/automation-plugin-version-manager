@@ -102,7 +102,7 @@ const CLIENT: [&str; 3] = [
 const CLIENT_MARK: &str = "apvm-client ";
 
 /// The options apvm uses that a remote Podman's program does not have, and
-/// refuses with `unknown flag`; compared for 4.0, 4.9, 5.4 and 5.8.
+/// refuses with `unknown flag`; compared for 4.0, 4.4, 4.9, 5.4 and 5.8.
 ///
 /// `--env-host=false` undoes `env_host = true` in `containers.conf`: with that a
 /// container gets the environment of Podman's process, tokens included. A
@@ -365,15 +365,25 @@ impl Engine {
         command
     }
 
-    /// Takes out what this engine's program does not know: [`LOCAL_ONLY`] for a
-    /// remote Podman. For everything that starts a container.
+    /// The engine's `run`, the one way to start a container.
+    ///
+    /// A remote Podman does not get what its program does not know
+    /// ([`LOCAL_ONLY`]), but `--remote` before `run`: minutes may have passed
+    /// since it was asked, and a program that meanwhile works with this machine
+    /// would start a container without those options. With `--remote` it takes
+    /// the same connection as before, or fails.
     ///
     /// # Arguments
     ///
-    /// * `args` - The arguments of its `run`
-    pub(crate) fn known(&self, mut args: Vec<String>) -> Vec<String> {
-        args.retain(|arg| !(self.is_remote && LOCAL_ONLY.contains(&arg.as_str())));
-        args
+    /// * `args` - The options of `run`, the image, and the command
+    pub(crate) fn run<'a>(&self, args: impl IntoIterator<Item = &'a str>) -> Command {
+        let mut run = self.command();
+        if self.is_remote {
+            run.arg("--remote");
+        }
+        let is_known = |arg: &&str| !(self.is_remote && LOCAL_ONLY.contains(arg));
+        run.arg("run").args(args.into_iter().filter(is_known));
+        run
     }
 
     /// Whether its program connects with SSH, and may need the agent.

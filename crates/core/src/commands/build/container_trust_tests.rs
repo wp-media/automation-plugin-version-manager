@@ -269,9 +269,12 @@ async fn assert_kept_out(stage: &mut Stage, from: From) {
         let calls = stage.docker.calls();
         let of = |name: &str| {
             let calls = calls.iter().enumerate().skip(calls_before);
-            calls
-                .filter(|(_, call)| call[0] == name)
-                .collect::<Vec<_>>()
+            // A remote Podman's `run` has an option before it
+            let is_it = |call: &[String]| {
+                let at = usize::from(call[0] == "--remote");
+                call[at] == name
+            };
+            calls.filter(|(_, call)| is_it(call)).collect::<Vec<_>>()
         };
         let (runs, execs) = (of("run"), of("exec"));
         assert_eq!((runs.len(), execs.len()), (1, 1));
