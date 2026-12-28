@@ -57,6 +57,8 @@ jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"
 # Hashing
 # https://docs.rs/sha2/0.11 — pre-1.0, 0.11.x is compatible range
 sha2 = "0.11"
+# https://docs.rs/sha1/0.11 — for names that Composer makes with it, never for security
+sha1 = "0.11"
 
 # File system utilities
 # https://docs.rs/walkdir/2 — SemVer stable since 2.0

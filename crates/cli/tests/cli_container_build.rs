@@ -371,24 +371,20 @@ fn without_an_engine_nothing_is_built_here_instead() {
 }
 
 #[test]
-fn a_plugin_without_a_container_build_is_refused_but_for_its_releases() {
+fn a_release_is_downloaded_whatever_engine_is_configured() {
     let lab = Lab::new();
     let docker = lab.engine("docker");
-    let not_supported = "Error: backwpup cannot be built in a container yet. Leaving out the \
-        container builds it on this machine, with your permissions: only for code you trust\n";
     let refused = |args: &[&str]| {
         let out = lab.run(&[&["build", "backwpup"], args].concat());
         assert_exit(&out, 1);
         stderr(&out)
     };
-    assert_eq!(refused(&["branch:develop", "--container"]), not_supported);
+    // An engine that nobody knows. `set` makes the file's folder
     lab.set("container", "true");
-    assert_eq!(refused(&["branch:develop"]), not_supported);
-    // Nor does an engine that nobody knows matter to a download
     let unknown = r#"{"container": true, "container_engine": "nerdctl"}"#;
     fs::write(lab.sandbox.config_file(), unknown).expect("the file");
     // Its repository is private: without a token that is as far as it gets, and
-    // farther than the container. Whether `5.6.8` is a release nobody knows yet
+    // farther than the engine. Whether `5.6.8` is a release nobody knows yet
     for args in [
         &["release:v5.6.8"][..],
         &["release:latest", "--container"],

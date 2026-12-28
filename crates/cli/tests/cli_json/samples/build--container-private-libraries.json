@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "operation": "build",
+  "plugin": "backwpup",
+  "reference": {
+    "input": "develop",
+    "kind": "branch",
+    "value": "develop",
+    "description": "branch 'develop'",
+    "fork": null
+  },
+  "commit": "de590bf438d292fc6f5b7cde3342d4add2b0b513",
+  "commit_short": "de590bf",
+  "branch": "develop",
+  "version": "1.2.3",
+  "version_override": null,
+  "variants": [
+    "pro-en"
+  ],
+  "artifacts": [
+    {
+      "variant": "pro-en",
+      "filename": "backwpup-pro-en-1.2.3-abcd1234.zip",
+      "path": "<SCRATCH>/out/backwpup-pro-en-1.2.3-abcd1234.zip",
+      "size": 219,
+      "origin": "built"
+    }
+  ],
+  "local": {
+    "repo_dir": "<SCRATCH>/repo",
+    "uncommitted": false
+  },
+  "from_repo": null,
+  "license": null,
+  "container": {
+    "php": "7.4",
+    "engine": "docker"
+  },
+  "output_dir": "<SCRATCH>/out",
+  "notices": [
+    {
+      "kind": "build",
+      "message": "This code gets the 3 private libraries backwpup needs, with their history, and could send them out."
+    },
+    {
+      "kind": "container_image",
+      "message": "Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by docker (apvm container clean removes it)"
+    }
+  ]
+}

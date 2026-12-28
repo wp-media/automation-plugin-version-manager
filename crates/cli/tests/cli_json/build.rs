@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -100,9 +101,23 @@ pub const ROWS: &[Row] = &[runs(
             ..sample(stopped_engine, IN_CONTAINER)
         },
         Sample {
-            case: "container-not-supported",
-            exit: 1,
-            ..sample(repository, &["backwpup", "branch:develop", "--container"])
+            case: "container-private-libraries",
+            ..sample(
+                foreign_backwpup,
+                &[
+                    "backwpup",
+                    "develop",
+                    "<SCRATCH>/out",
+                    "--repo",
+                    "<SCRATCH>/repo",
+                    "--trust-fork",
+                    "--ver",
+                    "1.2.3",
+                    "--variants",
+                    "pro-en",
+                    "--container",
+                ],
+            )
         },
         Sample {
             case: "failed",
@@ -344,6 +359,58 @@ fn cached_in_container() -> Option<Scene> {
     let docker = scene.sandbox().scratch().join("bin/docker");
     fs::remove_file(docker).expect("the engine");
     Some(scene)
+}
+
+/// A repository of BackWPup that is not the plugin's own, a Docker that builds,
+/// and stand-ins for the build's tools and for the private libraries on GitHub.
+fn foreign_backwpup() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    scene.without_gh();
+    let sandbox = scene.sandbox();
+    let scratch = sandbox.scratch();
+    let main = "<?php\n/*\nPlugin Name: BackWPup Pro\nVersion: 1.2.3\nRequires PHP: 7.4\n*/\n";
+    let repo = scratch.join("repo");
+    commit_all(
+        &repo,
+        &[("backwpup.php", main), ("composer.json", "{}\n")],
+        "BackWPup",
+    );
+
+    let mut config = String::new();
+    for library in ["archiver", "restore-shared", "shared"] {
+        let name = format!("backwpup-{library}");
+        let copy = scratch.join(&name);
+        commit_all(&copy, &[("composer.json", "{}\n")], library);
+        config += &format!(
+            "[url \"file://{}\"]\n\tinsteadOf = https://github.com/wp-media/{name}.git\n",
+            copy.display()
+        );
+    }
+    fs::write(sandbox.home().join(".gitconfig"), config).expect("git's config");
+    let token = ["config", "set", "token", &format!("ghp_{}", "x".repeat(36))];
+    assert_exit(&scene.run("config", &token, Stderr::Open), 0);
+
+    let zip = octal(&zip_of("backwpup-pro", &[("backwpup.php", main)]));
+    let gulp = format!(
+        "case \"$*\" in *'gulp pro '*) printf '{zip}' >backwpup-pro-en-1.2.3-abcd1234.zip ;; esac"
+    );
+    for (tool, script) in [("composer", "exit 0"), ("npm", "exit 0"), ("npx", &gulp)] {
+        rocket::add_tool(sandbox, tool, script);
+    }
+    FakeEngine::install(&scratch.join("bin"), "docker").builds();
+    Some(scene)
+}
+
+/// Make a repository at `repo` whose branch `develop` has one commit with
+/// `files`.
+fn commit_all(repo: &Path, files: &[(&str, &str)], message: &str) {
+    fs::create_dir_all(repo).expect("repository");
+    for (name, content) in files {
+        fs::write(repo.join(name), content).expect("a file");
+    }
+    git(repo, &["init", "-q", "-b", "develop"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", message]);
 }
 
 /// [`repository`], with a Docker that does not run.

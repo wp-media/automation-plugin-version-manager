@@ -46,7 +46,7 @@ pub(super) fn prompt(
          {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
-        runs = what_runs("that code's", in_container),
+        runs = what_runs("that code's", registry, in_container),
         path = path_text(refusal),
         reason = reason_text(&refusal.reason, registry),
         commit = short(commit),

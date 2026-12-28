@@ -95,8 +95,9 @@ impl InContainer<'_> {
     /// - [`Error::Container`] when there is no container build of the plugin or
     ///   for its PHP, no usable engine, code of others beside something of this
     ///   machine, or it ends without usable zips
-    /// - [`Error::Build`] when a private library cannot be fetched, or when a
-    ///   command fails, with its messages
+    /// - [`Error::Build`] when a private library, or the commit of it that the
+    ///   plugin wants, cannot be fetched, or when a command fails, with its
+    ///   messages
     /// - [`Error::BuildTimedOut`] when a step reaches its limit
     /// - what packing the sources can end with ([`pack`])
     pub(crate) async fn run(&self) -> Result<(Vec<ProducedArtifact>, ContainerOrigin)> {
@@ -196,13 +197,14 @@ impl InContainer<'_> {
         let repos: Vec<_> = libraries.iter().map(|library| library.repo).collect();
         let step = BuildStep::new(step::FETCH_LIBRARIES, repos.join(", "));
         reporter.report(&BuildEvent::StepStarted { step: step.clone() });
-        let workspace = self.runner.context.workspace_dir();
+        let context = &self.runner.context;
         let fetched = libraries::prepare(
             libraries,
             self.plugin,
             self.untrusted,
             self.token,
-            workspace,
+            context.repo_dir(),
+            context.workspace_dir(),
         );
         let limit = self.runner.step_limit;
         let fetched = within(limit, Some(step::FETCH_LIBRARIES), fetched).await?;

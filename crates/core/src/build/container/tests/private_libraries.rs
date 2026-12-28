@@ -269,6 +269,30 @@ fn a_step_finds_them_at_their_usual_address() {
     });
 }
 
+/// Composer's cache, and what an archive in it has.
+const CACHED: &str = "cd /work/composer/cache/files && find . -type f >/work/cached && \
+                      unzip -p inpsyde/lib-more/*.zip library/f >/work/content";
+
+#[test]
+fn the_archive_the_lock_file_names_is_in_composers_cache() {
+    let name = "the_archive_the_lock_file_names_is_in_composers_cache";
+    test(name, async |setup: Setup, github: GitHubStandIn| {
+        let library = github.repos.join("apvm-stand-in/lib-more.git");
+        let commit = git_stdout(&library, &["rev-parse", "1.0"]);
+        let url = format!("https://api.github.com/repos/apvm-stand-in/lib-more/zipball/{commit}");
+        let dist = serde_json::json!({"type": "zip", "url": url, "reference": commit});
+        let package = serde_json::json!({"name": "inpsyde/lib-more", "dist": dist});
+        let lock = serde_json::json!({ "packages": [package] }).to_string();
+        setup.write("composer.lock", lock);
+        let builder = needing([CACHED, PACK]);
+        setup.build(&setup.with_token(&builder), &[]).await.unwrap();
+        let cached = setup.written("cached");
+        assert_eq!(cached.lines().count(), 1, "{cached}");
+        assert!(cached.starts_with("./inpsyde/lib-more/"), "{cached}");
+        assert_eq!(setup.written("content"), "one");
+    });
+}
+
 #[test]
 fn the_token_reaches_only_the_two_gits_and_nothing_of_this_machine_the_container() {
     let name = "the_token_reaches_only_the_two_gits_and_nothing_of_this_machine_the_container";

@@ -37,6 +37,9 @@ tracing = { workspace = true }
 # Process utilities
 which = { workspace = true }
 
+# Names in Composer's cache, for the private libraries of a build in a container
+sha1 = { workspace = true }
+
 # File system utilities
 glob = { workspace = true }
 tar = { workspace = true }

@@ -1897,10 +1897,23 @@ async fn a_licensed_package_in_the_cache_is_refused_before_any_site_or_build() {
     }
 }
 
+/// A plugin with releases and no container build. All that apvm knows have one.
+fn without_container_build() -> Project {
+    let builder = Declaring {
+        variants: Vec::new(),
+        slug: Some("plain"),
+    };
+    Project {
+        has_releases: true,
+        ..project("plain", builder)
+    }
+}
+
 #[tokio::test]
 async fn install_build_refuses_a_plugin_without_a_container_build_before_any_site() {
     let dir = tempfile::tempdir().expect("dir");
-    let apvm = apvm(dir.path());
+    let mut apvm = apvm(dir.path());
+    apvm.registry.register(without_container_build());
     let manager = SiteManager::new(
         Inventory::new(),
         apvm.plugin_hints().expect("hints"),
@@ -1908,9 +1921,7 @@ async fn install_build_refuses_a_plugin_without_a_container_build_before_any_sit
     );
     // Its site is unknown: `Error::Sites` means that the planner ran.
     let install = async |git_ref: &str, container: Option<ContainerRequest>| {
-        let build = BuildPackageRequest::new("backwpup", git_ref)
-            .variants(vec!["free".into()])
-            .container(container);
+        let build = BuildPackageRequest::new("plain", git_ref).container(container);
         let request = InstallBuildRequest::new(build, Targets::new().with_sites(["shop"]));
         apvm.install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
             .await
@@ -1926,19 +1937,19 @@ async fn install_build_refuses_a_plugin_without_a_container_build_before_any_sit
 
 #[test]
 fn only_what_is_surely_built_is_checked_for_a_container() {
-    let registry = ProjectRegistry::with_known_projects();
+    let mut registry = ProjectRegistry::with_known_projects();
+    registry.register(without_container_build());
     let request = |project: &str, git_ref: &str| {
         BuildPackageRequest::new(project, git_ref).container(Some(ContainerRequest::new()))
     };
-    // Backwpup has releases, but no container build
     for git_ref in ["release:latest", "5.6.8", "v5.6.8"] {
-        let checked = request("backwpup", git_ref).check_possible(&registry);
+        let checked = request("plain", git_ref).check_possible(&registry);
         assert!(checked.is_ok(), "{git_ref}: {checked:?}");
     }
-    let local = request("backwpup", "5.6.8").local(Some(LocalSource::new("/src")));
-    let other = GitHubRepo::parse("jay/backwpup").expect("a name");
-    let other = request("backwpup", "5.6.8").from_repo(Some(other));
-    for build in [request("backwpup", "tag:v5.6.8"), local, other] {
+    let local = request("plain", "5.6.8").local(Some(LocalSource::new("/src")));
+    let other = GitHubRepo::parse("jay/plain").expect("a name");
+    let other = request("plain", "5.6.8").from_repo(Some(other));
+    for build in [request("plain", "tag:v5.6.8"), local, other] {
         let refused = build.check_possible(&registry).expect_err("a build");
         assert!(matches!(refused, Error::Container { .. }), "{refused:?}");
         let on_system = build.container(None).check_possible(&registry);

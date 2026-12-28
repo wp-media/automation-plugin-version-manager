@@ -23,7 +23,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, IsTerminal};
 
-use apvm_core::projects::Project;
+use apvm_core::projects::{Project, ProjectRegistry};
 use apvm_core::{Error, ForkApproval};
 use apvm_sites::printable;
 
@@ -317,20 +317,24 @@ impl Untrusted {
 /// # Arguments
 ///
 /// * `whose` - Whose scripts: `that fork's`, `that code's`
+/// * `registry` - The plugin's registry repository (`owner/repo`)
 /// * `in_container` - Whether they would run in a container
 ///
 /// # Returns
 ///
 /// Its lines, but for the first one indented as in the question, without the
 /// last one's end.
-fn what_runs(whose: &str, in_container: bool) -> String {
+fn what_runs(whose: &str, registry: &str, in_container: bool) -> String {
     if in_container {
+        let libraries =
+            gets_libraries(registry).map_or_else(String::new, |line| format!("\n   {line}"));
         format!(
             "Building it runs {whose} npm/composer scripts in a container: they cannot read your \
              files,\n   \
              keys or token, but they can reach the internet, your network and services on this \
              machine.\n   \
-             The zip holds this code: continue only if you trust it on the sites you install it on."
+             The zip holds this code: continue only if you trust it on the sites you install it on.\
+             {libraries}"
         )
     } else {
         format!(
@@ -338,6 +342,27 @@ fn what_runs(whose: &str, in_container: bool) -> String {
              permissions (files, SSH keys, tokens). Continue only if you trust this code."
         )
     }
+}
+
+/// What code of others gets in a container besides itself, if its plugin needs
+/// private libraries. The build warns about the same when it starts.
+///
+/// # Arguments
+///
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+fn gets_libraries(registry: &str) -> Option<String> {
+    let known = ProjectRegistry::with_known_projects();
+    let project = known
+        .list()
+        .find(|project| registry_name(project) == registry)?;
+    let count = project.builder.private_libraries().len();
+    (count > 0).then(|| {
+        format!(
+            "It also gets the {count} private libraries {} needs, with their history, and could \
+             send them out.",
+            project.name
+        )
+    })
 }
 
 /// What a refused fork PR is: the fields of [`Error::ForkNotApproved`].
@@ -619,7 +644,7 @@ fn fork_prompt(fork: &Fork, commit: &str, registry: &str, in_container: bool) ->
          {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
-        runs = what_runs("that fork's", in_container),
+        runs = what_runs("that fork's", registry, in_container),
         pr = fork.pr,
         origin = fork_origin(fork),
         commit = short(commit),
@@ -749,6 +774,44 @@ mod tests {
                 in_container,
             },
         ]
+    }
+
+    /// The three questions about a build of `registry`'s plugin.
+    fn questions(registry: &str, in_container: bool) -> Vec<String> {
+        let question = |refusal| {
+            let mut asked = String::new();
+            let mut ask = |question: &str| {
+                asked = question.to_string();
+                Ok(Some(false))
+            };
+            let step = next_step::<()>(Err(refusal), &ForkApproval::Deny, registry, &mut ask);
+            assert!(matches!(step, Err(BuildFailure::NotApproved(_))));
+            asked
+        };
+        refusals(in_container).into_iter().map(question).collect()
+    }
+
+    #[test]
+    fn each_question_tells_of_private_libraries_that_the_code_gets() {
+        // T7, below the rest of T6
+        let line = "you install it on.\n   It also gets the 3 private libraries backwpup needs, \
+                    with their history, and could send them out.\n   Commit: c45bc8f\n";
+        let backwpup = questions("wp-media/backwpup-pro", true);
+        assert_eq!(backwpup.len(), 3);
+        for question in backwpup {
+            assert!(question.contains(line), "{question}");
+        }
+        // Not where it gets none: on the system Composer fetches them, and
+        // other plugins have none
+        let others = [
+            questions("wp-media/backwpup-pro", false),
+            questions(REGISTRY, true),
+            questions("wp-media/imagify-plugin", true),
+            questions("nobody/knows-it", true),
+        ];
+        for question in others.concat() {
+            assert!(!question.contains("libraries"), "{question}");
+        }
     }
 
     #[test]

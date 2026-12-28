@@ -31,7 +31,7 @@ pub(super) fn prompt(repo: &str, commit: &str, registry: &str, in_container: boo
          {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
-        runs = what_runs("that code's", in_container),
+        runs = what_runs("that code's", registry, in_container),
         repo = shown(repo),
         registry = shown(registry),
         commit = short(commit),

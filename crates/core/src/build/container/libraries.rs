@@ -6,17 +6,21 @@
 //! /work/private/<name>.git      the libraries, bare, with history
 //! /work/home/.gitconfig         sends git there instead of to github.com
 //! /work/composer/config.json    makes Composer clone them (COMPOSER_HOME)
+//! /work/composer/cache/files/…  the archives `composer.lock` names ([`archives`])
 //! ```
 //!
-//! The plugin's own files do not change by that, but what Composer installs
-//! does: a clone also has the files that `.gitattributes` leaves out of an
-//! archive (`export-ignore`), and `installed.json` calls it `source`. The
-//! builder's commands have to undo that, or both get into the zip.
+//! With `--prefer-dist` Composer takes the archives, and installs what it would
+//! on a system with a token: no history, none of the files that
+//! `.gitattributes` leaves out (`export-ignore`), and no other word in
+//! `installed.json`. A clone has all of that; it is what Composer makes without
+//! that option, or for a library whose archive `composer.lock` does not name.
 //!
 //! No file holds the token or anything of this machine
 //! ([`crate::git::private`]).
 //!
 //! [`Builder::private_libraries`]: crate::build::plugins::Builder::private_libraries
+
+mod archives;
 
 use std::fs;
 use std::path::Path;
@@ -30,7 +34,8 @@ use crate::build::plugins::PrivateLibrary;
 use crate::error::{Error, Result};
 use crate::git::private::{FetchError, History, fetch};
 
-/// Fetch `libraries` into a new folder, laid out as in [`WORK`].
+/// Fetch `libraries` into a new folder, laid out as in [`WORK`], and make the
+/// archives of them that the plugin wants.
 ///
 /// One after the other: there are few, and small ones, and the first error is
 /// always the same one.
@@ -43,6 +48,7 @@ use crate::git::private::{FetchError, History, fetch};
 ///   gets the default branches and tags only, as other branches may hold what
 ///   is not published yet
 /// * `token` - apvm's GitHub token
+/// * `checkout` - The plugin's folder, for its `composer.lock`
 /// * `workspace` - The build's private folder
 ///
 /// # Returns
@@ -51,13 +57,14 @@ use crate::git::private::{FetchError, History, fetch};
 ///
 /// # Errors
 ///
-/// [`Error::Build`] when one cannot be fetched; [`Error::Io`] when a file
-/// cannot be written.
+/// [`Error::Build`] when one cannot be fetched, or does not have the commit that
+/// the plugin wants; [`Error::Io`] when a file cannot be written.
 pub(super) async fn prepare(
     libraries: &[PrivateLibrary],
     plugin: &str,
     is_untrusted: bool,
     token: Option<&str>,
+    checkout: &Path,
     workspace: &Path,
 ) -> Result<TempDir> {
     let history = match is_untrusted {
@@ -81,6 +88,7 @@ pub(super) async fn prepare(
     ] {
         write(&root.join(name), &content)?;
     }
+    archives::make(libraries, plugin, checkout, root).await?;
     Ok(folder)
 }
 
