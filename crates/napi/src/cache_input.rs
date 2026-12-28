@@ -23,7 +23,8 @@
 //! values; deciding ([`check_object_type`], [`check_plain`], [`check_keys`],
 //! [`clean_request`], …) is pure and unit-tested.
 //!
-//! The site inventory bindings ([`crate::sites_input`]) reuse the reading
+//! `cleanContainers()` ([`crate::container_upkeep`]), just as destructive, is
+//! read the same way. The site inventory bindings ([`crate::sites_input`]) reuse the reading
 //! helpers for their records.
 
 use apvm_core::CleanRequest;
@@ -388,7 +389,11 @@ pub fn cache_dir(field: Field<String>) -> Result<Option<String>, String> {
 }
 
 /// A field that may be omitted but, when present, must hold a value.
-fn required<T>(field: Field<T>, key: &str, what: &str) -> Result<Option<T>, String> {
+///
+/// # Errors
+///
+/// A message naming `what` and `key` for one with `undefined` or `null`.
+pub fn required<T>(field: Field<T>, key: &str, what: &str) -> Result<Option<T>, String> {
     match field {
         Field::Absent => Ok(None),
         Field::Value(value) => Ok(Some(value)),

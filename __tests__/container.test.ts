@@ -4,7 +4,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Apvm, ApvmCache, JsReleaseSelector } from '../index.js';
-import type { ApvmConfig, BuildFromOptions, BuildOptions, JsBuildEvent, JsContainerError, JsContainerOrigin } from '../index.js';
+import type {
+  ApvmConfig,
+  BuildFromOptions,
+  BuildOptions,
+  CleanContainersOptions,
+  JsBuildEvent,
+  JsContainerCleanReport,
+  JsContainerError,
+  JsContainerImage,
+  JsContainerKept,
+  JsContainerOrigin,
+  JsContainerProblem,
+  JsContainerStatus,
+} from '../index.js';
 import { removeBestEffort } from './cleanup.js';
 import { hasStage, staged, started, TEST_TIMEOUT_MS } from './container-lab.js';
 import { stopAll } from './processes.js';
@@ -15,7 +28,10 @@ import { FAKES, Lab, missingTool } from './sites-lab.js';
 // `backwpup`, which has no container build: so the refusal shows that a call
 // asked for one. The rest runs on the stage of container-lab.ts. The rule for
 // apvm in a container itself, and every error's reason: Rust tests
-// (crates/napi/src/{container,error}.rs).
+// (crates/napi/src/{container,container_upkeep,error}.rs).
+//
+// `containerStatus()` and `cleanContainers()`, further down, have an engine with
+// images; what is apvm's there and what may go is tested in crates/container.
 //
 // No instance here may find a real token: with one, a `backwpup` call that is
 // not refused clones and builds the private plugin.
@@ -237,6 +253,327 @@ it('is typed', () => {
   const cost = (event: JsBuildEvent): number | undefined => event.image?.download;
   expect(cost({ type: 'container_image', image: { engine: 'docker', download: 1, peak: 2, kept: 1 } })).toBe(1);
   expect([Object.keys(reasons).length, configs.length, options.length, origins.length]).toStrictEqual([14, 3, 4, 2]);
+});
+
+describe('the options of cleanContainers()', () => {
+  // Rejected before any engine is asked: below, with one that would tell.
+  const thrown = new Error('mine');
+  const wrongs: [string, unknown, string][] = [
+    ['a boolean', true, 'must be an object, got a boolean'],
+    ['a string', 'dryRun', 'must be an object, got a string'],
+    ['an array', [], 'must be an object, got an array'],
+    ['a map', new Map([['dryRun', true]]), 'must be a plain object'],
+    ['inherited options', Object.create({ dryRun: true }), 'must be a plain object'],
+    ['another case', { dryrun: true }, ': unknown option `dryrun` (expected dryRun)'],
+    ['one key too many', { dryRun: true, force: true }, ': unknown option `force` (expected dryRun)'],
+    ['an engine', { dryRun: true, containerEngine: 'podman' }, ': unknown option `containerEngine` (expected dryRun)'],
+    ['no boolean', { dryRun: 'true' }, ': `dryRun` must be a boolean, got a string'],
+    ['undefined', { dryRun: undefined }, ': `dryRun` is undefined or null; omit the key instead'],
+    ['null', { dryRun: null }, ': `dryRun` is undefined or null; omit the key instead'],
+  ];
+
+  it.each(wrongs)('%s is refused', async (_what, options, message) => {
+    const apvm = await Apvm.create({});
+    const refused = await refusal(apvm.cleanContainers(options as never));
+    expect([refused.code, refused.message]).toStrictEqual(['InvalidArg', expect.stringContaining(message)]);
+    expect(refused.message).toMatch(/^cleanContainers\(\) options/);
+  });
+
+  it('a getter that throws is refused too', async () => {
+    const apvm = await Apvm.create({});
+    const refused = await refusal(apvm.cleanContainers({ get dryRun(): boolean { throw thrown; } }));
+    expect([refused.code, refused.message]).toStrictEqual(['InvalidArg', expect.stringContaining('mine')]);
+  });
+});
+
+it('the upkeep is typed', () => {
+  // Checked by `npm run typecheck`: every word, and no other.
+  const problems: Record<JsContainerProblem['reason'], 1> = {
+    insideContainer: 1, noEngine: 1, notRunning: 1, noPermission: 1, notDocker: 1, tooOld: 1,
+  };
+  const kinds: Record<JsContainerImage['kind'], 1> = { base: 1, php: 1, nameless: 1, download: 1 };
+  const reasons: Record<JsContainerKept['reason'], 1> = {
+    running: 1, starting: 1, in_use: 1, needed: 1, making: 1, young: 1, refused: 1,
+  };
+  const options: CleanContainersOptions[] = [{}, { dryRun: true }];
+  // @ts-expect-error — no such option.
+  options.push({ dryrun: true });
+  const status: JsContainerStatus = {
+    inside: false, engine: null, context: null, address: null, otherEngine: null, problem: null,
+    images: [], leftoverContainers: 0, leftoverVolumes: 0, bytes: 0,
+  };
+  // @ts-expect-error — a clean-up without an engine rejects.
+  const engine: JsContainerCleanReport['engine'] = null;
+  const calls = (apvm: Apvm): [Promise<JsContainerStatus>, Promise<JsContainerCleanReport>, Promise<JsContainerCleanReport>] =>
+    [apvm.containerStatus(), apvm.cleanContainers(), apvm.cleanContainers({ dryRun: true })];
+  expect([calls.length, engine, status.engine, options.length]).toStrictEqual([1, null, null, 3]);
+  expect([problems, kinds, reasons].map((words) => Object.keys(words).length)).toStrictEqual([6, 4, 7]);
+});
+
+describe.skipIf(!hasStage)('what apvm keeps in an engine (fake engine)', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'apvm-upkeep-')));
+  });
+
+  afterEach(() => removeBestEffort(dir, 'container.test'));
+
+  /**
+   * Child-script prelude: `docker` has this apvm's `base` and `php`, those of
+   * another version (`oldBase`, `oldPhp`), a `download`, two leftover containers
+   * and a volume, and an image and a container of the user's; `podman` has
+   * nothing. `fill(...rows)` puts it all there, with these containers besides;
+   * `names` (what `docker` has left) and `removed` (whether it was told to
+   * remove anything).
+   */
+  const HOUSE = `
+    const docker = engine('docker');
+    const podman = engine('podman');
+    podman.store([]);
+    // A build tells how this apvm names its images.
+    await (await Apvm.create({ container: true, containerEngine: 'docker' })).build(rocket);
+    const [base, php] = docker.stored('images');
+    const download = docker.calls().find((args) => args[0] === 'pull' && args.at(-1).includes('/php@')).at(-1);
+    const [oldBase, oldPhp] = ['base', 'php8.4'].map((tag) => 'localhost/apvm-build:0123456789ab-' + tag);
+    const volume = '0a1b2c3d'.repeat(8); // As Docker names them
+    const image = (name, id, bytes, layers) => [name, 'yes', 3600, 'sha256:' + id, bytes, layers, name].join('|');
+    const fill = (...containers) => docker.store([
+      image(oldBase, 'b1', 165e6, 'p,q'),
+      image(oldPhp, 'b2', 219e6, 'p,q,r'),
+      image(base, 'c1', 168e6, 'x,y'),
+      image(php, 'c2', 205e6, 'x,y,z'),
+      download + '|no|30|sha256:e1|96000000|e|',
+      'nginx:1|no|99999|sha256:d0|70000000|n|nginx:1',
+    ], [
+      '0a0a0a0a0a0a|apvm-build-1-01234567|yes|exited|2 minutes ago|sha256:0f',
+      '0b0b0b0b0b0b|apvm-image-2-89abcdef|yes|created|3 hours ago|sha256:0f',
+      '0d0d0d0d0d0d|web|no|running|2 days ago|sha256:d0',
+      ...containers,
+    ], [volume + ' 5']);
+    const names = () => ['images', 'containers', 'volumes'].map((kind) =>
+      docker.stored(kind).map((row) => row.split(/[| ]/)[kind === 'containers' ? 1 : 0]));
+    const removed = () => docker.calls().filter((args) => args[0] === 'rm' || args[1] === 'rm').length;
+    fill();
+    const known = { base, php, download, oldBase, oldPhp, volume };
+  `;
+
+  it('is told, stays at a dry run and is removed by a clean-up, and nothing else is', () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      const before = [names(), removed()];
+      const apvm = await Apvm.create({});
+      const status = await apvm.containerStatus();
+      // What removes nothing: options that are refused, before anything is asked
+      const asked = docker.calls().length;
+      const refused = [];
+      for (const options of [{ dryrun: true }, { dryRun: undefined }, { dryRun: 'yes' }, true]) {
+        refused.push((await caught(apvm.cleanContainers(options))).code);
+      }
+      const askedForThose = docker.calls().length - asked;
+      const dry = await apvm.cleanContainers({ dryRun: true });
+      const untouched = JSON.stringify([names(), removed()]) === JSON.stringify(before);
+      const cleaned = await apvm.cleanContainers();
+      const left = names();
+      const again = [await apvm.cleanContainers({}), await apvm.cleanContainers({ dryRun: false })];
+      const empty = await apvm.containerStatus();
+      console.log(JSON.stringify({ known, status, refused, askedForThose, dry, untouched, cleaned, left, again, empty }));
+    `,
+    );
+    const { known, ...rest } = printed as { known: Record<string, string> };
+    const created = '2026-12-27T10:20:30.5Z';
+    const image = (tag: string, kind: string, more: Partial<JsContainerImage>) =>
+      ({ tag, kind, php: null, created, current: true, shared: false, ...more });
+    const images = [
+      image(known.base, 'base', { bytes: 168e6 }),
+      image(known.php, 'php', { php: '7.4', bytes: 37e6 }),
+      image(known.oldBase, 'base', { bytes: 165e6, current: false }),
+      image(known.oldPhp, 'php', { php: '8.4', bytes: 54e6, current: false }),
+      image(known.download, 'download', { bytes: 96e6 }),
+    ];
+    const engine = { engine: 'docker', context: null, address: 'unix:///var/run/docker.sock', otherEngine: 'podman' };
+    const report = {
+      dryRun: false,
+      ...engine,
+      imagesRemoved: images,
+      containersRemoved: ['apvm-build-1-01234567', 'apvm-image-2-89abcdef'],
+      volumesRemoved: [known.volume],
+      bytesFreed: 520e6,
+      kept: [],
+    };
+    const nothing = { ...report, imagesRemoved: [], containersRemoved: [], volumesRemoved: [], bytesFreed: 0 };
+    const status = { inside: false, ...engine, problem: null, images, leftoverContainers: 2, leftoverVolumes: 1, bytes: 520e6 };
+    expect(rest).toStrictEqual({
+      status,
+      refused: Array(4).fill('InvalidArg'),
+      askedForThose: 0,
+      dry: { ...report, dryRun: true },
+      untouched: true,
+      cleaned: report,
+      left: [['nginx:1'], ['web'], []],
+      again: [nothing, nothing],
+      empty: { ...status, images: [], leftoverContainers: 0, leftoverVolumes: 0, bytes: 0 },
+    });
+  }, TEST_TIMEOUT_MS);
+
+  it('stays where it is in use or the engine refuses, and each reason is told', () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      fill('0c0c0c0c0c0c|apvm-build-7-abcdef01|yes|running|8 seconds ago|sha256:c2');
+      docker.answer('image-rm', 'case "$3" in *-php8.4) fail "conflict: a snapshot needs it" 1 ;; esac\\n' + STORE['image-rm']);
+      const apvm = await Apvm.create({});
+      const { kept: foreseen } = await apvm.cleanContainers({ dryRun: true });
+      const { kept, imagesRemoved, containersRemoved } = await apvm.cleanContainers();
+      console.log(JSON.stringify({
+        known, foreseen, kept, images: imagesRemoved.map(({ tag }) => tag), containersRemoved, left: names(),
+      }));
+    `,
+    );
+    const { known, kept, ...rest } = printed as { known: Record<string, string>; kept: JsContainerKept[] };
+    const running = {
+      kind: 'container', name: 'apvm-build-7-abcdef01', reason: 'running', message: 'it is running: an apvm works in it',
+    };
+    const needed = { kind: 'image', reason: 'needed', message: 'an image that stays is built on it' };
+    const inUse = { kind: 'image', name: known.php, reason: 'in_use', message: 'a container uses it' };
+    const refused = { kind: 'image', name: known.oldPhp, reason: 'refused' };
+    expect(kept).toStrictEqual([
+      running,
+      { ...needed, name: known.base },
+      inUse,
+      { ...needed, name: known.oldBase },
+      { ...refused, message: expect.stringMatching(/^the engine did not remove it: .*a snapshot needs it$/) },
+    ]);
+    expect(rest).toStrictEqual({
+      foreseen: [running, { ...needed, name: known.base }, inUse],
+      images: [known.download],
+      containersRemoved: ['apvm-build-1-01234567', 'apvm-image-2-89abcdef'],
+      left: [[known.oldBase, known.oldPhp, known.base, known.php, 'nginx:1'], ['web', 'apvm-build-7-abcdef01'], []],
+    });
+  }, TEST_TIMEOUT_MS);
+
+  it("is looked for in the instance's engine only", () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      const asked = docker.calls().length;
+      const apvm = await Apvm.create({ containerEngine: 'podman' });
+      const status = await apvm.containerStatus();
+      const cleaned = await apvm.cleanContainers();
+      console.log(JSON.stringify({
+        engines: [status.engine, status.otherEngine, cleaned.engine, cleaned.otherEngine],
+        found: [status.images, cleaned.imagesRemoved], asked: docker.calls().length - asked, left: names()[0].length,
+      }));
+    `,
+    );
+    expect(printed).toStrictEqual({ engines: ['podman', 'docker', 'podman', 'docker'], found: [[], []], asked: 0, left: 6 });
+  }, TEST_TIMEOUT_MS);
+
+  it('cannot be told or removed without an engine that answers: a status says so, a clean-up rejects', () => {
+    const { printed } = staged(
+      dir,
+      `
+      const seen = {};
+      const look = async (name, config) => {
+        const apvm = await Apvm.create(config);
+        seen[name] = [await apvm.containerStatus(), await caught(apvm.cleanContainers()), await caught(apvm.cleanContainers({ dryRun: true }))];
+      };
+      // No program but those of the stage, which has no engine yet.
+      const PATH = process.env.PATH;
+      process.env.PATH = at('tools');
+      await look('none', {});
+      await look('chosen', { containerEngine: 'podman' });
+      process.env.PATH = PATH;
+      const docker = engine('docker');
+      docker.answer('ps', 'echo "Cannot connect to the Docker daemon" >&2; exit 1');
+      await look('silent', { containerEngine: 'docker' });
+      console.log(JSON.stringify(seen));
+    `,
+    );
+    const looked = (engine: string | null, reason: string, problem: unknown, message: unknown) => {
+      const status = {
+        inside: false, engine, context: null, address: null, otherEngine: null, problem: { reason, message: problem },
+        images: [], leftoverContainers: 0, leftoverVolumes: 0, bytes: 0,
+      };
+      const rejected = { code: 'ContainerUnavailable', reason, engine, message };
+      return [status, rejected, rejected];
+    };
+    const silent = expect.stringMatching(/^docker is installed but does not answer: Cannot connect to the Docker daemon/);
+    expect(printed).toStrictEqual({
+      none: looked(null, 'noEngine', expect.stringContaining('neither is installed'),
+        "nothing was removed: neither Docker nor Podman is installed (looked for 'docker' and 'podman' on PATH)"),
+      chosen: looked('podman', 'noEngine', expect.stringContaining("'podman' is not on PATH"),
+        "nothing was removed: the chosen container engine podman is not installed ('podman' is not on PATH)"),
+      silent: looked('docker', 'notRunning', silent, silent),
+    });
+  }, TEST_TIMEOUT_MS);
+
+  it('may be gone in part when the engine stops answering: the rejection says so', () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      docker.answer('image-rm', STORE['image-rm'] + '\\n: >"$state/forbidden"');
+      const apvm = await Apvm.create({});
+      console.log(JSON.stringify(await caught(apvm.cleanContainers())));
+    `,
+    );
+    expect(printed).toStrictEqual({
+      code: 'ContainerUnavailable',
+      reason: 'notRunning',
+      engine: 'docker',
+      message: expect.stringContaining("Some of apvm's images, containers or volumes may be gone already"),
+    });
+  }, TEST_TIMEOUT_MS);
+
+  // The engine's program hangs, and must not outlive who called it.
+  const HANGS = `'echo $$ >"$state/hangs"; exec sleep 60'`;
+
+  it.each([
+    ['containerStatus()', 'image-ls'],
+    ['cleanContainers()', 'image-rm'],
+  ])('process.exit() during %s is prompt, and ends the program of the engine', async (method, call) => {
+    const { printed, lingeredMs } = staged(
+      dir,
+      `
+      ${HOUSE}
+      docker.answer('${call}', ${HANGS});
+      const apvm = await Apvm.create({});
+      apvm.${method}.catch(() => {});
+      fs.writeSync(1, JSON.stringify({ program: await readPid(path.join(docker.state, 'hangs')) }));
+      ending();
+      process.exit(0);
+    `,
+    );
+    expect(lingeredMs).toBeLessThan(5000);
+    expect(await stopAll(printed as Record<string, number>)).toStrictEqual({ program: true });
+  }, TEST_TIMEOUT_MS);
+
+  it('a worker that ends takes the program of the engine along', () => {
+    const { printed } = staged(
+      dir,
+      `
+      ${HOUSE}
+      docker.answer('image-rm', ${HANGS});
+      const { Worker } = require('node:worker_threads');
+      const worker = new Worker(\`
+        const { Apvm } = require(require('node:worker_threads').workerData);
+        Apvm.create({}).then((apvm) => apvm.cleanContainers()).catch(() => {});
+      \`, { eval: true, workerData: ADDON });
+      const program = await readPid(path.join(docker.state, 'hangs'));
+      const ran = running(program);
+      await worker.terminate();
+      const stopped = { program: await stopsSoon(program) };
+      killSurvivors({ program }, stopped);
+      console.log(JSON.stringify({ ran, stopped }));
+    `,
+    );
+    expect(printed).toStrictEqual({ ran: true, stopped: { program: true } });
+  }, TEST_TIMEOUT_MS);
 });
 
 describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {

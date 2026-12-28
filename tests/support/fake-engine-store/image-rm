@@ -1,0 +1,5 @@
+found=$(awk -F'|' -v it="$3" '$1 == it || $4 == it { print $4; exit }' "$state/images")
+[ -n "$found" ] || fail "No such image: $3" 1
+! grep -q "|$found\$" "$state/containers" || fail "conflict: a container uses $3" 1
+awk -F'|' -v it="$3" '$1 != it && $4 != it' "$state/images" >"$state/left"
+mv "$state/left" "$state/images"

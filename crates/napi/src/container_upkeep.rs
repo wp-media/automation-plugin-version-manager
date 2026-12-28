@@ -1,0 +1,623 @@
+//! `apvm.containerStatus()` and `apvm.cleanContainers()`: what apvm keeps in
+//! Docker or Podman for builds in a container, at parity with
+//! `apvm container status` and `apvm container clean`.
+//!
+//! Views of the core's results, with the fields of the CLI's `--json`
+//! documents in camel case and its words for kinds and reasons. What is apvm's,
+//! and what may go, is decided in [`apvm_core::container::upkeep`] only.
+
+use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Used};
+use apvm_core::container::{Error, Kind};
+use napi::bindgen_prelude::Unknown;
+use napi_derive::napi;
+
+use crate::cache_input::{read_bool, read_object, required};
+use crate::sites::Rejection;
+
+/// Options for `Apvm.cleanContainers()`. Without any, it removes everything it
+/// may.
+///
+/// Read strictly, since that is the default: an unknown key, a wrong type, or
+/// a `dryRun` set to `undefined` / `null` rejects with `code: 'InvalidArg'`.
+///
+/// # TypeScript
+///
+/// ```typescript
+/// const preview = await apvm.cleanContainers({ dryRun: true }); // removes nothing
+/// ```
+#[napi(object)]
+#[derive(Debug, Default)]
+#[allow(
+    dead_code,
+    reason = "declares the TypeScript type; values are read by `read_dry_run`"
+)]
+pub struct CleanContainersOptions {
+    /// Report what would be removed without removing anything. Default `false`.
+    pub dry_run: Option<bool>,
+}
+
+/// What `containerStatus()` found.
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsContainerStatus {
+    /// Whether apvm itself runs in a container: then no engine is asked.
+    pub inside: bool,
+    /// The engine; with a `problem`, the one it is about, if any.
+    #[napi(ts_type = "'docker' | 'podman'")]
+    pub engine: Option<String>,
+    /// Docker's context, unless it is `default`.
+    pub context: Option<String>,
+    /// Where the engine listens, if known, without a user or password. It may
+    /// be another machine's.
+    pub address: Option<String>,
+    /// The other engine, if it is installed too. It is not looked into.
+    #[napi(ts_type = "'docker' | 'podman'")]
+    pub other_engine: Option<String>,
+    /// Why no engine can be used; `null` if one can.
+    pub problem: Option<JsContainerProblem>,
+    /// apvm's images, a base before those on it.
+    pub images: Vec<JsContainerImage>,
+    /// How many of apvm's containers are left over.
+    pub leftover_containers: f64,
+    /// How many of apvm's volumes lost their container.
+    pub leftover_volumes: f64,
+    /// The size of all `images`, in bytes.
+    pub bytes: f64,
+}
+
+/// Why no engine can be used.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsContainerProblem {
+    /// As the `reason` of `JsContainerError`. A later version may add some.
+    #[napi(
+        ts_type = "'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld'"
+    )]
+    pub reason: String,
+    /// The reason in words, with what to do where that is known.
+    pub message: String,
+}
+
+/// An image that apvm has in an engine.
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsContainerImage {
+    /// Its full name with its tag; with its digest for a `download`; the id of
+    /// a `nameless` one.
+    pub tag: String,
+    /// What it is for:
+    /// - `base`: the ground of those with PHP
+    /// - `php`: builds run in it
+    /// - `nameless`: it lost its name to one made at the same time
+    /// - `download`: images are made of it; an interrupted making left it
+    #[napi(ts_type = "'base' | 'php' | 'nameless' | 'download'")]
+    pub kind: String,
+    /// The PHP of a `php` one, such as `"7.4"`; `null` if this version of apvm
+    /// does not know it.
+    pub php: Option<String>,
+    /// Its size in bytes, without the image it stands on: so they add up.
+    pub bytes: f64,
+    /// When it was made (RFC 3339), if known.
+    pub created: Option<String>,
+    /// Whether this version of apvm uses it.
+    pub current: bool,
+    /// Whether an image of your own has all of it too (a tag of yours, or one
+    /// built on it): removing it frees nothing.
+    pub shared: bool,
+}
+
+/// What `cleanContainers()` did or, with `dryRun`, would do.
+#[napi(object, use_nullable = true)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsContainerCleanReport {
+    /// Whether nothing was removed, and the rest is what would be.
+    pub dry_run: bool,
+    /// The engine.
+    #[napi(ts_type = "'docker' | 'podman'")]
+    pub engine: String,
+    /// As in `JsContainerStatus`.
+    pub context: Option<String>,
+    /// As in `JsContainerStatus`.
+    pub address: Option<String>,
+    /// The other engine, if it is installed too. Nothing is removed from it.
+    #[napi(ts_type = "'docker' | 'podman'")]
+    pub other_engine: Option<String>,
+    /// The images that went.
+    pub images_removed: Vec<JsContainerImage>,
+    /// The names of the leftover containers that went.
+    pub containers_removed: Vec<String>,
+    /// The names of the leftover volumes that went.
+    pub volumes_removed: Vec<String>,
+    /// The space that frees, in bytes: the images that went, without `shared`
+    /// ones.
+    pub bytes_freed: f64,
+    /// What stays of apvm's, and why.
+    pub kept: Vec<JsContainerKept>,
+}
+
+/// Something of apvm's that `cleanContainers()` left alone.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsContainerKept {
+    /// What it is.
+    #[napi(ts_type = "'image' | 'container'")]
+    pub kind: String,
+    /// Its name.
+    pub name: String,
+    /// Why it stays. A later version may add reasons.
+    /// - `running`: a container that an apvm works in
+    /// - `starting`: a container that an apvm may just be starting
+    /// - `in_use`: a container uses the image, perhaps one of your own
+    /// - `needed`: an image that stays is built on it
+    /// - `making`: an apvm is making an image and may need it
+    /// - `young`: under 10 minutes old, an apvm may be making an image with it
+    /// - `refused`: the engine did not remove it
+    #[napi(
+        ts_type = "'running' | 'starting' | 'in_use' | 'needed' | 'making' | 'young' | 'refused'"
+    )]
+    pub reason: String,
+    /// The reason in words, with what the engine said.
+    pub message: String,
+}
+
+/// Read `cleanContainers()`'s options.
+///
+/// # Arguments
+///
+/// * `options` - The argument; absent = no options
+///
+/// # Returns
+///
+/// Whether to remove nothing.
+///
+/// # Errors
+///
+/// A message for what is not a plain object, an unknown key, or a `dryRun`
+/// that is no boolean.
+pub(crate) fn read_dry_run(options: Option<Unknown<'_>>) -> Result<bool, String> {
+    const WHAT: &str = "cleanContainers() options";
+    let Some(object) = read_object(options, WHAT, &["dryRun"])? else {
+        return Ok(false);
+    };
+    let dry_run = required(read_bool(&object, "dryRun", WHAT)?, "dryRun", WHAT)?;
+    Ok(dry_run.unwrap_or(false))
+}
+
+/// The work of `containerStatus()`.
+///
+/// # Arguments
+///
+/// * `engine` - The only engine to use, if the instance has one
+///
+/// # Errors
+///
+/// None: what is wrong with the engine is in the status.
+pub(crate) async fn status(engine: Option<Kind>) -> Result<JsContainerStatus, Rejection> {
+    Ok((&apvm_core::container_status(engine).await).into())
+}
+
+/// The work of `cleanContainers()`.
+///
+/// # Arguments
+///
+/// * `engine` - As for [`status`]
+/// * `dry_run` - Remove nothing, only tell
+///
+/// # Errors
+///
+/// [`refused`].
+pub(crate) async fn clean(
+    engine: Option<Kind>,
+    dry_run: bool,
+) -> Result<JsContainerCleanReport, Rejection> {
+    let cleaned = apvm_core::clean_containers(engine, dry_run).await;
+    cleaned
+        .map(|cleaned| JsContainerCleanReport::new(&cleaned, dry_run))
+        .map_err(refused)
+}
+
+/// The rejection of a clean-up without an engine to clean: as a build's, but
+/// where that tells how to get an engine or to build without one, which is no
+/// help here.
+///
+/// # Arguments
+///
+/// * `error` - Why there is none
+fn refused(error: Error) -> Rejection {
+    let nothing = match &error {
+        Error::InsideContainer => Some(
+            "nothing was removed: apvm runs inside a container, where it uses no engine. \
+             Call this on the machine that has one"
+                .to_string(),
+        ),
+        Error::NoEngine { wanted: None } => Some(
+            "nothing was removed: neither Docker nor Podman is installed (looked for 'docker' \
+             and 'podman' on PATH)"
+                .to_string(),
+        ),
+        Error::NoEngine {
+            wanted: Some(engine),
+        } => Some(format!(
+            "nothing was removed: the chosen container engine {engine} is not installed \
+             ('{engine}' is not on PATH)"
+        )),
+        _ => None,
+    };
+    let mut rejection = Rejection::core(&apvm_core::Error::Container {
+        error: Box::new(error),
+        untrusted: false,
+    });
+    if let (Some(nothing), Rejection::Coded { message, .. }) = (nothing, &mut rejection) {
+        *message = nothing;
+    }
+    rejection
+}
+
+/// An engine's name.
+fn name(engine: Kind) -> String {
+    engine.name().to_string()
+}
+
+/// Bytes or a count as a JavaScript number: exact up to 2⁵³.
+fn number(value: u64) -> f64 {
+    value as f64
+}
+
+impl From<&Status> for JsContainerStatus {
+    /// The view of `status`.
+    fn from(status: &Status) -> Self {
+        let Status {
+            engine,
+            images,
+            leftover_containers,
+            leftover_volumes,
+        } = status;
+        let used = engine.as_ref().ok();
+        let problem = engine.as_ref().err();
+        let kind = match engine {
+            Ok(used) => Some(used.kind),
+            Err(error) => error.engine(),
+        };
+        Self {
+            inside: matches!(problem, Some(Error::InsideContainer)),
+            engine: kind.map(name),
+            context: used.and_then(|used| used.context.as_ref().map(ToString::to_string)),
+            address: used.and_then(|used| used.address.as_ref().map(ToString::to_string)),
+            other_engine: used.and_then(|used| used.other).map(name),
+            problem: problem.map(|error| JsContainerProblem {
+                reason: error.reason().to_string(),
+                message: error.to_string(),
+            }),
+            images: images.iter().map(JsContainerImage::from).collect(),
+            leftover_containers: *leftover_containers as f64,
+            leftover_volumes: *leftover_volumes as f64,
+            bytes: number(images.iter().map(|image| image.bytes).sum()),
+        }
+    }
+}
+
+impl From<&Image> for JsContainerImage {
+    /// The view of `image`.
+    fn from(image: &Image) -> Self {
+        let Image {
+            name,
+            purpose,
+            bytes,
+            created,
+            current,
+            shared,
+        } = image;
+        Self {
+            tag: name.clone(),
+            kind: purpose.name().to_string(),
+            php: match purpose {
+                Purpose::Php(php) => php.map(|php| php.to_string()),
+                _ => None,
+            },
+            bytes: number(*bytes),
+            created: created.clone(),
+            current: *current,
+            shared: *shared,
+        }
+    }
+}
+
+impl JsContainerCleanReport {
+    /// The view of `cleaned`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cleaned` - What went, or would go
+    /// * `dry_run` - Whether nothing was removed
+    fn new(cleaned: &Cleaned, dry_run: bool) -> Self {
+        let Cleaned {
+            engine,
+            images,
+            containers,
+            volumes,
+            kept,
+        } = cleaned;
+        let Used {
+            kind,
+            context,
+            address,
+            other,
+        } = engine;
+        let freed = images.iter().filter(|image| !image.shared);
+        Self {
+            dry_run,
+            engine: name(*kind),
+            context: context.as_ref().map(ToString::to_string),
+            address: address.as_ref().map(ToString::to_string),
+            other_engine: other.map(name),
+            images_removed: images.iter().map(JsContainerImage::from).collect(),
+            containers_removed: containers.clone(),
+            volumes_removed: volumes.clone(),
+            bytes_freed: number(freed.map(|image| image.bytes).sum()),
+            kept: kept.iter().map(JsContainerKept::from).collect(),
+        }
+    }
+}
+
+impl From<&Kept> for JsContainerKept {
+    /// The view of `kept`.
+    fn from(kept: &Kept) -> Self {
+        let Kept {
+            name,
+            is_container,
+            why,
+        } = kept;
+        Self {
+            kind: if *is_container { "container" } else { "image" }.to_string(),
+            name: name.clone(),
+            reason: why.name().to_string(),
+            message: why.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use apvm_core::container::Php;
+    use apvm_core::container::shown::Shown;
+    use apvm_core::container::upkeep::Why;
+
+    use super::*;
+    use crate::error::ErrorProp;
+
+    /// This file, for what it declares for TypeScript.
+    const SOURCE: &str = include_str!("container_upkeep.rs");
+
+    /// Whether a field here is declared to be one of `words`, and no other.
+    fn declares(words: &[&str]) -> bool {
+        let words: Vec<_> = words.iter().map(|word| format!("'{word}'")).collect();
+        SOURCE.contains(&format!("ts_type = \"{}\"", words.join(" | ")))
+    }
+
+    /// An image of 100 bytes that this apvm uses.
+    fn image(purpose: Purpose) -> Image {
+        Image {
+            name: "localhost/apvm-build:x".to_string(),
+            purpose,
+            bytes: 100,
+            created: None,
+            current: true,
+            shared: false,
+        }
+    }
+
+    /// A remote Docker, with Podman beside it.
+    fn used() -> Used {
+        Used {
+            kind: Kind::Docker,
+            context: Some(Shown::line("prod")),
+            address: Some(Shown::line("ssh://[REDACTED]@build.example.test")),
+            other: Some(Kind::Podman),
+        }
+    }
+
+    /// The status with what is wrong, and nothing else.
+    fn without_engine(error: Error) -> JsContainerStatus {
+        JsContainerStatus::from(&Status {
+            engine: Err(error),
+            images: Vec::new(),
+            leftover_containers: 0,
+            leftover_volumes: 0,
+        })
+    }
+
+    #[test]
+    fn a_status_tells_the_engine_and_adds_up_all_images() {
+        let shared = Image {
+            created: Some("2026-12-27T10:20:30Z".to_string()),
+            current: false,
+            shared: true,
+            ..image(Purpose::Php(Some(Php::V7_4)))
+        };
+        let status = JsContainerStatus::from(&Status {
+            engine: Ok(used()),
+            images: vec![image(Purpose::Base), shared],
+            leftover_containers: 2,
+            leftover_volumes: 1,
+        });
+        let base = JsContainerImage {
+            tag: "localhost/apvm-build:x".to_string(),
+            kind: "base".to_string(),
+            php: None,
+            bytes: 100.0,
+            created: None,
+            current: true,
+            shared: false,
+        };
+        let php = JsContainerImage {
+            kind: "php".to_string(),
+            php: Some("7.4".to_string()),
+            created: Some("2026-12-27T10:20:30Z".to_string()),
+            current: false,
+            shared: true,
+            ..base.clone()
+        };
+        let expected = JsContainerStatus {
+            inside: false,
+            engine: Some("docker".to_string()),
+            context: Some("prod".to_string()),
+            address: Some("ssh://[REDACTED]@build.example.test".to_string()),
+            other_engine: Some("podman".to_string()),
+            problem: None,
+            images: vec![base, php],
+            leftover_containers: 2.0,
+            leftover_volumes: 1.0,
+            bytes: 200.0,
+        };
+        assert_eq!(status, expected);
+    }
+
+    #[test]
+    fn a_status_without_an_engine_says_why_and_which() {
+        let detail = || Shown::text("said");
+        let mut reasons = Vec::new();
+        for (error, engine) in [
+            (Error::InsideContainer, None),
+            (Error::NoEngine { wanted: None }, None),
+            (
+                Error::NotRunning {
+                    engine: Kind::Podman,
+                    detail: detail(),
+                },
+                Some("podman"),
+            ),
+            (Error::NoPermission { detail: detail() }, Some("docker")),
+            (Error::NotDocker { server: None }, Some("docker")),
+            (Error::TooOld { version: detail() }, Some("podman")),
+        ] {
+            let status = without_engine(error.clone());
+            assert_eq!(status.engine.as_deref(), engine);
+            assert_eq!(status.inside, error == Error::InsideContainer);
+            let problem = status.problem.expect("a problem");
+            assert_eq!(problem.reason, error.reason());
+            assert_eq!(problem.message, error.to_string());
+            reasons.push(error.reason());
+        }
+        assert!(declares(&reasons), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_php_this_apvm_does_not_know_is_null() {
+        let mut kinds = Vec::new();
+        for purpose in [
+            Purpose::Base,
+            Purpose::Php(None),
+            Purpose::Nameless,
+            Purpose::Download,
+        ] {
+            let view = JsContainerImage::from(&image(purpose));
+            assert_eq!(view.php, None);
+            assert_eq!(view.kind, purpose.name());
+            kinds.push(purpose.name());
+        }
+        assert!(declares(&kinds), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_report_counts_no_shared_image_as_freed() {
+        let shared = Image {
+            shared: true,
+            ..image(Purpose::Php(None))
+        };
+        for dry_run in [true, false] {
+            let cleaned = Cleaned {
+                engine: used(),
+                images: vec![shared.clone(), image(Purpose::Base)],
+                containers: vec!["apvm-build-1".to_string()],
+                volumes: vec!["0a1b".to_string()],
+                kept: Vec::new(),
+            };
+            let report = JsContainerCleanReport::new(&cleaned, dry_run);
+            let expected = JsContainerCleanReport {
+                dry_run,
+                engine: "docker".to_string(),
+                context: Some("prod".to_string()),
+                address: Some("ssh://[REDACTED]@build.example.test".to_string()),
+                other_engine: Some("podman".to_string()),
+                images_removed: cleaned.images.iter().map(JsContainerImage::from).collect(),
+                containers_removed: vec!["apvm-build-1".to_string()],
+                volumes_removed: vec!["0a1b".to_string()],
+                bytes_freed: 100.0,
+                kept: Vec::new(),
+            };
+            assert_eq!(report, expected);
+        }
+    }
+
+    #[test]
+    fn every_reason_to_stay_is_told_in_a_word_and_in_words() {
+        let said = Some(Shown::text("image is in use"));
+        let mut reasons = Vec::new();
+        for (why, is_container) in [
+            (Why::Running, true),
+            (Why::Starting, true),
+            (Why::InUse, false),
+            (Why::Needed, false),
+            (Why::Making, false),
+            (Why::Young, false),
+            (Why::Refused { said }, false),
+        ] {
+            let view = JsContainerKept::from(&Kept {
+                name: "it".to_string(),
+                is_container,
+                why: why.clone(),
+            });
+            let kind = if is_container { "container" } else { "image" };
+            let expected = JsContainerKept {
+                kind: kind.to_string(),
+                name: "it".to_string(),
+                reason: why.name().to_string(),
+                message: why.to_string(),
+            };
+            assert_eq!(view, expected);
+            reasons.push(why.name());
+        }
+        assert!(declares(&reasons), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_refused_clean_up_gives_no_advice_for_builds() {
+        let detail = Shown::text("said");
+        let silent = Error::NotRunning {
+            engine: Kind::Docker,
+            detail,
+        };
+        let silent_text = silent.to_string();
+        let chosen = Error::NoEngine {
+            wanted: Some(Kind::Podman),
+        };
+        for (error, engine, text) in [
+            (Error::InsideContainer, None, "where it uses no engine"),
+            (
+                Error::NoEngine { wanted: None },
+                None,
+                "neither Docker nor Podman is installed",
+            ),
+            (chosen, Some("podman"), "engine podman is not installed"),
+            // The engine's own trouble is the same for all calls
+            (silent, Some("docker"), silent_text.as_str()),
+        ] {
+            let reason = ErrorProp::Text(error.reason().to_string());
+            let is_silent = matches!(error, Error::NotRunning { .. });
+            let Rejection::Coded {
+                code,
+                message,
+                props,
+            } = refused(error)
+            else {
+                panic!("a rejection with a code");
+            };
+            assert_eq!(code, "ContainerUnavailable");
+            assert!(message.contains(text), "{message}");
+            assert_eq!(!is_silent, message.starts_with("nothing was removed: "));
+            assert!(!message.contains("build here") && !message.contains("nstall one"));
+            let engine = ErrorProp::text_or_null(engine);
+            assert_eq!(props, vec![("reason", reason), ("engine", engine)]);
+        }
+    }
+}

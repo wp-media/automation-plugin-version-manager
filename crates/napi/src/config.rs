@@ -91,8 +91,9 @@ pub struct ApvmConfig {
     /// (`apvm config set container`) is never read here.
     pub container: Option<bool>,
 
-    /// The only engine that container builds use. Omitted: the first that can
-    /// be used, Docker before Podman. Another name rejects with `InvalidArg`.
+    /// The only engine that container builds use, and that `containerStatus()`
+    /// and `cleanContainers()` look into. Omitted: the first that can be used,
+    /// Docker before Podman. Another name rejects with `InvalidArg`.
     #[napi(ts_type = "'docker' | 'podman'")]
     pub container_engine: Option<String>,
 }

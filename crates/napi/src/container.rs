@@ -54,6 +54,12 @@ impl ContainerDefaults {
         })
     }
 
+    /// The only engine to use, also to tell or remove what is in it; `None`:
+    /// the first that can be used.
+    pub(crate) const fn engine(self) -> Option<Kind> {
+        self.engine
+    }
+
     /// What to ask the core for, by the rule all front ends share
     /// ([`Placement::choose`]).
     ///
@@ -239,7 +245,8 @@ impl From<&Cost> for JsImageCost {
 }
 
 /// The `Error` a call rejects with when its build cannot run in a container,
-/// or does not end well there. A build command that fails is none: it rejects
+/// or does not end well there, and `cleanContainers()` when there is no engine
+/// to clean (`ContainerUnavailable`). A build command that fails is none: it rejects
 /// with `GenericFailure`, as in a build on the system.
 ///
 /// `message` says what to do, where that is known.

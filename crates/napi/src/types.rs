@@ -1047,7 +1047,7 @@ pub struct BuildOptions<'a> {
     ///   the built commit (`output.container.php`).
     /// - **Disk:** the first build makes an image: about 90 MB to download, 370
     ///   MB while it is made, 210 MB kept (`container_image` event, with the
-    ///   numbers). `apvm container clean` (CLI) removes it. Memory: 4 GiB at
+    ///   numbers). `cleanContainers()` removes it. Memory: 4 GiB at
     ///   most.
     ///
     /// Cached apart from builds on this system; a cached one needs no engine.

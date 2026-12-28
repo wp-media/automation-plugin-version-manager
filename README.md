@@ -153,6 +153,8 @@ await cache.clean({ olderThan: '30d' });
 const issues = await cache.verify(); // [] = healthy; rejections carry err.code ('CacheCorrupted' → cache.repair())
 ```
 
+So are the images of container builds, at parity with `apvm container`: `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun: true })`.
+
 Sites are managed from Node too: `SiteInventory` edits the same inventory file as the CLI, and `apvm.sites()` returns a `SiteManager` that probes, lists, checks and changes plugins on them (see [Site Inventory](crates/napi/README.md#site-inventory) and [Site Manager](crates/napi/README.md#site-manager)).
 
 For extended documentation about the Node.js bindings, see the [NAPI crate README](crates/napi/README.md).
