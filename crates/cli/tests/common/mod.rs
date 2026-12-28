@@ -238,6 +238,17 @@ impl Sandbox {
         cmd
     }
 
+    /// [`Self::command_for`] the test's `apvm`, whose main thread gets a stack of
+    /// 512 KB. Windows gives a program 1 MB; with half of it, a test also
+    /// notices a run that needs less than that now and may need more later.
+    pub fn command_with_small_stack(&self) -> Command {
+        let mut command = self.command_for(Path::new("/bin/sh"));
+        command
+            .args(["-c", "ulimit -s 512 && exec \"$0\" \"$@\""])
+            .arg(APVM);
+        command
+    }
+
     /// Run the test's `apvm` binary with `args` and empty stdin.
     pub fn run(&self, args: &[&str]) -> Output {
         self.run_binary(Path::new(APVM), args, "")

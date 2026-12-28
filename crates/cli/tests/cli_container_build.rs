@@ -60,15 +60,22 @@ impl Lab {
 
     /// `apvm <args>`, ready to run.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = self.sandbox.command_for(Path::new(APVM));
-        let path = placed::path(&self.sandbox);
-        command.args(args).env("PATH", path);
-        command
+        self.prepared(self.sandbox.command_for(Path::new(APVM)), args)
+    }
+
+    /// `apvm`, which finds the tools and engines, with `args`.
+    fn prepared(&self, mut apvm: Command, args: &[&str]) -> Command {
+        apvm.args(args).env("PATH", placed::path(&self.sandbox));
+        apvm
     }
 
     /// What `apvm <args>` ends with, with nobody to ask.
     fn run(&self, args: &[&str]) -> Output {
-        let mut command = self.command(args);
+        Self::ended(self.command(args))
+    }
+
+    /// What `command` ends with, with nobody to ask.
+    fn ended(mut command: Command) -> Output {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -143,6 +150,18 @@ fn a_first_build_tells_the_image_and_a_second_one_asks_no_engine() {
     assert!(text.ends_with("  Source: all from cache\n"), "{text}");
     assert_eq!(errors, "", "nothing of an image");
     assert_eq!((calls(&docker), lab.places().len()), (asked, 1));
+}
+
+#[test]
+fn a_build_does_not_depend_on_the_stack_the_system_gives() {
+    let lab = Lab::new();
+    lab.engine("docker");
+    for place in ["--container", "--no-container"] {
+        let apvm = lab.sandbox.command_with_small_stack();
+        let out = Lab::ended(lab.prepared(apvm, &lab.args(&[place])));
+        assert_exit(&out, 0);
+    }
+    assert_eq!(lab.places(), [true, false]);
 }
 
 #[test]

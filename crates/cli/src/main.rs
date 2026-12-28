@@ -28,6 +28,7 @@ use std::future::Future;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::thread;
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -146,14 +147,16 @@ enum Commands {
 /// ending it half-way leaves no record in the cache).
 const EXIT_PATIENCE: Duration = Duration::from_secs(2);
 
-/// Main entry point: builds the async runtime and runs the command.
+/// The stack the whole run gets ([`on_own_stack`]): what Linux and macOS give a
+/// program's main thread. Windows gives it 1 MB, and a debug build of
+/// `apvm wp install --container` has needed 1.9 MB.
+const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Main entry point: runs the command on a stack of its own.
 ///
-/// A `current_thread` Tokio runtime is enough for a CLI (git, GitHub API,
-/// builds) and has lower overhead. It is built by hand rather than with
-/// `#[tokio::main]` so the whole run sits inside [`broken_pipe::run`]: a
-/// closed output pipe (`apvm list | head -1`) then unwinds — dropping build
-/// workspaces and temp files — and exits quietly with
-/// [`broken_pipe::EXIT_CODE`].
+/// The whole run sits inside [`broken_pipe::run`]: a closed output pipe
+/// (`apvm list | head -1`) then unwinds — dropping build workspaces and temp
+/// files — and exits quietly with [`broken_pipe::EXIT_CODE`].
 fn main() -> ExitCode {
     broken_pipe::install();
 
@@ -161,19 +164,60 @@ fn main() -> ExitCode {
     init_tracing();
 
     let args: Vec<OsString> = std::env::args_os().collect();
-    broken_pipe::run(|| {
-        match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => run_to_end(runtime, run(&args), EXIT_PATIENCE),
-            Err(e) => {
-                let message = no_runtime(&e, &args, &mut Terminal::new().console());
-                status::try_print_line(&format!("Error: {message}"));
-                ExitCode::FAILURE
-            }
+    on_own_stack(STACK_SIZE, || broken_pipe::run(|| start(&args)))
+}
+
+/// Run `body` on a thread with a stack of `size` bytes and wait for it, so that
+/// apvm does not depend on what the system gives its main thread: 1 MB on
+/// Windows, elsewhere what `ulimit -s` says.
+///
+/// The thread is called `main`, as panic messages name it. A panic goes on in
+/// the caller, without a second message. Signals end the process whichever
+/// thread it has.
+///
+/// # Arguments
+///
+/// * `size` - The size of the stack in bytes. The system reserves it, and only
+///   takes memory for what is used
+/// * `body` - The work. When the system refuses the thread, it runs on the
+///   caller's stack: most commands need far less than `size`
+///
+/// # Returns
+///
+/// `body`'s value.
+fn on_own_stack<T: Send>(size: usize, body: impl Fn() -> T + Sync) -> T {
+    thread::scope(|scope| {
+        let builder = thread::Builder::new().name("main".into()).stack_size(size);
+        match builder.spawn_scoped(scope, &body) {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|payload| panic::resume_unwind(payload)),
+            Err(_) => body(),
         }
     })
+}
+
+/// Build the async runtime and run the command on it.
+///
+/// A `current_thread` Tokio runtime is enough for a CLI (git, GitHub API,
+/// builds) and has lower overhead. It is built by hand rather than with
+/// `#[tokio::main]`, so that [`run_to_end`] shuts it down.
+///
+/// # Arguments
+///
+/// * `args` - The raw arguments, the program's name first
+fn start(args: &[OsString]) -> ExitCode {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => run_to_end(runtime, run(args), EXIT_PATIENCE),
+        Err(e) => {
+            let message = no_runtime(&e, args, &mut Terminal::new().console());
+            status::try_print_line(&format!("Error: {message}"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// What to say when the async runtime could not start; its document is
@@ -247,7 +291,8 @@ async fn run(args: &[OsString]) -> ExitCode {
         status::set_best_effort();
         prompt::require_visible();
     }
-    let (result, checker) = execute(cli, &mut console).await;
+    // Boxed, so that the frames below do not each carry the size of a command
+    let (result, checker) = Box::pin(execute(cli, &mut console)).await;
 
     // Report the command's own error first... Written without panicking:
     // the command already failed, and that exit status must survive a
@@ -857,14 +902,14 @@ mod tests {
     /// What [`run_to_end`] gives for `end`, called while a blocking task
     /// waits for a file lock held during the whole call. Fails, instead of
     /// hanging, when the call waits for that task.
-    fn end_with_a_stuck_task(end: fn() -> u8) -> std::thread::Result<u8> {
+    fn end_with_a_stuck_task(end: fn() -> u8) -> thread::Result<u8> {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("lock");
         let held = File::create(&path).expect("the lock file");
         held.lock().expect("the lock");
 
         let (done, outcome) = mpsc::channel();
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let work = async move {
                 let (started, waiting) = tokio::sync::oneshot::channel();
                 tokio::task::spawn_blocking(move || {
@@ -882,6 +927,33 @@ mod tests {
         outcome
             .recv_timeout(TOO_LONG)
             .expect("the end must not wait for the stuck task")
+    }
+
+    /// The name and the id of the thread this runs on.
+    fn this_thread() -> (Option<String>, thread::ThreadId) {
+        let thread = thread::current();
+        (thread.name().map(str::to_string), thread.id())
+    }
+
+    #[test]
+    fn a_run_has_a_thread_of_its_own_called_main() {
+        let (name, id) = on_own_stack(STACK_SIZE, this_thread);
+        assert_eq!(name.as_deref(), Some("main"));
+        assert_ne!(id, thread::current().id());
+    }
+
+    #[test]
+    fn a_panic_on_the_own_stack_goes_on_in_the_caller() {
+        let run = || on_own_stack(STACK_SIZE, || panic::panic_any("a real bug"));
+        let payload = panic::catch_unwind(run).expect_err("the panic goes on");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a real bug"));
+    }
+
+    #[test]
+    fn a_run_without_a_thread_of_its_own_is_on_the_callers() {
+        // No system has room for it
+        let too_large = 1 << (usize::BITS - 1);
+        assert_eq!(on_own_stack(too_large, this_thread), this_thread());
     }
 
     #[test]
@@ -905,7 +977,7 @@ mod tests {
             let (started, running) = tokio::sync::oneshot::channel();
             tokio::task::spawn_blocking(move || {
                 let _ = started.send(());
-                std::thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(100));
                 flag.store(true, Ordering::SeqCst);
             });
             running.await.expect("the task started");

@@ -146,7 +146,8 @@ pub(crate) async fn build_checked_out(
     let (built, container) = match spec.place {
         Place::System => {
             if let Some(advisor) = spec.advisor {
-                tell_system(spec, advisor, &runner, reporter).await;
+                // Boxed, as the container's below: no build carries its size
+                Box::pin(tell_system(spec, advisor, &runner, reporter)).await;
             }
             let built = runner.execute_build(spec.builder, spec.version, variants);
             (built.await?.artifacts, None)
