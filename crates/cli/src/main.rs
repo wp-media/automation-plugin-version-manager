@@ -16,6 +16,7 @@ mod sanitize;
 mod status;
 mod update_check;
 mod usage;
+mod usual_path;
 
 // `openssl` is a dependency only to turn on its `vendored` feature (OpenSSL
 // built from source and linked statically, for the Linux cross builds);
