@@ -176,11 +176,13 @@ impl Used {
     fn of(engine: &Engine) -> Self {
         let command = engine.command();
         let program = Path::new(command.as_std().get_program());
+        let other = other(engine.kind(), program, |name| which::which(name).ok());
         Self {
             kind: engine.kind(),
             context: engine.context().cloned(),
             address: engine.address().cloned(),
-            other: other(engine.kind(), program, |name| which::which(name).ok()),
+            other,
+            other_problem: other.and_then(|_| engine.passed_over().cloned()),
         }
     }
 }

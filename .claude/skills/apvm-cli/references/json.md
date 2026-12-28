@@ -128,7 +128,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
 | `container_unavailable` | `build` and `wp install` with `--container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
-| `container_failed` | `build`, `wp install` in a container: its image or container failed, no space, no usable zip, or its PHP is too new for this apvm. A build command that fails is `build_failed` |
+| `container_failed` | `build`, `wp install` in a container: its image or container failed, no space, no usable zip, its PHP is too new for this apvm, Podman's settings give every container something of this machine and the code is untrusted, or the plugin (this version of it) has no container build. A build command that fails is `build_failed` |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -147,7 +147,7 @@ The key is absent when there are none.
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
 | `container_advice` | `build`, `wp install` | a build on this system would better run in a container (`--container`), and whether an engine is ready, silent or missing: for untrusted code (also when the question said it, or the build was refused), after `php_differs`, for WP Rocket and Imagify on Windows. One per build |
-| `container_image` | `build`, `wp install` | the image for builds in a container is made now, once: what is downloaded, needed and kept, by which engine |
+| `container_image` | `build`, `wp install` | the image for builds in a container is made now (once, until an apvm version changes it): what is downloaded, needed and kept, by which engine |
 | `container_not_nested` | `build`, `wp install` | `container` is `true` in config, but apvm runs in a container itself, so it built there |
 | `config_unreadable` | `wp install` | the config file cannot be read or is not valid, so the build will be refused until it is repaired, with `--no-container` too. The plan goes on. Why is only on stderr, as it may quote a secret |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
@@ -287,10 +287,10 @@ in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 container, container status
   {container: {inside: bool, engine: "docker"|"podman"|null, context: str|null,
                address: str|null, other_engine: "docker"|"podman"|null,
-               problem: {reason, message}|null,
+               other_problem: {reason, message}|null, problem: {reason, message}|null,
                images: [Image], leftover_containers, leftover_volumes, bytes}}
 container clean
-  {container: {dry_run: bool, engine, context, address, other_engine,
+  {container: {dry_run: bool, engine, context, address, other_engine, other_problem,
                images_removed: [Image], containers_removed: [name], volumes_removed: [name],
                bytes_freed,
                kept: [{kind: "image"|"container"|"volume", name, reason, message}]}}
@@ -299,13 +299,16 @@ Image
    created: time|null, current: bool, shared: bool}
 ```
 
-- `status` always exits 0. `problem` says why no engine can be used: `reason` is
+- `status` exits 0 without a usable engine too; only a config file that cannot be read, or whose
+  `container-engine` is neither of the two, is an error (`invalid_input`; `clean` too). `problem` says why no engine can be used: `reason` is
   `insideContainer` (then `inside: true`), `noEngine`, `notRunning`, `noPermission`,
   `notDocker` (`docker` works with Podman or another engine) or `tooOld` (Podman before 4.0). More may
   come: `message` says what to do, with the command when a setting helps;
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
-- `other_engine` is installed too, and not looked at. `address` may be another machine's
+- `other_engine` is installed too, and not looked at. `other_problem` says why it cannot be used
+  (`notRunning`, `noPermission`, `notDocker`, `tooOld`); `null` if it was not asked: only Docker is, when
+  Podman is used and no `container-engine` is set. `address` may be another machine's
   (`ssh://[REDACTED]@…`); `null` for a Podman on this one.
 - `tag` is the full name with its tag; with its digest for a `download` left by an
   interrupted making; the id of a `nameless` image. `current: false`: of another

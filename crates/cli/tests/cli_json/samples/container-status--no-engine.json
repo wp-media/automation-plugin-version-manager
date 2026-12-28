@@ -6,6 +6,7 @@
     "context": null,
     "address": null,
     "other_engine": null,
+    "other_problem": null,
     "problem": {
       "reason": "noEngine",
       "message": "a container build needs Docker or Podman, and neither is installed (looked for 'docker' and 'podman' on PATH). Install one (Docker Desktop, OrbStack, Docker Engine, Podman) and try again"

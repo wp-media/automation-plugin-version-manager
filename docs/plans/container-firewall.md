@@ -13,7 +13,7 @@ Status: **idea, follow-up** of [container-builds](container-builds.md) ("CB"), a
 
 | # | Fact |
 |---|---|
-| W1 | Without it a container reaches the host's `0.0.0.0` ports, other containers, the LAN, on OrbStack even `127.0.0.1` services (CB F14) |
+| W1 | Without it a container reaches the host's `0.0.0.0` ports, other containers, the LAN, on OrbStack and Colima even `127.0.0.1` services, most likely with Docker Desktop and a Podman machine too (CB F14) |
 | W2 | The firewall below holds on Docker rootful, Docker rootless, Podman with pasta and with slirp4netns: host ports, `host.docker.internal`, `host.containers.internal`, other containers, 198.18.0.0/15: refused; packagist, npm, GitHub: 200. Also with a default route without gateway, a public gateway, no default route, a name server on the host, a proxy with a password on the host (only its port passes) |
 | W3 | IPv6 is refused altogether; held on all three engines in the second audit too |
 | W4 | The self-test works: with `nft` replaced by nothing, process 1 ends with `fence open 10.0.0.0` before any step, on all three engines. A UDP write that netfilter refuses fails at once in bash (`>/dev/udp/…`) |

@@ -99,6 +99,29 @@ fn podman_is_taken_when_docker_is_down_or_missing() {
 }
 
 #[test]
+fn podman_knows_why_docker_was_not_taken_and_only_if_it_was_asked() {
+    let folder = folder();
+    let passed_over = |wanted| {
+        let engine = find(&folder, wanted).expect("an engine");
+        engine.passed_over().cloned()
+    };
+    FakeEngine::install(folder.path(), "podman");
+    assert_eq!(passed_over(None), None);
+
+    let docker = FakeEngine::install(folder.path(), "docker");
+    assert_eq!(passed_over(None), None, "Docker itself");
+    docker.answer("version", PODMAN_SERVICE);
+    assert_eq!(passed_over(None), Some(at_podman()));
+    docker.answer("ps", REFUSED);
+    let error = passed_over(None).expect("a reason");
+    assert_eq!(
+        (error.reason(), error.engine()),
+        ("noPermission", Some(DOCKER))
+    );
+    assert_eq!(passed_over(Some(PODMAN)), None);
+}
+
+#[test]
 fn a_chosen_engine_is_the_only_one_tried() {
     let folder = folder();
     let docker = FakeEngine::install(folder.path(), "docker");

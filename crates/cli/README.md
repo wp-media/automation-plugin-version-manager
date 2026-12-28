@@ -59,7 +59,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 
 | Option              | Short | Description                                                                |
 |---------------------|-------|----------------------------------------------------------------------------|
-| `--ver <VERSION>`   | `-v`  | Package version (BackWPup default: `9.99.99`; others: from source)         |
+| `--ver <VERSION>`   | `-v`  | Package version (BackWPup default: `9.99.99`; others: from source). Letters, digits, `.`, `_`, `+`, `-`, at most 64; not with `+apvm-` in it, which marks apvm's own entries in the cache |
 | `--variants <LIST>` |       | Comma-separated variants (e.g., `free,pro-en`)                             |
 | `--no-cache`        |       | Bypass the artifact cache for this build (still warms it unless `cache` is off in config; no effect with `--repo`/`--from-repo`, never cached) |
 | `--warm-cache`      |       | Prime the cache without writing to `[OUTPUT]` (conflicts with `--no-cache`) |
@@ -146,8 +146,9 @@ cannot read your files, environment, keys, apvm's token or its cache.
 
 **What it does not.** A script in there can read the sources and send them out, reach the
 internet, your local network, other containers and services on your machine (their open
-ports; with OrbStack also those of `127.0.0.1`; on a cloud server probably its metadata
-service), and put anything into the zip, which then runs on your sites. So
+ports; on macOS and Windows count on those that listen only on `127.0.0.1` too: sure with
+OrbStack and Colima, most likely with Docker Desktop and a Podman machine; on a cloud server
+probably its metadata service), and put anything into the zip, which then runs on your sites. So
 untrusted code still asks first, and the question says this. It also gets what the
 engine's own settings give to every container: a proxy's address, maybe with its password; with
 Podman the `volumes`, `mounts` and `devices` of `containers.conf` and `mounts.conf` (untrusted
@@ -157,7 +158,9 @@ of memory, 2 048 processes) are for accidents; there is none for the disk of the
 engine, but a build ends when less than 1 GiB is free.
 
 - **The image** is made on the first build, from pinned images of Alpine and PHP, and told with its
-  cost before the first byte. [`apvm container`](#container-command) shows and removes it.
+  cost before the first byte. "Once" is per PHP version and until an apvm version changes the image:
+  that one makes it again, and container builds remove the old one by themselves once it is a day old.
+  [`apvm container`](#container-command) shows and removes them.
 - **BackWPup** needs three private libraries. apvm fetches them on your system with its GitHub token,
   also for a `--repo` build, and copies them in with their history; the token stays outside, and
   Composer needs none of its own (on the system it does: `composer config --global
@@ -547,6 +550,9 @@ apvm build backwpup 123 -v 5.1.0 --variants free,pro-en
 # Output to a specific directory
 apvm build backwpup 123 -v 5.1.0 ./dist
 
+# In a container of Docker or Podman, with the plugin's lowest PHP
+apvm build wp-rocket pr:12 ./out --container
+
 # Verbose output
 apvm --verbose build backwpup 123 -v 5.1.0
 
@@ -728,8 +734,9 @@ apvm container clean              # remove apvm's images, leftover containers an
 
 **Engine:** the one that [`container-engine`](#config-command) names; else Docker, or Podman if
 Docker is not installed or cannot be used. One engine is looked at, the output names it, and the
-other one if that is installed too. `status` makes nothing and exits 0 also without an engine,
-telling why there is none; `clean` fails then (exit 1).
+other one if that is installed too, with the reason if Docker was asked and cannot be used. `status`
+makes nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit
+1). Both fail with a config file that cannot be read or names another engine.
 To clean the other one: `apvm config set container-engine podman`, then `apvm container clean`.
 Never used: a Podman before 4.0, which lacks options that keep a build apart from your machine; and a
 `docker` that works with another engine, such as Podman's service (`DOCKER_HOST`, Podman Desktop's

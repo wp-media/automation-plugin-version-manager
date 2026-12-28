@@ -32,6 +32,8 @@ struct EngineView {
     address: Option<String>,
     /// The other engine, if it is installed too: it is not looked at.
     other_engine: Option<&'static str>,
+    /// Why that one cannot be used; `null` if it was not asked.
+    other_problem: Option<ProblemView>,
 }
 
 /// What `status` found.
@@ -54,13 +56,28 @@ struct StatusView<'a> {
     bytes: u64,
 }
 
-/// Why no engine can be used.
+/// Why an engine cannot be used, or none.
 #[derive(Serialize)]
 struct ProblemView {
     /// Stable kind (`notRunning`).
     reason: &'static str,
     /// The text.
     message: String,
+}
+
+impl ProblemView {
+    /// The view of `error`.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - Why
+    /// * `message` - The text about it
+    fn new(error: &Error, message: String) -> Self {
+        Self {
+            reason: error.reason(),
+            message,
+        }
+    }
 }
 
 /// An image.
@@ -124,12 +141,17 @@ impl From<&Used> for EngineView {
             context,
             address,
             other,
+            other_problem,
         } = used;
         Self {
             engine: Some(kind.name()),
             context: context.as_ref().map(ToString::to_string),
             address: address.as_ref().map(ToString::to_string),
             other_engine: other.map(|other| other.name()),
+            // Without the advice for one that is needed: another one works
+            other_problem: other_problem
+                .as_ref()
+                .map(|error| ProblemView::new(error, error.to_string())),
         }
     }
 }
@@ -199,10 +221,7 @@ pub fn status(status: &Status) -> Result<Reply, Failure> {
                 ..EngineView::default()
             },
         },
-        problem: problem.map(|error| ProblemView {
-            reason: error.reason(),
-            message: with_advice(error),
-        }),
+        problem: problem.map(|error| ProblemView::new(error, with_advice(error))),
         images: images.iter().map(ImageView::from).collect(),
         leftover_containers: *leftover_containers,
         leftover_volumes: *leftover_volumes,

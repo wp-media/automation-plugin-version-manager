@@ -517,6 +517,9 @@ pub struct SourceArgs {
     pub git_ref: String,
 
     /// Package version (default: plugin-specific, e.g., 9.99.99 for BackWPup)
+    ///
+    /// Letters, digits, '.', '_', '+' or '-', at most 64. One with '+apvm-' in
+    /// it is refused: that marks what apvm itself keeps in its cache.
     #[arg(id = "pkg_version", short = 'v', long = "ver")]
     pub version: Option<String>,
 
