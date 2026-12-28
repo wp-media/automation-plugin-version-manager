@@ -481,8 +481,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Lint the script
-        run: shellcheck tests/e2e/container/ci.sh
+      # Also: every test file has a step below.
+      - name: Check the scripts
+        run: |
+          shellcheck -x tests/e2e/container/*.sh
+          tests/e2e/container/ci.sh check
       - uses: dtolnay/rust-toolchain@stable
       # Built before the engine is touched, so a compile error fails fast.
       - name: Build the engine, image and container tests
@@ -492,7 +495,7 @@ jobs:
       # limit of Docker Hub ends the job here, under that name.
       - name: Prepare the engine
         id: prepare
-        run: tests/e2e/container/ci.sh prepare
+        run: tests/e2e/container/ci.sh prepare 7.4 8.4
       # The rest runs even if one of them fails: they do not build on each other.
       # Finding the engine; a container is gone however apvm ends.
       - name: Engine E2E

@@ -4,15 +4,19 @@
 //! apvm's images:
 //!
 //! ```text
-//! APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test upkeep_e2e -- --ignored --nocapture
+//! APVM_E2E_THROWAWAY=1 APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test upkeep_e2e -- --ignored --nocapture
 //! ```
 //!
 //! apvm's images are stand-ins: two downloads of one image from Docker Hub in all.
+
+mod common;
 
 use std::collections::BTreeSet;
 
 use apvm_container::upkeep::{Cleaned, Purpose, Status, clean, status};
 use apvm_container::{Engine, Kind, Php};
+
+use common::engine;
 
 /// One test at a time: they look at all that the engine has.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -114,14 +118,6 @@ fn kept(cleaned: &Cleaned) -> BTreeSet<String> {
 fn went(cleaned: &Cleaned) -> BTreeSet<String> {
     let went = cleaned.images.iter();
     went.map(|image| image.name.clone()).collect()
-}
-
-/// The engine to test with; `None` without `APVM_E2E_CONTAINER`.
-async fn engine() -> Option<Engine> {
-    let wanted = std::env::var("APVM_E2E_CONTAINER").ok()?;
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == wanted);
-    let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
-    Some(Engine::find(Some(kind), &[]).await.expect("an engine"))
 }
 
 /// Leaves nothing of apvm's, whatever tests ran before: `clean` rightly keeps

@@ -1,0 +1,93 @@
+# shellcheck shell=bash
+#
+# lib.sh — what the scripts of this folder share. Sourced by them, never run. Works with
+# macOS' bash 3.2.
+#
+# The caller has set -euo pipefail. Sets ROOT, SOURCES, ENGINE and STATE, a folder of the
+# job's for all that the scripts keep.
+
+ROOT="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." >/dev/null && pwd)"
+# shellcheck disable=SC2034 # used by the scripts
+SOURCES="$ROOT/crates/container/src"
+ENGINE="${APVM_E2E_CONTAINER:?is docker or podman}"
+STATE="${RUNNER_TEMP:?is a folder for temporary files}/apvm-container"
+
+# fail TITLE TEXT — ends the script with an error that GitHub shows at the top of the run.
+fail() {
+	echo "::error title=$1::$2" >&2
+	exit 1
+}
+
+# only_throwaway — ends the script on a machine that may be somebody's. The tests in Rust
+# have the same rule: crates/container/tests/common/mod.rs.
+only_throwaway() {
+	[ "${GITHUB_ACTIONS:-}" = true ] || [ "${APVM_E2E_THROWAWAY:-}" = 1 ] ||
+		fail "Not a throwaway machine" "this changes the machine's engine: see the head of $0"
+}
+
+# within SECONDS COMMAND… — repeats COMMAND once a second until it succeeds; fails when
+# the time is over.
+within() {
+	local left=$1
+	shift
+	until "$@" >/dev/null 2>&1; do
+		[ "$left" -gt 0 ] || return 1
+		left=$((left - 1))
+		sleep 1
+	done
+}
+
+# fetch URL SHA256 FILE — downloads FILE and checks it.
+fetch() {
+	curl -fsSL --retry 3 --max-time 600 -o "$3" "$1"
+	echo "$2  $3" | shasum -a 256 -c -
+}
+
+# is_linux — whether the engine runs on this machine; on macOS it has one of its own.
+is_linux() {
+	[ "$(uname -s)" = Linux ]
+}
+
+# use_session — lets this shell's programs find the user's own systemd, whether or
+# not they run in a login session, which would say so. Only for Podman on Linux.
+use_session() {
+	if [ "$ENGINE" = podman ] && is_linux; then
+		XDG_RUNTIME_DIR="/run/user/$(id -u)"
+		export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+	fi
+}
+
+# set_docker FILTER [NAME VALUE] — changes Docker's settings with a filter of jq, which
+# may use $NAME, and starts it anew. What is set already is kept: the runner has some.
+set_docker() {
+	local settings=/etc/docker/daemon.json
+	{ sudo cat "$settings" 2>/dev/null || echo '{}'; } |
+		jq --arg "${2:-_}" "${3:-}" "$1" >"$STATE/daemon.json"
+	sudo mkdir -p "${settings%/*}"
+	sudo install -m 0644 "$STATE/daemon.json" "$settings"
+	sudo systemctl restart docker
+}
+
+# run_tests SELECTION… [-- NAME…] — runs tests with `cargo test SELECTION`, one after the
+# other: they look at all that the engine has. All those of the selection or, of these,
+# those with a NAME in theirs. A test that did not run is a failure: `cargo test` is
+# content with none.
+run_tests() {
+	local listed ran only=() selection=() output="$STATE/tests.log"
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do
+		selection+=("$1")
+		shift
+	done
+	[ $# = 0 ] || only=("${@:2}")
+	mkdir -p "$STATE"
+	use_session
+	cd "$ROOT" || return 1
+	# "${only[@]+…}": an empty array is unset for bash 3.2
+	listed=$(cargo test --locked "${selection[@]}" -- "${only[@]+"${only[@]}"}" --list --format terse |
+		grep -c ': test$') || fail "No tests" "none in: ${selection[*]} ${only[*]-}"
+	cargo test --locked "${selection[@]}" -- "${only[@]+"${only[@]}"}" \
+		--include-ignored --test-threads=1 --nocapture 2>&1 | tee "$output"
+	ran=$(sed -n 's/^test result: ok\. \([0-9]*\) passed; 0 failed; 0 ignored;.*/\1/p' "$output" | tail -1)
+	[ "$ran" = "$listed" ] ||
+		fail "Tests did not run" "${ran:-an unknown number} of $listed: ${selection[*]} ${only[*]-}"
+}

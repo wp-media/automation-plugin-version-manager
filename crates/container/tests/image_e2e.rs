@@ -3,33 +3,31 @@
 //! images first:
 //!
 //! ```text
-//! APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test image_e2e -- --ignored --test-threads=1 --nocapture
+//! APVM_E2E_THROWAWAY=1 APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test image_e2e -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
 //! - `APVM_E2E_CONTAINER`: `docker` or `podman`; without it nothing runs.
+//! - `GITHUB_ACTIONS=true` or `APVM_E2E_THROWAWAY=1`: this machine may lose
+//!   apvm's images and containers; without it the tests fail.
 //! - `APVM_E2E_SECRET`: a text that the engine gives every container by its
 //!   settings, such as a proxy's password. It must not get into an image.
 //! - `APVM_E2E_PHP`: only for [`one_maker`], which other tests start.
 //!
 //! Docker Hub counts downloads: a run makes about 25.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use apvm_container::{Engine, Kind, Php};
+use apvm_container::{Engine, Php};
+
+use common::{engine, this_test};
 
 /// The user's image: the same as apvm's pinned one as long as the tag is not
 /// moved, and never to be touched.
 const USERS: &str = "docker.io/library/alpine:3.23";
-
-/// The engine to test with, if any is named.
-async fn engine() -> Option<Engine> {
-    let name = std::env::var("APVM_E2E_CONTAINER").ok()?;
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
-    let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
-    Some(Engine::find(Some(kind), &[]).await.expect("an engine"))
-}
 
 /// Runs an engine command to its end.
 ///
@@ -66,13 +64,17 @@ async fn containers(engine: &Engine) -> BTreeSet<String> {
     lines(engine, &["ps", "-a", "--filter", ours, "--format", format]).await
 }
 
+/// How the name of each of apvm's images begins. An image that a user made of
+/// one has the label too, and another name.
+const OURS: &str = "localhost/apvm-build:";
+
 /// Removes apvm's images, those with PHP first.
 async fn remove_images(engine: &Engine) {
     let ours = ["image", "ls", "--filter", "label=dev.apvm.image"];
     let names = [&ours[..], &["--format", "{{.Repository}}:{{.Tag}}"]].concat();
     let mut names = Vec::from_iter(lines(engine, &names).await);
     names.sort_by_key(|name| name.ends_with("-base"));
-    for name in names.iter().filter(|name| !name.contains("<none>")) {
+    for name in names.iter().filter(|name| name.starts_with(OURS)) {
         run(engine, &["image", "rm", name]).await.expect("removed");
     }
     // Not `image prune`, which breaks downloads in progress
@@ -98,9 +100,7 @@ async fn start_over(engine: &Engine) -> BTreeSet<String> {
 /// Starts a program of its own that makes an image: this test program with
 /// [`one_maker`] only.
 fn maker(php: Php) -> Child {
-    let program = std::env::current_exe().expect("this program");
-    Command::new(program)
-        .args(["--ignored", "--exact", "one_maker", "--nocapture"])
+    this_test("one_maker")
         .env("APVM_E2E_PHP", php.to_string())
         .stdout(Stdio::null())
         .spawn()
@@ -188,10 +188,7 @@ async fn images_are_made_once_and_nothing_else_stays() {
     let after = images(&engine).await;
     let new: Vec<_> = after.difference(&before).collect();
     assert_eq!(new.len(), 3, "{new:?}");
-    assert!(
-        new.into_iter()
-            .all(|name| name.starts_with("localhost/apvm-build:"))
-    );
+    assert!(new.into_iter().all(|name| name.starts_with(OURS)));
     assert_eq!(before.difference(&after).count(), 0, "{before:?} {after:?}");
     assert_eq!(containers(&engine).await, BTreeSet::new());
     assert_eq!(run(&engine, &["volume", "ls", "-q"]).await, volumes);

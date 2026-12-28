@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 #
 # ci.sh — run apvm-container's tests with a real engine on a CI runner (job `container` of
-# .github/workflows/ci.yml). It changes the machine: Docker's and Podman's settings and
-# all of apvm's images. Never run it on a development machine: elsewhere than in GitHub
-# Actions it wants APVM_E2E_THROWAWAY=1.
+# .github/workflows/ci.yml). It changes
+# the machine for good: Docker's and Podman's settings, all of apvm's images, a mirror that
+# goes on running. Nothing puts that back. So never run it on a development machine:
+# elsewhere than in GitHub Actions it wants APVM_E2E_THROWAWAY=1.
 #
 # Usage: APVM_E2E_CONTAINER=docker|podman ci.sh COMMAND
-#   prepare      Make the engine ready: a session of the user's own for Podman, and a
-#                mirror of Docker Hub on this machine that has the images already.
-#   test NAME    Run crates/container/tests/NAME.rs (engine_e2e, image_e2e, run_e2e,
-#                upkeep_e2e).
-#   logs         Print what helps after a failure.
+#   prepare PHP…  Make the engine ready: a session of the user's own for Podman, and a
+#                 mirror of Docker Hub on this machine that has the images already: Alpine
+#                 and these versions of PHP, such as 7.4.
+#   test NAME     Run crates/container/tests/NAME.rs.
+#   check         Fail if a test of that folder is not run by the workflow.
+#   logs          Print what helps after a failure.
 #
 # Why a mirror: image_e2e makes its images again and again, about 25 downloads, and
 # Docker Hub limits them per network. This way each is downloaded from there once.
@@ -20,45 +22,20 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." >/dev/null && pwd)"
-SOURCES="$ROOT/crates/container/src"
-ENGINE="${APVM_E2E_CONTAINER:?is docker or podman}"
-STATE="${RUNNER_TEMP:?is a folder for temporary files}/apvm-container"
+# shellcheck source=tests/e2e/container/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+
 HUB="${APVM_E2E_HUB:-https://registry-1.docker.io}"
 PAUSE="${APVM_E2E_PAUSE:-60}"
 
 MIRROR=127.0.0.1:5000
 MIRROR_LOG="$STATE/mirror.log"
+MIRROR_PID="$STATE/mirror.pid"
 MIRROR_VERSION=3.1.5
 
 # usage — prints this file's header comment.
 usage() {
 	awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
-}
-
-# fail TITLE TEXT — ends the script with an error that GitHub shows at the top of the run.
-fail() {
-	echo "::error title=$1::$2" >&2
-	exit 1
-}
-
-# within SECONDS COMMAND… — repeats COMMAND once a second until it succeeds; fails when
-# the time is over.
-within() {
-	local left=$1
-	shift
-	until "$@" >/dev/null 2>&1; do
-		[ "$left" -gt 0 ] || return 1
-		left=$((left - 1))
-		sleep 1
-	done
-}
-
-# use_session — lets this shell's programs find the user's own systemd, whether or
-# not they run in a login session, which would say so.
-use_session() {
-	XDG_RUNTIME_DIR="/run/user/$(id -u)"
-	export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 }
 
 # prepare_podman_session — starts the user's systemd for good. Without it a rootless
@@ -75,17 +52,17 @@ prepare_podman_session() {
 	esac
 }
 
-# images — prints the images the tests need, one per line, as Docker Hub names them: the
-# user's Alpine of the tests, and the pins of the sources for PHP 7.4 and 8.4.
+# images PHP… — prints the images the tests need, one per line, as Docker Hub names them:
+# the user's Alpine of the tests, and the pins of the sources for these versions of PHP.
 images() {
 	local alpine php
 	echo library/alpine:3.23
 	alpine=$(grep -oEm1 'sha256:[0-9a-f]{64}' "$SOURCES/image/recipe.rs") ||
 		fail "No pinned Alpine" "none in $SOURCES/image/recipe.rs"
 	echo "library/alpine@$alpine"
-	for php in V7_4 V8_4; do
-		php=$(grep -oE "Self::$php => \"sha256:[0-9a-f]{64}\"" "$SOURCES/php.rs") ||
-			fail "No pinned PHP" "none in $SOURCES/php.rs"
+	for php in "$@"; do
+		php=$(grep -oE "Self::V${php/./_} => \"sha256:[0-9a-f]{64}\"" "$SOURCES/php.rs") ||
+			fail "No pinned PHP" "none like that in $SOURCES/php.rs"
 		php=${php#*\"}
 		echo "library/php@${php%\"}"
 	done
@@ -101,15 +78,21 @@ mirror_sha256() {
 	esac
 }
 
+# has_mirror — whether the mirror runs: our own program, not another one at its address.
+has_mirror() {
+	kill -0 "$(cat "$MIRROR_PID")" && curl -fsS --max-time 5 "http://$MIRROR/v2/"
+}
+
 # start_mirror — downloads the registry and starts it as a mirror of Docker Hub: a
 # program, not a container, as the tests need an engine without others.
 start_mirror() {
 	local arch sha256 archive="$STATE/registry.tar.gz"
 	arch=$(dpkg --print-architecture)
 	sha256=$(mirror_sha256 "$arch")
-	curl -fsSL --retry 3 --max-time 120 -o "$archive" \
-		"https://github.com/distribution/distribution/releases/download/v$MIRROR_VERSION/registry_${MIRROR_VERSION}_linux_$arch.tar.gz"
-	echo "$sha256  $archive" | sha256sum -c -
+	! curl -sS --max-time 5 "http://$MIRROR" >/dev/null 2>&1 ||
+		fail "No mirror" "something else answers at $MIRROR"
+	fetch "https://github.com/distribution/distribution/releases/download/v$MIRROR_VERSION/registry_${MIRROR_VERSION}_linux_$arch.tar.gz" \
+		"$sha256" "$archive"
 	tar -xzf "$archive" -C "$STATE" registry
 	cat >"$STATE/mirror.yml" <<-YAML
 		version: 0.1
@@ -119,7 +102,8 @@ start_mirror() {
 		proxy: {remoteurl: $HUB}
 	YAML
 	OTEL_TRACES_EXPORTER=none nohup "$STATE/registry" serve "$STATE/mirror.yml" >>"$MIRROR_LOG" 2>&1 </dev/null &
-	within 30 curl -fsS "http://$MIRROR/v2/" || {
+	echo $! >"$MIRROR_PID"
+	within 30 has_mirror || {
 		cat "$MIRROR_LOG"
 		fail "No mirror" "the registry did not start"
 	}
@@ -130,21 +114,23 @@ start_mirror() {
 is_limited() {
 	local tls=true said
 	[[ "$HUB" == https://* ]] || tls=false
-	said=$(skopeo inspect --raw --tls-verify="$tls" "docker://${HUB#*://}/$1" 2>&1 >/dev/null) || true
+	said=$(timeout 60 skopeo inspect --raw --tls-verify="$tls" "docker://${HUB#*://}/$1" 2>&1 >/dev/null) || true
 	echo "Docker Hub: ${said:-no objection}"
 	grep -qiE 'toomanyrequests|too many requests' <<<"$said"
 }
 
-# fill_mirror — downloads all images through the mirror, each at most three times. A limit
-# of Docker Hub is told as such: it says nothing about apvm.
+# fill_mirror PHP… — downloads all images through the mirror, each at most three times. A
+# limit of Docker Hub is told as such: it says nothing about apvm.
 fill_mirror() {
 	local image images try
-	images=$(images)
+	images=$(images "$@")
 	for image in $images; do
 		for try in 1 2 3; do
 			rm -rf "$STATE/copy"
-			skopeo copy -q --src-tls-verify=false "docker://$MIRROR/$image" "dir:$STATE/copy" && break
-			[ "$try" = 3 ] || sleep "$PAUSE"
+			timeout 300 skopeo copy -q --src-tls-verify=false "docker://$MIRROR/$image" "dir:$STATE/copy" && break
+			[ "$try" != 3 ] || break
+			echo "$image: try $try failed, the next one in $PAUSE s"
+			sleep "$PAUSE"
 		done
 		if [ ! -f "$STATE/copy/manifest.json" ]; then
 			! is_limited "$image" ||
@@ -160,7 +146,6 @@ fill_mirror() {
 # use_mirror — makes the engine download from the mirror. The settings that are there are
 # kept: the runner's Docker has some.
 use_mirror() {
-	local settings=/etc/docker/daemon.json
 	if [ "$ENGINE" = podman ]; then
 		sudo mkdir -p /etc/containers/registries.conf.d
 		sudo tee /etc/containers/registries.conf.d/apvm-mirror.conf <<-TOML
@@ -172,20 +157,19 @@ use_mirror() {
 		TOML
 		return
 	fi
-	{ sudo cat "$settings" 2>/dev/null || echo '{}'; } |
-		jq --arg mirror "http://$MIRROR" '."registry-mirrors" = [$mirror]' >"$STATE/daemon.json"
-	sudo install -m 0644 "$STATE/daemon.json" "$settings"
-	sudo systemctl restart docker
+	# shellcheck disable=SC2016 # $mirror is jq's
+	set_docker '."registry-mirrors" = [$mirror]' mirror "http://$MIRROR"
 	docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -F "$MIRROR"
 }
 
-# prepare — see the usage.
+# prepare PHP… — see the usage.
 prepare() {
+	[ $# -gt 0 ] || fail "Nothing to prepare" "which versions of PHP? See the usage"
 	mkdir -p "$STATE"
 	"$ENGINE" --version
 	[ "$ENGINE" = docker ] || prepare_podman_session
 	start_mirror
-	fill_mirror
+	fill_mirror "$@"
 	use_mirror
 }
 
@@ -210,23 +194,31 @@ use_secret() {
 	export DOCKER_CONFIG="$STATE/docker"
 }
 
-# run_test NAME — runs the tests of one file, one after the other: they look at all that
-# the engine has.
+# run_test NAME — runs the tests of one file.
 run_test() {
+	[ -f "$ROOT/crates/container/tests/$1.rs" ] || fail "No such test" "$1"
+	# Else each download would come from Docker Hub, and its limit look like a fault
+	has_mirror >/dev/null || fail "No mirror" "the one of \`prepare\` does not answer"
 	case "$1" in
-	engine_e2e | upkeep_e2e) ;;
 	image_e2e) use_secret ;;
 	run_e2e) [ "$ENGINE" = podman ] || export APVM_E2E_RESTART="sudo systemctl restart docker" ;;
-	*) fail "No such test" "$1" ;;
 	esac
-	[ "$ENGINE" = docker ] || use_session
-	cd "$ROOT"
-	cargo test -p apvm-container --locked --test "$1" -- --ignored --test-threads=1 --nocapture
+	run_tests -p apvm-container --test "$1"
+}
+
+# check — see the usage.
+check() {
+	local file name
+	for file in "$ROOT"/crates/container/tests/*_e2e.rs; do
+		name=$(basename "$file" .rs)
+		grep -qE "run: tests/e2e/container/ci.sh test $name\$" "$ROOT/.github/workflows/ci.yml" ||
+			fail "A test that nobody runs" "$name: no step of ci.yml has it"
+	done
 }
 
 # logs — see the usage. Best effort: each part on its own.
 logs() {
-	[ "$ENGINE" = docker ] || use_session
+	use_session
 	set +e
 	uname -a
 	"$ENGINE" version
@@ -234,22 +226,31 @@ logs() {
 	"$ENGINE" ps -a
 	"$ENGINE" volume ls
 	"$ENGINE" image ls -a
-	df -h
 	echo "== refused by AppArmor or seccomp, killed for memory"
 	sudo dmesg | grep -iE 'apparmor="DENIED"|seccomp|oom' | tail -50
 	echo "== the engine's service"
 	[ "$ENGINE" = podman ] || sudo journalctl -u docker --no-pager -n 100
+	"$ENGINE" system df -v | head -60
+	df -hT
+	df -i /
 	echo "== the mirror"
 	tail -50 "$MIRROR_LOG"
 }
 
-[ "${GITHUB_ACTIONS:-}" = true ] || [ "${APVM_E2E_THROWAWAY:-}" = 1 ] ||
-	fail "Not a throwaway machine" "this changes the machine's engine: see the head of $0"
-
 case "${1:-}" in
-prepare) prepare ;;
-test) run_test "${2:?is the name of a test}" ;;
-logs) logs ;;
+check) check ;;
+prepare)
+	only_throwaway
+	prepare "${@:2}"
+	;;
+test)
+	only_throwaway
+	run_test "${2:?is the name of a test}"
+	;;
+logs)
+	only_throwaway
+	logs
+	;;
 *)
 	usage
 	exit 2
