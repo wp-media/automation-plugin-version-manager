@@ -4,7 +4,7 @@ Node.js bindings for the **Automation Plugin Version Manager**, powered by [`nap
 
 All build operations return JavaScript Promises and run on the Tokio runtime without blocking the Node.js event loop. Progress events are delivered via a thread-safe callback using [`ThreadsafeFunction`](https://docs.rs/napi/3/napi/threadsafe_function/struct.ThreadsafeFunction.html). The callback is best-effort: an exception it throws, or a rejection of a promise it returns (an `async` callback), is discarded, so it never fails the call or crashes the process. Discarded errors do not reach `process.on('uncaughtException')` or `'unhandledRejection'`, so handle errors inside the callback if you need to see them. Methods are safe to call from worker threads: a worker may exit while its calls are still pending without affecting the rest of the process.
 
-When the thread that made a call goes away first, the processes the call started are killed. A worker that exits or is terminated cancels its pending `Apvm` calls (every `Apvm` method that returns a promise): every process they started — git and its helpers, build steps and the tools these run — is killed with its whole process tree, and their async work is dropped (a file or cache write already under way on a blocking thread finishes first). The worker's teardown waits for that, at most 2 s. A worker exiting stops only its own calls, never another thread's. When the main thread ends the process — `process.exit()`, an uncaught exception or unhandled rejection, or its event loop emptying while a worker still runs — the processes of every thread's calls are killed too; for this, the first call on each thread adds one `exit` listener to its `process` (it ignores a `process.emit('exit')` that is no real exit). On Windows, only each call's own child process is killed, not the processes that child started. `ApvmCache` methods start no processes and run to completion. Not covered: a process that leaves its tree by outliving its own parent (e.g. a daemon a tool starts), and a Node.js process killed by a signal it does not handle (e.g. `SIGTERM`, `SIGKILL`), which runs no cleanup, so processes it started may outlive it.
+When the thread that made a call goes away first, the processes the call started are killed. A worker that exits or is terminated cancels its pending `Apvm` calls (every `Apvm` method that returns a promise): every process they started — git and its helpers, build steps and the tools these run — is killed with its whole process tree, and their async work is dropped (a file or cache write already under way on a blocking thread finishes first). The worker's teardown waits for that, at most 2 s. A worker exiting stops only its own calls, never another thread's. When the main thread ends the process — `process.exit()`, an uncaught exception or unhandled rejection, or its event loop emptying while a worker still runs — the processes of every thread's calls are killed too; for this, the first call on each thread adds one `exit` listener to its `process` (it ignores a `process.emit('exit')` that is no real exit). On Windows, only each call's own child process is killed, not the processes that child started. `ApvmCache` methods start no processes and run to completion. Not covered: a process that leaves its tree by outliving its own parent (e.g. a daemon a tool starts), and a Node.js process killed by a signal it does not handle (e.g. `SIGTERM`, `SIGKILL`), which runs no cleanup, so processes it started may outlive it. A [container](#builds-in-a-container) of a build ends in all these cases, also on Windows.
 
 ## Requirements
 
@@ -88,6 +88,9 @@ const apvm = await Apvm.create();
 const apvm = await Apvm.create({
   githubToken: 'ghp_xxxxxxxxxxxx',
 });
+
+// Build in a container by default
+const apvm = await Apvm.create({ container: true });
 ```
 
 > **Why is `create()` async?** The underlying HTTP client ([octocrab](https://docs.rs/octocrab/0.55)) requires a [Tokio](https://docs.rs/tokio/1) runtime during initialization.
@@ -199,7 +202,50 @@ const output = await apvm.build(
 
 #### The system's PHP
 
-The build commands run with the PHP of this system, and Composer picks libraries for it: built with a newer PHP than the plugin's lowest one (`Requires PHP` of its main file), the zip may fail on sites with an older PHP. Not if its `composer.json` names the lowest one in `config.platform.php`, as BackWPup's does: Composer then picks for that. The CLI warns of it; here no event, result or error does. To compare them, read `composer --version`, which prints its PHP since Composer 2.7.
+The build commands run with the PHP of this system, and Composer picks libraries for it: built with a newer PHP than the plugin's lowest one (`Requires PHP` of its main file), the zip may fail on sites with an older PHP. Not if its `composer.json` names the lowest one in `config.platform.php`, as BackWPup's does: Composer then picks for that. The CLI warns of it; here no event, result or error does. To compare them, read `composer --version`, which prints its PHP since Composer 2.7. A build [in a container](#builds-in-a-container) always runs with the lowest one.
+
+#### Builds in a container
+
+With `container: true` the plugin's build commands run in a throwaway container of Docker or Podman (4.0 or newer; Docker Desktop, OrbStack and Colima too) instead of on this system. Nothing but that engine is needed here for them: no PHP, Composer or npm.
+
+```ts
+const output = await apvm.build({
+  project: 'wp-rocket', gitRef: 'pr:456', outputDir: '/tmp/output', container: true,
+});
+console.log(output.container); // { php: '7.4', engine: 'docker' }
+```
+
+| Where | Meaning |
+|---|---|
+| `container` in the options of `build()`, `warmCache()` and `installBuild()`, and in the last argument of [`buildFrom*()`](#convenience-methods) | `true`: in a container; `false`: on this system; absent or `null`: the instance's default |
+| `container` in [`ApvmConfig`](#apvmconfig) | The instance's default (`false` if absent) |
+| `containerEngine` in `ApvmConfig` | `'docker'` or `'podman'`: the only one to use. Absent: the first that can be used, Docker before Podman. Only there: a call that builds refuses it (`InvalidArg`) |
+
+The CLI's settings (`apvm config set container …`) are not read.
+
+**When to use it.** No result, event or error recommends it, so it is said here:
+
+- **Code of others:** an untrusted fork PR, `repoPath` or `fromRepo`.
+- **This system's PHP is not the plugin's lowest** ([why it matters](#the-systems-php)): the container has the lowest PHP the plugin supports, read from `Requires PHP` in its main file at the built commit.
+- **Windows:** `imagify` can only be built this way there. The other plugins are packaged there in a way of their own; in a container as on macOS and Linux.
+
+**What it protects, and what not.** The scripts cannot read this machine's files, environment and keys, nor apvm's token, licenses and cache: nothing is mounted, and only the sources of the built commit go in. But they **reach the internet, your network and services on this machine**, can send the sources away, on a cloud server probably also reach its metadata service, and see the proxy addresses of the engine's settings, a password in them included. The zip holds what they made: it is only as trustworthy as its code, on every site that gets it. So code of others is refused as on the system until `approvedForkCommit` or `trustFork` approves it. If the engine's own settings give every container something of this machine (Podman's `volumes`, `mounts`, `devices`), such code is not built at all (`hostMounts`).
+
+**What it costs.** The first build makes an image: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by the engine. Another PHP version adds about 40 to 65 MB. A `container_image` event tells the numbers before the download, `image: { engine, download, peak, kept }` (the last three in bytes), only of what is missing; nothing asks, so abort the [`signal`](#cancelling) to stop it. The CLI removes the images (`apvm container clean`). A build has at most 4 GiB of memory, and no fixed limit of disk while it runs. The container and its volume are removed when the build ends.
+
+- **Never on this system instead:** without a usable engine the build rejects. `backwpup` has no container build yet and rejects too.
+- **apvm in a container itself** starts no other one: `container: true` of a call rejects (`insideContainer`), an instance's default builds in the container that is there, with `output.container: null`.
+- **Cache:** kept apart, so a build of one kind is never served for the other. A cached one needs no engine; its `output.container` is `{ php: null, engine: null }`, as the cache does not record them.
+- **A release that is downloaded** is no build: all this changes nothing for it (`output.container: null`).
+- **Aborts, [time limits](#time-limits) and the end of the process** end the container. Making the image and copying in and out are steps too. One that is just starting is given up without waiting; it ends by itself right after.
+- **`installBuild()`:** only the build runs in the container, not the connections to the sites. What rules it out without an engine rejects before any site is contacted; the engine is looked for after the plan, and no site has changed when that rejects.
+
+Errors have `err.reason` and `err.engine` (`'docker'`, `'podman'`, or `null` when none was asked); the type is `JsContainerError`. Later versions may add reasons: treat one you do not know by its `code`. A build command that fails rejects with `GenericFailure`, as on the system.
+
+| `err.code` | `err.reason` |
+|---|---|
+| `ContainerUnavailable` | `insideContainer`; `noEngine` (none installed, or not the chosen one); `notRunning` (it does not answer); `noPermission` (this user may not use Docker); `notDocker` (`docker` works with another engine); `tooOld` (Podman before 4.0) |
+| `ContainerFailed` | `notSupported` (the plugin has no container build); `phpUnknown` (it needs a newer PHP than this version has); `image` (it could not be made: download limit, network, …); `start`; `hostMounts` (above); `diskFull`; `died` (the container ended, or a step was killed, most likely for memory); `badResult` (no usable zip) |
 
 #### Time limits
 
@@ -295,12 +341,12 @@ console.log(output.license, output.result.artifacts[0].filename); // 'reseller' 
 
 | Method | Equivalent `gitRef` |
 |--------|---------------------|
-| `buildFromPr(project, prNumber, outputDir, version?, variants?, onProgress?)` | `pr:{prNumber}` |
-| `buildFromBranch(project, branch, outputDir, version?, variants?, onProgress?)` | `branch:{branch}` |
-| `buildFromTag(project, tag, outputDir, version?, variants?, onProgress?)` | `tag:{tag}` |
-| `buildFromCommit(project, commit, outputDir, version?, variants?, onProgress?)` | `commit:{commit}` |
+| `buildFromPr(project, prNumber, outputDir, version?, variants?, onProgress?, options?)` | `pr:{prNumber}` |
+| `buildFromBranch(project, branch, outputDir, version?, variants?, onProgress?, options?)` | `branch:{branch}` |
+| `buildFromTag(project, tag, outputDir, version?, variants?, onProgress?, options?)` | `tag:{tag}` |
+| `buildFromCommit(project, commit, outputDir, version?, variants?, onProgress?, options?)` | `commit:{commit}` |
 
-All return `Promise<JsBuildOutput>`.
+All return `Promise<JsBuildOutput>`. `options` is `{ container?: boolean | null }` (see [Builds in a container](#builds-in-a-container)); anything but a plain object, and any other key, throws `InvalidArg`. `build()` has all the others, such as `signal`.
 
 ### Cache Warming
 
@@ -516,7 +562,7 @@ if (plan.dryRun && plan.ok) {
 - **Lifecycle methods:** plan (probe and read each site), then apply: each site under its site lock, every step verified, never retried. No method asks: the call is the intent, and `dryRun: true` resolves with the plan (`JsPlanReport`, `dryRun: true`: per site `wpUser` and `items` `{ plugin, now, disposition, code, message, steps, notes }`, then `failed` sites; `ok` = nothing blocked, no site failed) instead of the result (`JsReport`, `dryRun: false`; a literal `dryRun` narrows the promise's type: per site `ok`, `filesChanged`, `wpUser` (the acting user), `error`, `items` `{ plugin, outcome (done | no-op | skipped | blocked | failed | unknown), code, message, stepsDone, failure, switchedOff, notes, warnings, ownership }`). The shapes are the CLI's `--json` (schema 1) in camelCase, without `schema` and the plan's `confirmation`; notes and warnings are `{ kind, message }` (`targets` for the selection, `run_log` for the log). An item that could not be done is its `outcome`/`code`, never a rejection. `lockWaitSecs` (0–86400, default 60; the CLI's `--lock-wait`): how long a site waits for a busy site lock, else its items are `site_locked`. `filesChanged` (per site and report): a file-changing step ran; where PHP-FPM's OPcache does not check timestamps, reload PHP-FPM (the CLI prints this note; apvm never resets OPcache, [why](../../.claude/skills/apvm-cli/references/sites.md#opcache)).
 - **Multisite:** as the CLI: a network-only plugin is activated network-wide without `network: true` (`network: true` on a single site blocks every item, `invalid_input`); before `uninstall()`, `reset()`, `deletePlugins()` and an `install()` reinstall's uninstall, each other site of the network that activated the plugin on its own gets a `deactivate_subsite` step in the plan (`subsite: { id, url }`; run with that site's `--url`, then verified; a reinstall does not activate it there again). Right before each removal the network is read again (a site that activated the plugin since the plan: `state_drifted`, nothing removed). `network: true` over a site activation widens it (`activate()`, and `install()`'s `replace` and `reinstall`). A switch beyond this site (a network-active sibling, or a network activation's sibling on other sites, `deactivate_subsite` steps) is the CLI's `network_switch` confirmation reason, accepted by the call unless `keepSiblings`; the `switch` note names the sites that keep a network-wide switched sibling (their own activation). Before a network activation that switches siblings, they are read again (a sibling active since: `state_drifted`, nothing activated). A restore widened to the network (`reset({ activate: true })`, or a reinstall, of a network-only plugin active on this site alone) is the plan's warning `network_only_restore`. No method asks (a call is the intent). A zip's headers are known at the call, so an `install()` plan never changes once bound; only `installBuild()` binds packages the plan did not know (below).
 - **`install`:** each zip is inspected locally first, in order (one plugin folder, its headers, its variant: the CLI's rules); the first refused one rejects with `PackageInvalid` before any site is reached. Then per site, under its lock: every package is uploaded to a private staging directory and verified (SHA-256, or size with a `no_checksum_tool` site warning) before the first step, installed (`wp plugin install <staged> [--force]`), verified (main file and version), owned like the plugins directory, with `activate` activated in `Requires Plugins` order (an active sibling switched off first unless `keepSiblings`) and boot-checked; staging is removed afterwards (left, with a warning, after a command in flight). Where the plugin is installed: `fail` blocks (`already_installed`), `skip` skips, `replace` replaces files (data and active state kept; the same version is `done` with a `replace_unconfirmed` warning), `reinstall` deactivates, uninstalls (data and files), installs and re-activates. A package whose `Requires PHP` / `Requires at least` the site does not meet is blocked (`requirements_unmet`); `DISALLOW_FILE_MODS` blocks (`file_mods_disallowed`) unless `allowFileMods`. Nothing asks: the call accepts what the CLI confirms (`replace`, a reinstall's `uninstall`, a sibling's `switch`, a `network_switch`, a `network_restore`); `dryRun: true` shows them in the plan and uploads nothing. Both reports add `packages` (`[{ plugin, name, version, variant, variantKnown, file, size, sha256 }]`, empty for the other methods) and the packages' warnings to `warnings` (`package_symlinks`, `package_several_plugin_files`, `package_ambiguous_variant`, with `file`). Unlike the CLI's path as typed, both `file`s are the absolute path as resolved at the call: a relative one joined to `process.cwd()`, `..` and symlinks kept. The run log lists each package as the CLI does (`package <n>: zips[<i>] '<file>' slug … variant … version … size … sha256 …`, a `'` in the path written `'\''`).
-- **`installBuild`:** `sites` is a `SiteManager` (`apvm.sites()`); `options` are `install()`'s but `zips`, plus `project`, `gitRef` (as `build()` takes it), `variants` (required for a project with several: BackWPup's `free`, `pro-de`, `pro-en`), `version?`, `noCache?`, `allowBindConfirmations?`, `approvedForkCommit?`, `trustFork?` (`build()`'s fork approval, [same rules](#build-methods); both together: `InvalidArg`, before anything is reached; `null` is absent), `repoPath?`, `includeUncommitted?` (`build()`'s [local repository](#build-methods): never cached, same trust check, approved by the two options above; `null` is absent), `fromRepo?` (`build()`'s [other GitHub repository](#other-github-repositories): never cached, approved by the two options above; `null` is absent), `license?` (`build()`'s [license](#licenses): read and checked before anything is reached; `null` is absent), `buildTimeoutMs?`, `buildStepTimeoutMs?` ([time limits](#time-limits) of the build only, not of the work on the sites; `null` is the default). A limit out of range, a relative `repoPath`, `includeUncommitted: true` without it, an invalid `fromRepo`, `fromRepo` with `repoPath`, or `fromRepo` with a `release:` `gitRef` rejects with `InvalidArg` before anything is reached (`fromRepo`'s repository is looked up only when the build starts: `dryRun` never does), but the repository itself is opened only when the build starts, after the plan (as `build()` opens it): `dryRun` never opens it, and an unusable path (not a directory, not in a git work tree, bare, …) rejects then with `InvalidArg`, no site changed. The variant rules and `version` (letters, digits, `.`, `_`, `+`, `-`; max 64; without the reserved `+apvm-`: what a build accepts) are checked before anything is reached (`InvalidArg`; two variants of one slug: `VariantConflict`). It plans; `dryRun: true` resolves with the plan and builds nothing (no cache, `gh` or network use). When no site runs a step (all skipped or blocked) it builds nothing and resolves with `{ report, build: null }`. Otherwise it builds once (cache-aware; a `repoPath` or `fromRepo` build: never cached; into a private `0700` directory; build events to `onBuild`, as `build()`'s `onProgress`), binds the packages to the plan, applies it (site events to `onEvent`) and removes the directory: `{ report, build }` (`report`: `JsReport`, `packages` the built ones; `build`: `JsBuildOutput`, its artifact paths gone with the directory). Nothing asks: the call accepts what the plan shows (as `install()`: `replace`, `uninstall`, `switch`, `network_switch`, `network_restore`), but a reason only binding the built packages reveals (a network-only build on a multisite: `network_restore`, or `network_switch`, which `install()` accepts since a zip's headers are known at the plan) rejects with `ConfirmationRequired` (its message names each reason and `allowBindConfirmations: true`), nothing changed, unless `allowBindConfirmations: true` (the CLI asks again). A failed build rejects with the build's error (`GenericFailure`, or `InvalidArg` for a missing token or release, or `ForkNotApproved` / `ForkApprovalStale` or `LocalRepoNotTrusted` / `LocalApprovalStale` or `SourceRepoNotTrusted` / `SourceRepoApprovalStale` for an untrusted fork PR, `repoPath` or `fromRepo` that the options don't approve, with `build()`'s properties and a message ending with how to approve it through `installBuild()`'s options; the build starts after the plan, so that is when `err.commit` is known), and a built zip that does not match its declaration (none, several, another slug) or breaks an inspection rule with `PackageInvalid`; no site changed. The run log records the build (`build: project … ref '…' variants … version … no-cache …`, then ` approval any` / ` approval commit <sha7>` when approved, ` local '<repoPath>'[ +uncommitted]` with `repoPath`, and ` repo '<owner/repo>'` with `fromRepo`, as typed, and ` build-timeout <T>` / ` build-step-timeout <T>` for a limit that is not the default, e.g. ` build-timeout 2 h`, and ` license '<name>'` with `license`) and each built package (`package <n>: build …`, without its SHA-256 for a licensed one); a call that fails after it started ends it with `failed: <code>: <message>` (the snake_case code, as the CLI's) and rejects with the log's path as `err.log` when the log was written whole (no `logDir`: no `err.log`; a log that could not be started or finished: no `err.log`, and why ends the message, `(run log: …)`).
+- **`installBuild`:** `sites` is a `SiteManager` (`apvm.sites()`); `options` are `install()`'s but `zips`, plus `project`, `gitRef` (as `build()` takes it), `variants` (required for a project with several: BackWPup's `free`, `pro-de`, `pro-en`), `version?`, `noCache?`, `allowBindConfirmations?`, `approvedForkCommit?`, `trustFork?` (`build()`'s fork approval, [same rules](#build-methods); both together: `InvalidArg`, before anything is reached; `null` is absent), `repoPath?`, `includeUncommitted?` (`build()`'s [local repository](#build-methods): never cached, same trust check, approved by the two options above; `null` is absent), `fromRepo?` (`build()`'s [other GitHub repository](#other-github-repositories): never cached, approved by the two options above; `null` is absent), `license?` (`build()`'s [license](#licenses): read and checked before anything is reached; `null` is absent), `container?` (`build()`'s [container](#builds-in-a-container); `null` is absent), `buildTimeoutMs?`, `buildStepTimeoutMs?` ([time limits](#time-limits) of the build only, not of the work on the sites; `null` is the default). A limit out of range, a relative `repoPath`, `includeUncommitted: true` without it, an invalid `fromRepo`, `fromRepo` with `repoPath`, or `fromRepo` with a `release:` `gitRef` rejects with `InvalidArg` before anything is reached (`fromRepo`'s repository is looked up only when the build starts: `dryRun` never does), but the repository itself is opened only when the build starts, after the plan (as `build()` opens it): `dryRun` never opens it, and an unusable path (not a directory, not in a git work tree, bare, …) rejects then with `InvalidArg`, no site changed. The variant rules and `version` (letters, digits, `.`, `_`, `+`, `-`; max 64; without the reserved `+apvm-`: what a build accepts) are checked before anything is reached (`InvalidArg`; two variants of one slug: `VariantConflict`). It plans; `dryRun: true` resolves with the plan and builds nothing (no cache, `gh` or network use). When no site runs a step (all skipped or blocked) it builds nothing and resolves with `{ report, build: null }`. Otherwise it builds once (cache-aware; a `repoPath` or `fromRepo` build: never cached; into a private `0700` directory; build events to `onBuild`, as `build()`'s `onProgress`), binds the packages to the plan, applies it (site events to `onEvent`) and removes the directory: `{ report, build }` (`report`: `JsReport`, `packages` the built ones; `build`: `JsBuildOutput`, its artifact paths gone with the directory). Nothing asks: the call accepts what the plan shows (as `install()`: `replace`, `uninstall`, `switch`, `network_switch`, `network_restore`), but a reason only binding the built packages reveals (a network-only build on a multisite: `network_restore`, or `network_switch`, which `install()` accepts since a zip's headers are known at the plan) rejects with `ConfirmationRequired` (its message names each reason and `allowBindConfirmations: true`), nothing changed, unless `allowBindConfirmations: true` (the CLI asks again). A failed build rejects with the build's error (`GenericFailure`, or `InvalidArg` for a missing token or release, or `ForkNotApproved` / `ForkApprovalStale` or `LocalRepoNotTrusted` / `LocalApprovalStale` or `SourceRepoNotTrusted` / `SourceRepoApprovalStale` for an untrusted fork PR, `repoPath` or `fromRepo` that the options don't approve, with `build()`'s properties and a message ending with how to approve it through `installBuild()`'s options; the build starts after the plan, so that is when `err.commit` is known), and a built zip that does not match its declaration (none, several, another slug) or breaks an inspection rule with `PackageInvalid`; no site changed. The run log records the build (`build: project … ref '…' variants … version … no-cache …`, then ` approval any` / ` approval commit <sha7>` when approved, ` local '<repoPath>'[ +uncommitted]` with `repoPath`, and ` repo '<owner/repo>'` with `fromRepo`, as typed, and ` build-timeout <T>` / ` build-step-timeout <T>` for a limit that is not the default, e.g. ` build-timeout 2 h`, and ` license '<name>'` with `license`) and each built package (`package <n>: build …`, without its SHA-256 for a licensed one); a call that fails after it started ends it with `failed: <code>: <message>` (the snake_case code, as the CLI's) and rejects with the log's path as `err.log` when the log was written whole (no `logDir`: no `err.log`; a log that could not be started or finished: no `err.log`, and why ends the message, `(run log: …)`).
 - **`runWp`:** `args` are WP-CLI's arguments, verbatim (no shell; quotes, backslashes, newlines arrive as given; a lone UTF-16 surrogate is refused). Every WP-CLI global parameter except `--url=`, `--user=`, `--skip-plugins`, `--skip-themes`, `--debug`, `--quiet` is refused (`--exec`, `--require`, `--path`, …), as are interactive, editor, long-running and WP-CLI-changing commands (`classifyWp` says why). It runs as the site's identity with its WordPress user (`--user=<id>`, unless `args` carry `--user=`), under the site lock, never retried. `options`: `allowWrites` (required for a `may-write` command), `timeoutSecs` (1–1500; default the site's `commandTimeoutSecs`, clamped to 1500 with a `timeout_clamped` warning), `lockWaitSecs` (as the lifecycle methods'). The report is `apvm wp run --json` in camelCase: `{ operation: 'run', command, classification, ok, exit, sites: [{ site, exit, ok, stdout, stderr, truncated, elapsedMs, wpUser, error, warnings }], warnings, log }`. `exit` is WP-CLI's status (its 255 arrives as 254) or 255 with an `error` when apvm could not run the command or did not see it end (a `timeout` or a lost connection: the outcome is unknown, and a may-write command may have run in part); the report's `exit` is the one site's, else 0 when all are `ok`, else 1. Warnings are `{ kind, message }`: `wp_user_missing`, `timeout_clamped`, the site lock's (`lock_left_in_flight`, …), `same_install`, `targets`, `run_log`. `stdout`/`stderr` are raw: escape them before printing them to a terminal.
 - **Host keys:** Node never trusts a new SSH host key: first contact with an unknown server fails that site with `ssh_host_key_unknown`. Trust it once from the CLI (`apvm site test <id> --trust-new-host-key`), or pre-seed the server's known_hosts file (`ssh.knownHostsFile`, else ssh's own).
 - **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`. A lifecycle command in flight then may still have run, and its site lock stays until it expires (30 minutes) or `apvm site unlock` clears it.
@@ -531,6 +577,7 @@ if (plan.dryRun && plan.ok) {
 | `VariantConflict` | `installBuild()`: two `variants` install to one slug (a site holds only one); nothing was reached |
 | `ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`, `SourceRepoApprovalStale` | `installBuild()`: `gitRef` is an untrusted fork PR, or `repoPath` / `fromRepo` an untrusted repository, the options don't approve (retry with `approvedForkCommit: err.commit` or `trustFork: true`; stale: `approvedForkCommit: err.current`); `build()`'s [properties](#build-methods); no site changed, and the run log ends `failed: not_approved: …` |
 | `BuildTimedOut` | `installBuild()`: the build reached a [time limit](#time-limits) (`err.timeoutMs`, `err.step`); the message names the option to raise (`buildTimeoutMs`, `buildStepTimeoutMs`); no site changed, and the run log ends `failed: build_timed_out: …` |
+| `ContainerUnavailable`, `ContainerFailed` | `installBuild()`: the build cannot run [in a container](#builds-in-a-container), or did not end well there (`err.reason`, `err.engine`); no site changed. Once the run log started, it ends `failed: container_unavailable: …` or `failed: container_failed: …` |
 | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
 | `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
 
@@ -626,6 +673,8 @@ interface ApvmConfig {
   cacheDir?: string;      // Artifact cache base dir (default: ~/.apvm/cache)
   cacheEnabled?: boolean; // Whether the artifact cache is active (default: true)
   githubToken?: string;   // GitHub PAT (required for private repos)
+  container?: boolean;    // Build in a container unless a call says otherwise (default: false; see Builds in a container)
+  containerEngine?: 'docker' | 'podman'; // The only engine to use (default: the first that can be used, Docker before Podman)
 }
 ```
 
@@ -662,6 +711,8 @@ interface BuildOptions {
   license?: string | null;       // Name of a stored license to put into the zip, never its key (wp-rocket only; see Licenses); null = absent
   timeoutMs?: number | null;     // Limit of the whole build, a wait for an identical one included, whole milliseconds, 1 to 86400000 (default 3600000 = 1 h; see Time limits); null = default
   stepTimeoutMs?: number | null; // Limit of each step, same unit and range (default 1800000 = 30 min); null = default
+  container?: boolean | null;    // Run the build commands in a throwaway container (see Builds in a container); null = absent: the instance's default
+  containerEngine?: never;       // Not a build option: any value but null rejects with InvalidArg (set it on the instance, see ApvmConfig)
   signal?: AbortSignal | null;   // Cancels the build when it aborts (BuildCancelled; see Cancelling); null = absent
 }
 ```
@@ -682,6 +733,8 @@ interface WarmOptions {
   license?: never;               // Not a warm option either: a license goes only into a delivered zip
   timeoutMs?: number | null;     // As BuildOptions, the cache write included
   stepTimeoutMs?: number | null; // As BuildOptions; the cache write is a step too
+  container?: boolean | null;    // As BuildOptions; only builds with the same choice are served from it
+  containerEngine?: never;       // Not a warm option either, as in BuildOptions
   signal?: AbortSignal | null;   // As BuildOptions
 }
 ```
@@ -701,6 +754,7 @@ interface JsBuildOutput {
   local?: JsLocalOrigin;        // set for a repoPath build: { repoPath (the repository's root), uncommitted }
   fromRepo: string | null;      // a fromRepo build's canonical owner/repo (GitHub's name, not as typed); null otherwise
   license: string | null;       // name of the license in the zip, which then holds its key: do not share it; null without one
+  container: { php: string | null; engine: 'docker' | 'podman' | null } | null; // the container it was built in; both null when all came from the cache; null for a build on this system
 }
 ```
 
@@ -788,6 +842,7 @@ interface JsBuildEvent {
   artifacts?: string[];       // For build_succeeded
   reason?: string;            // For build_failed
   resolvedRef?: JsResolvedRef; // For reference_resolved
+  image?: JsImageCost;        // For container_image: { engine, download, peak, kept }, the last three in bytes
 }
 ```
 
@@ -802,6 +857,7 @@ interface JsBuildEvent {
 | `step_completed`     | Individual step finished                | `step`             |
 | `command_output`     | stdout/stderr line                      | `stream`, `line`   |
 | `warning`            | Non-fatal warning                       | `message`          |
+| `container_image`    | The image of a [container](#builds-in-a-container) is made next, at this cost | `image` |
 | `build_succeeded`    | Build completed successfully            | `artifacts`        |
 | `build_failed`       | Build failed                            | `reason`           |
 
@@ -814,6 +870,8 @@ the name escaped and cut at 256 characters (`…`), `source.value` and
 **Build phases** (`JsBuildPhase`):
 
 `Preflight` → `Cache` → `WaitForBuild` (only while [another call makes the same artifacts](#identical-builds); then `Cache` again, or on to `Clone`) → `ReleaseDownload` (if release) → `Clone` → `Checkout` → `DependencyCheck` → `PreBuild` → `Setup` → `Build` → `BuildHook` → `PostBuild` → `CollectArtifacts`
+
+In a container, after `Checkout`: `PrepareContainer` → `Build` → `CollectArtifacts`.
 
 ### Error Handling
 
@@ -841,6 +899,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
 | `BuildTimedOut`                  | `GenericFailure`  | The build reached a [time limit](#time-limits); `err.code` is the variant's name, with `timeoutMs` and `step` (`null`: the whole build) |
 | `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
+| `Container`                      | `GenericFailure`  | The build cannot run [in a container](#builds-in-a-container), or did not end well there; `err.code` is `ContainerUnavailable` or `ContainerFailed`, with `reason` and `engine` |
 | `PlatformUnsupported`            | `GenericFailure`  | The plugin cannot be built on this platform (`installBuild()`: before any site is contacted); a release is downloaded all the same |
 | `Cache`                          | `GenericFailure`  | `warmCache()` of an untrusted fork PR (such builds are never cached) |
 | `Update`, `Uninstall`, `Skill`   | `GenericFailure`  | CLI-only, mapped for completeness |
@@ -935,6 +994,7 @@ main().catch(console.error);
 
 - **`apvm.rs`** — Main `Apvm` class exposed to JS. Wraps `apvm_core::Apvm` in `Arc` for safe concurrent access.
 - **`config.rs`** — `ApvmConfig` JS object mapped to `apvm_config::Config`.
+- **`container.rs`** — Builds in a container: an instance's defaults, where a call's build runs, and their JS types.
 - **`types.rs`** — All JS-compatible types: `JsBuildOutput`, `JsBuildEvent`, `JsBuildPhase`, etc.
 - **`progress.rs`** — Bridges `ProgressReporter` trait to a JS callback via `ThreadsafeFunction`.
 - **`abort.rs`** — Cancels a call when its `AbortSignal` aborts: adds the listener, and removes it before the promise settles.
@@ -972,6 +1032,6 @@ npm run build:debug
 npm test
 ```
 
-Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, time limits, cancelling (`abort.test.ts`), licenses (`license.test.ts`), the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR`, `APVM_INVENTORY` and `APVM_LICENSES` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
+Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, time limits, cancelling (`abort.test.ts`), licenses (`license.test.ts`), builds in a container (`container.test.ts`, with a fake engine: no test reaches a real one), the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR`, `APVM_INVENTORY` and `APVM_LICENSES` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
 
 For full TypeScript type definitions, see [`index.d.ts`](../../index.d.ts) in the repository root.

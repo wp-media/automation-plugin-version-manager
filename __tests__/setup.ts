@@ -31,12 +31,24 @@ process.env.APVM_LICENSES = join(licensesDir, 'licenses.json');
 // No test reaches a real Docker or Podman of this machine: both are told to use
 // a socket that does not exist, and Podman settings that do not exist, without
 // which it does nothing (before 4.0 it ignores CONTAINER_HOST). The same as
-// `Sandbox` in crates/cli/tests/common/mod.rs. See engines.test.ts.
+// `Sandbox` in crates/cli/tests/common/mod.rs. See barriers.test.ts.
 process.env.DOCKER_HOST = 'unix:///nonexistent/apvm-tests.sock';
 process.env.CONTAINER_HOST = 'unix:///nonexistent/apvm-tests.sock';
 process.env.CONTAINERS_CONF = '/nonexistent/apvm-tests.conf';
 delete process.env.DOCKER_CONTEXT;
 delete process.env.CONTAINER_CONNECTION;
+
+// No test uses the GitHub login of this machine's user. With a token in the
+// environment, a fake one, `Apvm.createWithTokenResolution()` never asks `gh`
+// for it; `Apvm.create()` reads neither. A test that takes the variables away
+// puts a stand-in for `gh` first on its PATH. If it forgets, `gh` is asked for
+// the login of a host that nobody has (it would find github.com's in the
+// system's key store, whatever its settings), and there are no settings. The
+// last two are as in `Sandbox`. See barriers.test.ts.
+process.env.GITHUB_TOKEN = 'ghp_FAKE_OF_THE_TESTS';
+process.env.GH_TOKEN = 'ghp_FAKE_OF_THE_TESTS';
+process.env.GH_HOST = 'apvm-tests.invalid';
+process.env.GH_CONFIG_DIR = '/nonexistent/apvm-tests-gh';
 
 // Keep the git of the tests out of the caller's repository.
 //

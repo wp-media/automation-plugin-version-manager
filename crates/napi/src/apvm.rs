@@ -28,6 +28,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, check_token_option, resolve_config};
+use crate::container::{BuildFromOptions, ContainerDefaults, ENGINE_OF_INSTANCE};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option, longer_hint};
 use crate::license::{self, Given, StoredLicense, Unquoted};
 use crate::progress::JsProgressReporter;
@@ -85,6 +86,8 @@ use crate::types::{
 pub struct Apvm {
     /// Inner APVM instance, wrapped in Arc for safe concurrent access.
     inner: Arc<apvm_core::Apvm>,
+    /// Where its builds run when a call does not say.
+    containers: ContainerDefaults,
 }
 
 #[napi]
@@ -106,12 +109,17 @@ impl Apvm {
     ///   - `cacheDir` — artifact cache base (defaults to `~/.apvm/cache`)
     ///   - `cacheEnabled` — whether the cache is active (defaults to `true`)
     ///   - `githubToken` — GitHub PAT for private repos
+    ///   - `container` — build in a container by default (defaults to `false`)
+    ///   - `containerEngine` — `'docker'` or `'podman'` (defaults to whichever
+    ///     can be used)
     ///
     /// # Throws
     ///
     /// - If `githubToken` cannot be sent: only spaces, or with a line break,
     ///   another control or a non-ASCII character (`code` `'InvalidArg'`; the
     ///   message never quotes it). An empty string means no token.
+    /// - If `containerEngine` is neither `'docker'` nor `'podman'` (`code`
+    ///   `'InvalidArg'`)
     /// - If the GitHub client cannot be initialized
     ///
     /// # TypeScript
@@ -138,6 +146,7 @@ impl Apvm {
         // Resolved now, on the calling thread: `APVM_CACHE_DIR` counts as it
         // is when `create()` is called (not when the promise runs), and the
         // environment is never read off the JS thread while JS may write it.
+        let containers = ContainerDefaults::of(config.as_ref());
         let rust_config = resolve_config(env, config);
         let call = teardown::begin_call(env)?;
         // Octocrab (HTTP client) requires a Tokio runtime during
@@ -145,6 +154,7 @@ impl Apvm {
         // token octocrab would panic on; the task of its own turns any other
         // panic of the HTTP client into a rejection.
         env.spawn_future(call.run(async move {
+            let containers = containers.map_err(invalid_config)?;
             check_token_option(&rust_config).map_err(core_error_to_napi)?;
             let inner = tokio::spawn(apvm_core::Apvm::new_async(rust_config))
                 .await
@@ -157,6 +167,7 @@ impl Apvm {
                 .map_err(core_error_to_napi)?;
             Ok(Self {
                 inner: Arc::new(inner),
+                containers,
             })
         }))
     }
@@ -181,11 +192,13 @@ impl Apvm {
     ///   - `cacheDir` — artifact cache base (defaults to `~/.apvm/cache`)
     ///   - `cacheEnabled` — whether the cache is active (defaults to `true`)
     ///   - `githubToken` — if set, skips resolution and uses this token
+    ///   - `container`, `containerEngine` — as in `create()`
     ///
     /// # Throws
     ///
     /// - If the token found cannot be sent, as in `create()`: the message
     ///   names its source; the next one is not tried
+    /// - If `containerEngine` is unknown, as in `create()`
     /// - If the GitHub client cannot be initialized
     ///
     /// # TypeScript
@@ -212,15 +225,18 @@ impl Apvm {
         ensure_single_copy(env)?;
         // `APVM_CACHE_DIR` is read now, as in `create()`. (Token resolution
         // still reads `GITHUB_TOKEN` / `GH_TOKEN` when the promise runs.)
+        let containers = ContainerDefaults::of(config.as_ref());
         let rust_config = resolve_config(env, config);
         let call = teardown::begin_call(env)?;
         env.spawn_future(call.run(async move {
+            let containers = containers.map_err(invalid_config)?;
             check_token_option(&rust_config).map_err(core_error_to_napi)?;
             let inner = apvm_core::Apvm::new_with_token_resolution(rust_config)
                 .await
                 .map_err(core_error_to_napi)?;
             Ok(Self {
                 inner: Arc::new(inner),
+                containers,
             })
         }))
     }
@@ -310,7 +326,8 @@ impl Apvm {
     /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
     /// `variants`, `version`, `noCache`, `allowBindConfirmations`,
     /// `approvedForkCommit`, `trustFork`, `repoPath`, `includeUncommitted`,
-    /// `fromRepo`, `license`, `buildTimeoutMs` and `buildStepTimeoutMs`.
+    /// `fromRepo`, `license`, `container`, `buildTimeoutMs` and
+    /// `buildStepTimeoutMs`.
     ///
     /// A fork PR not owned by the project repository's owner builds only
     /// when approved (its scripts run on this machine), as in `build()`:
@@ -350,7 +367,9 @@ impl Apvm {
     /// and `ForkApprovalStale` for an `approvedForkCommit` that is not its
     /// head, with `build()`'s properties and a message ending with how to
     /// approve, `PackageInvalid` for an artifact that is not the declared
-    /// plugin).
+    /// plugin; `ContainerUnavailable` and `ContainerFailed`, as from
+    /// `build()`: where that is known without an engine, before any site is
+    /// contacted).
     ///
     /// # TypeScript
     ///
@@ -380,6 +399,7 @@ impl Apvm {
         install_build(
             env,
             Arc::clone(&self.inner),
+            self.containers,
             [sites, targets, options, on_event, on_build],
         )
     }
@@ -487,6 +507,10 @@ impl Apvm {
     /// never gets it. It is read before anything else is used: another option
     /// that holds a stored key is refused by its name, never quoted.
     ///
+    /// With `container: true`, the build commands run in a throwaway container
+    /// with the lowest PHP the plugin supports, away from this machine's files
+    /// and keys, but not from the network (see `BuildOptions`' `container`).
+    ///
     /// # Throws
     ///
     /// (Rejects)
@@ -501,8 +525,9 @@ impl Apvm {
     ///   (the message never repeats the name: it may be a key), another
     ///   option beside it holds a stored key, the project takes none or the
     ///   license file is refused, `timeoutMs` or
-    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
-    ///   `signal` is not an `AbortSignal`
+    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000,
+    ///   `containerEngine` is given (it belongs to the instance), or `signal`
+    ///   is not an `AbortSignal`
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
     ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
     ///   `err.commit` (each `null` when unknown): retry with
@@ -531,6 +556,10 @@ impl Apvm {
     ///   makes the same artifacts counts for that one
     /// - `BuildCancelled` for a build whose `signal` aborted before the
     ///   promise settled
+    /// - `ContainerUnavailable` for a build in a container when there is no
+    ///   engine to run it, or apvm runs in a container itself, and
+    ///   `ContainerFailed` when it cannot be done or ends without a usable zip,
+    ///   with `err.reason` and `err.engine` (`JsContainerError`)
     /// - `GenericFailure` for git, build, or I/O errors, a license file that
     ///   cannot be read, or a `license` with `outputDir` in the cache
     ///   directory
@@ -599,7 +628,9 @@ impl Apvm {
     /// without a token, both fork approvals, a time limit out of range, a
     /// `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
     /// another repository are never cached, a `license`: the cache never
-    /// gets one), `BuildTimedOut` at a time limit,
+    /// gets one, a `containerEngine`: it belongs to the instance),
+    /// `BuildTimedOut` at a time limit, `ContainerUnavailable` and
+    /// `ContainerFailed` for a build in a container,
     /// `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
     /// build, or I/O errors, and for a fork PR not owned by the project
     /// repository's owner, whatever its approval options (such builds are
@@ -646,7 +677,9 @@ impl Apvm {
         let options = options.0;
         let apvm = Arc::clone(&self.inner);
         let signal = given(options.signal);
-        let work = warm_request(options).map(|request| run_warm(apvm, request, on_progress));
+        let containers = self.containers;
+        let work =
+            warm_request(options, containers).map(|request| run_warm(apvm, request, on_progress));
         spawn_until(env, signal, work)
     }
 
@@ -665,6 +698,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -679,7 +714,7 @@ impl Apvm {
     /// );
     /// ```
     #[napi(
-        ts_args_type = "project: string, prNumber: number, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void",
+        ts_args_type = "project: string, prNumber: number, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null",
         ts_return_type = "Promise<JsBuildOutput>"
     )]
     // The arguments mirror the published JS signature; napi adds `self`/`env`.
@@ -693,6 +728,7 @@ impl Apvm {
         version: Option<String>,
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
+        options: Option<BuildFromOptions>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         self.start_build(
             env,
@@ -711,6 +747,8 @@ impl Apvm {
                 license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -729,6 +767,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -738,7 +778,7 @@ impl Apvm {
     /// );
     /// ```
     #[napi(
-        ts_args_type = "project: string, branch: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void",
+        ts_args_type = "project: string, branch: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null",
         ts_return_type = "Promise<JsBuildOutput>"
     )]
     // The arguments mirror the published JS signature; napi adds `self`/`env`.
@@ -752,6 +792,7 @@ impl Apvm {
         version: Option<String>,
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
+        options: Option<BuildFromOptions>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         self.start_build(
             env,
@@ -770,6 +811,8 @@ impl Apvm {
                 license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -788,6 +831,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -797,7 +842,7 @@ impl Apvm {
     /// );
     /// ```
     #[napi(
-        ts_args_type = "project: string, tag: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void",
+        ts_args_type = "project: string, tag: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null",
         ts_return_type = "Promise<JsBuildOutput>"
     )]
     // The arguments mirror the published JS signature; napi adds `self`/`env`.
@@ -811,6 +856,7 @@ impl Apvm {
         version: Option<String>,
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
+        options: Option<BuildFromOptions>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         self.start_build(
             env,
@@ -829,6 +875,8 @@ impl Apvm {
                 license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -847,6 +895,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -856,7 +906,7 @@ impl Apvm {
     /// );
     /// ```
     #[napi(
-        ts_args_type = "project: string, commit: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void",
+        ts_args_type = "project: string, commit: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null",
         ts_return_type = "Promise<JsBuildOutput>"
     )]
     // The arguments mirror the published JS signature; napi adds `self`/`env`.
@@ -870,6 +920,7 @@ impl Apvm {
         version: Option<String>,
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
+        options: Option<BuildFromOptions>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         self.start_build(
             env,
@@ -888,6 +939,8 @@ impl Apvm {
                 license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -961,6 +1014,9 @@ impl Apvm {
                 license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                // A download is no build, whatever the instance's default
+                container: Some(Either::A(false)),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -1042,6 +1098,9 @@ impl Apvm {
                 license: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                // A download is no build, whatever the instance's default
+                container: Some(Either::A(false)),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -1074,7 +1133,7 @@ impl Apvm {
         let license = given(options.license.take()).map(|name| {
             StoredLicense::named(env, name, texts_beside_license(&options, &apvm.registry))
         });
-        let work = match (build_request(options), &license) {
+        let work = match (build_request(options, self.containers), &license) {
             (Err(refusal), None) => Err(refusal),
             // With a license, a refusal may quote its key: `run_build` rejects
             // with it once that is ruled out.
@@ -1095,14 +1154,18 @@ impl Apvm {
 /// # Arguments
 ///
 /// * `options` - The JS build options
+/// * `containers` - The instance's defaults, for a call without `container`
 ///
 /// # Errors
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
 /// relative `repoPath`, `includeUncommitted: true` without `repoPath`, an
 /// invalid `fromRepo`, `fromRepo` with `repoPath`, `fromRepo` with a
-/// `release:` `gitRef`, or a time limit out of range.
-fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, String> {
+/// `release:` `gitRef`, a `containerEngine`, or a time limit out of range.
+fn build_request(
+    options: BuildOptions<'_>,
+    containers: ContainerDefaults,
+) -> Result<apvm_core::BuildRequest, String> {
     let approval = fork_approval(
         given(options.approved_fork_commit),
         given(options.trust_fork),
@@ -1113,6 +1176,9 @@ fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, S
         given(options.from_repo),
         &options.git_ref,
     )?;
+    if given(options.container_engine).is_some() {
+        return Err(ENGINE_OF_INSTANCE.to_string());
+    }
     let limits = build_limits(options.timeout_ms, options.step_timeout_ms)?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
@@ -1122,7 +1188,8 @@ fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, S
             .fork_approval(approval)
             .local(local)
             .from_repo(from_repo)
-            .limits(limits),
+            .limits(limits)
+            .container(containers.request(given(options.container))),
     )
 }
 
@@ -1152,6 +1219,9 @@ fn texts_beside_license(options: &BuildOptions<'_>, registry: &ProjectRegistry) 
         license: _,
         timeout_ms: _,
         step_timeout_ms: _,
+        container: _,
+        // Refused, and never quoted
+        container_engine: _,
         signal: _,
     } = options;
     let nullable = |option: &'static str, value: &Option<Either<String, Null>>| {
@@ -1186,13 +1256,18 @@ fn texts_beside_license(options: &BuildOptions<'_>, registry: &ProjectRegistry) 
 /// # Arguments
 ///
 /// * `options` - The JS warm options
+/// * `containers` - The instance's defaults, for a call without `container`
 ///
 /// # Errors
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
 /// `fromRepo` (not `null`): such builds are never cached, a `license` (not
-/// `null`, and never quoted), or a time limit out of range.
-fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, String> {
+/// `null`, and never quoted), a `containerEngine`, or a time limit out of
+/// range.
+fn warm_request(
+    options: WarmOptions<'_>,
+    containers: ContainerDefaults,
+) -> Result<apvm_core::WarmRequest, String> {
     if given(options.from_repo).is_some() {
         return Err(FROM_REPO_WARM.to_string());
     }
@@ -1203,13 +1278,17 @@ fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, Stri
         given(options.approved_fork_commit),
         given(options.trust_fork),
     )?;
+    if given(options.container_engine).is_some() {
+        return Err(ENGINE_OF_INSTANCE.to_string());
+    }
     let limits = build_limits(options.timeout_ms, options.step_timeout_ms)?;
     Ok(
         apvm_core::WarmRequest::new(options.project, options.git_ref)
             .version(options.version)
             .variants(options.variants.unwrap_or_default())
             .fork_approval(approval)
-            .limits(limits),
+            .limits(limits)
+            .container(containers.request(given(options.container))),
     )
 }
 
@@ -1320,6 +1399,15 @@ fn retry_hint(err: &apvm_core::Error) -> Option<String> {
     })
 }
 
+/// The rejection of a factory whose config is refused.
+///
+/// # Arguments
+///
+/// * `message` - Why
+fn invalid_config(message: String) -> napi::Error {
+    napi::Error::new(napi::Status::InvalidArg, message)
+}
+
 /// The `release:` keyword the core resolves for `selector` (see the core's
 /// release-keyword list): pure, so the mapping is unit-tested.
 fn release_keyword(selector: &JsReleaseSelector) -> &'static str {
@@ -1333,7 +1421,19 @@ fn release_keyword(selector: &JsReleaseSelector) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use apvm_core::ContainerRequest;
+
     use super::*;
+
+    /// [`super::build_request`] of an instance without defaults.
+    fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, String> {
+        super::build_request(options, ContainerDefaults::default())
+    }
+
+    /// [`super::warm_request`] of an instance without defaults.
+    fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, String> {
+        super::warm_request(options, ContainerDefaults::default())
+    }
 
     /// Build options for `pr:7` with these fork approvals.
     fn build_options(commit: Option<&str>, trust: Option<bool>) -> BuildOptions<'static> {
@@ -1352,6 +1452,8 @@ mod tests {
             license: None,
             timeout_ms: None,
             step_timeout_ms: None,
+            container: None,
+            container_engine: None,
             signal: None,
         }
     }
@@ -1369,6 +1471,8 @@ mod tests {
             license: None,
             timeout_ms: None,
             step_timeout_ms: None,
+            container: None,
+            container_engine: None,
             signal: None,
         }
     }
@@ -1428,6 +1532,49 @@ mod tests {
         options.step_timeout_ms = Some(Either::A(f64::NAN));
         let err = warm_request(options).unwrap_err();
         assert!(err.starts_with("`stepTimeoutMs` must be"), "{err}");
+    }
+
+    #[test]
+    fn builds_and_warms_refuse_an_engine_of_their_own() {
+        let podman = || Some(Either::A("podman".to_string()));
+        let mut build = build_options(None, None);
+        let mut warm = warm_options(None, None);
+        (build.container_engine, warm.container_engine) = (podman(), podman());
+        assert_eq!(build_request(build).unwrap_err(), ENGINE_OF_INSTANCE);
+        assert_eq!(warm_request(warm).unwrap_err(), ENGINE_OF_INSTANCE);
+        let mut build = build_options(None, None);
+        build.container_engine = Some(Either::B(Null));
+        assert!(build_request(build).is_ok(), "null is absent");
+    }
+
+    #[test]
+    fn builds_and_warms_run_in_a_container_only_when_asked() {
+        let podman = ContainerDefaults::of(Some(&ApvmConfig {
+            container: Some(true),
+            container_engine: Some("podman".to_string()),
+            ..ApvmConfig::default()
+        }))
+        .unwrap();
+        let any = Some(ContainerRequest::new());
+        let its = Some(ContainerRequest::new().engine(Some(apvm_core::container::Kind::Podman)));
+        let plain = ContainerDefaults::default();
+        for (defaults, asked, expected) in [
+            (plain, None, None),
+            (plain, Some(Either::B(Null)), None),
+            (plain, Some(Either::A(false)), None),
+            (plain, Some(Either::A(true)), any),
+            (podman, Some(Either::A(false)), None),
+            (podman, Some(Either::A(true)), its),
+        ] {
+            let mut options = build_options(None, None);
+            options.container = asked;
+            let build = super::build_request(options, defaults).unwrap();
+            assert_eq!(build.container, expected, "{defaults:?}");
+            let mut options = warm_options(None, None);
+            options.container = asked;
+            let warm = super::warm_request(options, defaults).unwrap();
+            assert_eq!(warm.container, expected, "{defaults:?}");
+        }
     }
 
     #[test]
