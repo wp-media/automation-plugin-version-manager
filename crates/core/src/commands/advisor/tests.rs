@@ -4,7 +4,6 @@ use super::*;
 use crate::build::plugins::{BuildArtifact, Builder};
 use crate::build::{BuildContext, BuildStep};
 use crate::error::Result;
-use crate::process::test_support::runtime;
 use crate::projects::ProjectRegistry;
 
 /// A builder without a container build. All that apvm knows have one.
@@ -34,6 +33,15 @@ fn plain() -> Project {
         has_releases: false,
         builder: Box::new(Plain),
     }
+}
+
+/// A single-threaded runtime. Not the one of `process::test_support`, which is
+/// for Unix only: most tests here run on Windows too.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
 }
 
 /// What `advisor` finds.

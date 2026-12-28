@@ -3155,7 +3155,9 @@ mod tests {
     use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
     use crate::build::progress::{BuildStep, NullReporter};
     // Moved out of the parent with the checkout code (`commands::checkout`).
-    use crate::git::{BuildWorkspace, Repository};
+    use crate::git::BuildWorkspace;
+    #[cfg(unix)]
+    use crate::git::Repository;
     use crate::projects::Project;
     use std::path::PathBuf;
     use tempfile::TempDir;
