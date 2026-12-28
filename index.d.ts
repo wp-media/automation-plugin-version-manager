@@ -71,12 +71,17 @@ export declare class Apvm {
    *   - `cacheDir` — artifact cache base (defaults to `~/.apvm/cache`)
    *   - `cacheEnabled` — whether the cache is active (defaults to `true`)
    *   - `githubToken` — GitHub PAT for private repos
+   *   - `container` — build in a container by default (defaults to `false`)
+   *   - `containerEngine` — `'docker'` or `'podman'` (defaults to whichever
+   *     can be used)
    *
    * # Throws
    *
    * - If `githubToken` cannot be sent: only spaces, or with a line break,
    *   another control or a non-ASCII character (`code` `'InvalidArg'`; the
    *   message never quotes it). An empty string means no token.
+   * - If `containerEngine` is neither `'docker'` nor `'podman'` (`code`
+   *   `'InvalidArg'`)
    * - If the GitHub client cannot be initialized
    *
    * # TypeScript
@@ -114,11 +119,13 @@ export declare class Apvm {
    *   - `cacheDir` — artifact cache base (defaults to `~/.apvm/cache`)
    *   - `cacheEnabled` — whether the cache is active (defaults to `true`)
    *   - `githubToken` — if set, skips resolution and uses this token
+   *   - `container`, `containerEngine` — as in `create()`
    *
    * # Throws
    *
    * - If the token found cannot be sent, as in `create()`: the message
    *   names its source; the next one is not tried
+   * - If `containerEngine` is unknown, as in `create()`
    * - If the GitHub client cannot be initialized
    *
    * # TypeScript
@@ -210,7 +217,8 @@ export declare class Apvm {
    * `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
    * `variants`, `version`, `noCache`, `allowBindConfirmations`,
    * `approvedForkCommit`, `trustFork`, `repoPath`, `includeUncommitted`,
-   * `fromRepo`, `license`, `buildTimeoutMs` and `buildStepTimeoutMs`.
+   * `fromRepo`, `license`, `container`, `buildTimeoutMs` and
+   * `buildStepTimeoutMs`.
    *
    * A fork PR not owned by the project repository's owner builds only
    * when approved (its scripts run on this machine), as in `build()`:
@@ -250,7 +258,9 @@ export declare class Apvm {
    * and `ForkApprovalStale` for an `approvedForkCommit` that is not its
    * head, with `build()`'s properties and a message ending with how to
    * approve, `PackageInvalid` for an artifact that is not the declared
-   * plugin).
+   * plugin; `ContainerUnavailable` and `ContainerFailed`, as from
+   * `build()`: where that is known without an engine, before any site is
+   * contacted).
    *
    * # TypeScript
    *
@@ -349,6 +359,10 @@ export declare class Apvm {
    * never gets it. It is read before anything else is used: another option
    * that holds a stored key is refused by its name, never quoted.
    *
+   * With `container: true`, the build commands run in a throwaway container
+   * with the lowest PHP the plugin supports, away from this machine's files
+   * and keys, but not from the network (see `BuildOptions`' `container`).
+   *
    * # Throws
    *
    * (Rejects)
@@ -363,8 +377,9 @@ export declare class Apvm {
    *   (the message never repeats the name: it may be a key), another
    *   option beside it holds a stored key, the project takes none or the
    *   license file is refused, `timeoutMs` or
-   *   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
-   *   `signal` is not an `AbortSignal`
+   *   `stepTimeoutMs` is not a whole number from 1 to 86400000,
+   *   `containerEngine` is given (it belongs to the instance), or `signal`
+   *   is not an `AbortSignal`
    * - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
    *   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
    *   `err.commit` (each `null` when unknown): retry with
@@ -393,6 +408,10 @@ export declare class Apvm {
    *   makes the same artifacts counts for that one
    * - `BuildCancelled` for a build whose `signal` aborted before the
    *   promise settled
+   * - `ContainerUnavailable` for a build in a container when there is no
+   *   engine to run it, or apvm runs in a container itself, and
+   *   `ContainerFailed` when it cannot be done or ends without a usable zip,
+   *   with `err.reason` and `err.engine` (`JsContainerError`)
    * - `GenericFailure` for git, build, or I/O errors, a license file that
    *   cannot be read, or a `license` with `outputDir` in the cache
    *   directory
@@ -451,7 +470,9 @@ export declare class Apvm {
    * without a token, both fork approvals, a time limit out of range, a
    * `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
    * another repository are never cached, a `license`: the cache never
-   * gets one), `BuildTimedOut` at a time limit,
+   * gets one, a `containerEngine`: it belongs to the instance),
+   * `BuildTimedOut` at a time limit, `ContainerUnavailable` and
+   * `ContainerFailed` for a build in a container,
    * `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
    * build, or I/O errors, and for a fork PR not owned by the project
    * repository's owner, whatever its approval options (such builds are
@@ -503,6 +524,8 @@ export declare class Apvm {
    * * `version` - Optional version (BackWPup defaults to `9.99.99`)
    * * `variants` - Optional variant filter
    * * `on_progress` - Optional progress callback
+   * * `options` - Optional: whether to build in a container. Anything but a
+   *   plain object, and any other key, throws `InvalidArg`
    *
    * # TypeScript
    *
@@ -517,7 +540,7 @@ export declare class Apvm {
    * );
    * ```
    */
-  buildFromPr(project: string, prNumber: number, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void): Promise<JsBuildOutput>
+  buildFromPr(project: string, prNumber: number, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null): Promise<JsBuildOutput>
   /**
    * Build a project from a branch name.
    *
@@ -531,6 +554,8 @@ export declare class Apvm {
    * * `version` - Optional version (BackWPup defaults to `9.99.99`)
    * * `variants` - Optional variant filter
    * * `on_progress` - Optional progress callback
+   * * `options` - Optional: whether to build in a container. Anything but a
+   *   plain object, and any other key, throws `InvalidArg`
    *
    * # TypeScript
    *
@@ -540,7 +565,7 @@ export declare class Apvm {
    * );
    * ```
    */
-  buildFromBranch(project: string, branch: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void): Promise<JsBuildOutput>
+  buildFromBranch(project: string, branch: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null): Promise<JsBuildOutput>
   /**
    * Build a project from a tag.
    *
@@ -554,6 +579,8 @@ export declare class Apvm {
    * * `version` - Optional version (BackWPup defaults to `9.99.99`)
    * * `variants` - Optional variant filter
    * * `on_progress` - Optional progress callback
+   * * `options` - Optional: whether to build in a container. Anything but a
+   *   plain object, and any other key, throws `InvalidArg`
    *
    * # TypeScript
    *
@@ -563,7 +590,7 @@ export declare class Apvm {
    * );
    * ```
    */
-  buildFromTag(project: string, tag: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void): Promise<JsBuildOutput>
+  buildFromTag(project: string, tag: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null): Promise<JsBuildOutput>
   /**
    * Build a project from a specific commit SHA.
    *
@@ -577,6 +604,8 @@ export declare class Apvm {
    * * `version` - Optional version (BackWPup defaults to `9.99.99`)
    * * `variants` - Optional variant filter
    * * `on_progress` - Optional progress callback
+   * * `options` - Optional: whether to build in a container. Anything but a
+   *   plain object, and any other key, throws `InvalidArg`
    *
    * # TypeScript
    *
@@ -586,7 +615,7 @@ export declare class Apvm {
    * );
    * ```
    */
-  buildFromCommit(project: string, commit: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void): Promise<JsBuildOutput>
+  buildFromCommit(project: string, commit: string, outputDir: string, version?: string, variants?: string[], onProgress?: (err: Error | null, event: JsBuildEvent) => void, options?: BuildFromOptions | null): Promise<JsBuildOutput>
   /**
    * Download pre-built assets from a specific GitHub Release.
    *
@@ -1266,6 +1295,8 @@ export declare class SiteManager {
  *   cacheDir: '/var/lib/apvm/cache',
  *   cacheEnabled: true,
  *   githubToken: 'ghp_xxxxxxxxxxxx',
+ *   container: true,
+ *   containerEngine: 'podman',
  * };
  * ```
  */
@@ -1302,6 +1333,50 @@ export interface ApvmConfig {
    * string means no token.
    */
   githubToken?: string
+  /**
+   * Whether this instance's builds run in a throwaway container (Docker or
+   * Podman) unless a call says otherwise with its own `container`. Defaults
+   * to `false`. What it protects and when to use it: `BuildOptions`'
+   * `container`.
+   *
+   * Without a usable engine a build rejects with `ContainerUnavailable`; it
+   * never runs on the system instead. Only where apvm runs in a container
+   * itself does this default build there, in that container
+   * (`output.container` is `null`). apvm's own config file
+   * (`apvm config set container`) is never read here.
+   */
+  container?: boolean
+  /**
+   * The only engine that container builds use. Omitted: the first that can
+   * be used, Docker before Podman. Another name rejects with `InvalidArg`.
+   */
+  containerEngine?: 'docker' | 'podman'
+}
+
+/**
+ * The options that `buildFromPr()`, `buildFromBranch()`, `buildFromTag()` and
+ * `buildFromCommit()` take after their positional arguments. `build()` has
+ * them all.
+ *
+ * Anything but a plain object, and any other key, throws `InvalidArg`: a
+ * build must not run on this system because `container` was misspelled.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await apvm.buildFromBranch(
+ *   'wp-rocket', 'develop', '/tmp/output',
+ *   undefined, undefined, undefined,
+ *   { container: true },
+ * );
+ * ```
+ */
+export interface BuildFromOptions {
+  /**
+   * Run the build commands in a throwaway container, as `BuildOptions`'
+   * `container`. `null` is absent.
+   */
+  container?: boolean | null
 }
 
 /**
@@ -1319,7 +1394,8 @@ export interface ApvmConfig {
  * The build commands run with the PHP of this system. Built with a newer one
  * than the lowest the plugin supports, the zip may fail on sites with an older
  * PHP, unless the plugin's `composer.json` pins that lowest one
- * (`config.platform.php`). Nothing here tells so (the CLI does).
+ * (`config.platform.php`). Nothing here tells so (the CLI does). A build in a
+ * container (`container`) runs with the lowest one.
  *
  * # TypeScript
  *
@@ -1515,6 +1591,46 @@ export interface BuildOptions {
    */
   stepTimeoutMs?: number | null
   /**
+   * Run the build commands in a throwaway container (Docker or Podman)
+   * instead of on this system: `true`, or `false` to build on this system
+   * whatever the instance's default (`ApvmConfig`'s `container`). `null` is
+   * absent: that default.
+   *
+   * Use it for code of others, when this system's PHP is not the lowest the
+   * plugin supports, and on Windows, where `imagify` is built no other way
+   * and the others are packaged in a way of their own.
+   *
+   * - **What it protects:** the scripts cannot read this machine's files,
+   *   environment and keys, nor apvm's token, licenses and cache. Nothing of
+   *   this machine is mounted, and only the sources of the built commit go
+   *   in.
+   * - **What it does not:** they reach the internet, your network and
+   *   services on this machine, and can send the sources away. The zip holds
+   *   what they made. So code of others still needs `approvedForkCommit` or
+   *   `trustFork`.
+   * - **PHP:** always the lowest the plugin supports, from its main file at
+   *   the built commit (`output.container.php`).
+   * - **Disk:** the first build makes an image: about 90 MB to download, 370
+   *   MB while it is made, 210 MB kept (`container_image` event, with the
+   *   numbers). `apvm container clean` (CLI) removes it. Memory: 4 GiB at
+   *   most.
+   *
+   * Cached apart from builds on this system; a cached one needs no engine.
+   * For a release that is downloaded it changes nothing. Rejects with
+   * `ContainerUnavailable` without a usable engine or where apvm runs in a
+   * container itself, with `ContainerFailed` for `backwpup` (no container
+   * build yet) and what else can go wrong (`JsContainerError`): it never
+   * builds on this system instead.
+   */
+  container?: boolean | null
+  /**
+   * Not an option of a build: the engine is the instance's (`ApvmConfig`'s
+   * `containerEngine`). Any value but `null` rejects with `InvalidArg`,
+   * instead of using another engine. Typed `never`, so TypeScript refuses
+   * every value.
+   */
+  containerEngine?: never
+  /**
    * Any `AbortSignal`: cancels the build when it aborts. The build's
    * processes are killed, its temporary workspace is removed, and the promise rejects with
    * `BuildCancelled`. An abort before the promise settles always does,
@@ -1633,6 +1749,7 @@ export interface JsActivateOptions {
  * | `step_completed`   | `step`                                        |
  * | `command_output`   | `stream`, `line`                              |
  * | `warning`          | `message`                                     |
+ * | `container_image`  | `image`                                       |
  * | `build_succeeded`  | `artifacts` (list of file paths)              |
  * | `build_failed`     | `reason`                                      |
  *
@@ -1674,7 +1791,8 @@ export interface JsBuildEvent {
    *
    * One of: `"reference_resolved"`, `"phase_started"`, `"phase_completed"`,
    * `"step_started"`, `"step_completed"`, `"command_output"`, `"warning"`,
-   * `"build_succeeded"`, `"build_failed"`.
+   * `"container_image"`, `"build_succeeded"`, `"build_failed"`. A later
+   * version may add more: ignore one you do not know.
    */
   type: string
   /** Build phase (present for `phase_started` and `phase_completed` events). */
@@ -1701,6 +1819,13 @@ export interface JsBuildEvent {
    * clone/download.
    */
   resolvedRef?: JsResolvedRef
+  /**
+   * What making the image of a container build costs (present for
+   * `container_image` events): sent before the first byte is downloaded,
+   * and only when something is missing. Then a step makes it. Nothing asks:
+   * abort the call's `signal` to stop it.
+   */
+  image?: JsImageCost
 }
 
 /**
@@ -1779,6 +1904,13 @@ export interface JsBuildOutput {
    * then holds that license's key: do not share it. `null` without one.
    */
   license: string | null
+  /**
+   * Set when the artifacts were built in a container (`container`): what is
+   * known of it. `null` for a build on this system, a release that was
+   * downloaded, and an instance's default where apvm runs in a container
+   * itself.
+   */
+  container: JsContainerOrigin | null
 }
 
 /**
@@ -2018,6 +2150,82 @@ export interface JsCommandEvent {
   elapsedMs: number
 }
 
+/**
+ * The `Error` a call rejects with when its build cannot run in a container,
+ * or does not end well there. A build command that fails is none: it rejects
+ * with `GenericFailure`, as in a build on the system.
+ *
+ * `message` says what to do, where that is known.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * try {
+ *   await apvm.build({ project: 'wp-rocket', gitRef: 'pr:456', outputDir: '/tmp/output', container: true });
+ * } catch (err) {
+ *   if (err.code !== 'ContainerUnavailable') throw err;
+ *   const { reason, engine } = err as JsContainerError;
+ *   console.error(`No container (${reason}, ${engine ?? 'no engine'}): ${err.message}`);
+ * }
+ * ```
+ */
+export interface JsContainerError {
+  /**
+   * `ContainerUnavailable`: there is no engine to build with here.
+   * `ContainerFailed`: anything else.
+   */
+  code: 'ContainerUnavailable' | 'ContainerFailed'
+  /**
+   * What went wrong. A later version may add reasons: treat one you do not
+   * know by its `code`.
+   *
+   * With `ContainerUnavailable`:
+   * - `insideContainer`: apvm runs in a container itself
+   * - `noEngine`: neither Docker nor Podman is installed, or not the chosen one
+   * - `notRunning`: it is installed, but fails or does not answer
+   * - `noPermission`: this user may not use Docker
+   * - `notDocker`: `docker` works with another engine than Docker
+   * - `tooOld`: a Podman before 4.0
+   *
+   * With `ContainerFailed`:
+   * - `image`: the image could not be made (download limit, network, …)
+   * - `start`: the container did not start
+   * - `hostMounts`: the engine's own settings give every container something
+   *   of this machine, and the code is not trusted, approved or not
+   * - `diskFull`: the engine's disk is too full
+   * - `died`: the container ended, or a step in it was killed
+   * - `phpUnknown`: the plugin needs a newer PHP than this version has
+   * - `badResult`: the build left no usable zip
+   * - `notSupported`: the plugin has no container build
+   */
+  reason: 'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld' | 'image' | 'start' | 'hostMounts' | 'diskFull' | 'died' | 'phpUnknown' | 'badResult' | 'notSupported'
+  /** The engine it is about; `null` when none was asked yet. */
+  engine: 'docker' | 'podman' | null
+}
+
+/**
+ * The container that a build's artifacts were made in (`JsBuildOutput`'s
+ * `container`).
+ *
+ * The cache only knows that there was one: both are `null` when every
+ * artifact came from it. Else they are about the artifacts whose `origin` is
+ * `"built"`.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * if (output.container) {
+ *   console.log(`Built in a container, PHP ${output.container.php ?? 'not recorded'}`);
+ * }
+ * ```
+ */
+export interface JsContainerOrigin {
+  /** The PHP in it, such as `"7.4"`: the lowest the plugin supports. */
+  php: string | null
+  /** The engine that ran it. */
+  engine: 'docker' | 'podman' | null
+}
+
 /** `deactivate()`'s options. */
 export interface JsDeactivateOptions {
   /**
@@ -2187,6 +2395,21 @@ export declare enum JsIfInstalled {
 }
 
 /**
+ * What it costs to make the image of a container build, in **bytes**: about,
+ * and rather too much than too little. Only what is missing is counted.
+ */
+export interface JsImageCost {
+  /** The engine that makes and keeps it. */
+  engine: 'docker' | 'podman'
+  /** What is downloaded. */
+  download: number
+  /** The most disk it takes while it is made, with what is kept. */
+  peak: number
+  /** What the engine keeps on its disk, for later builds. */
+  kept: number
+}
+
+/**
  * `apvm.installBuild()`'s options: what to build, then `install()`'s
  * options but `zips`.
  *
@@ -2286,6 +2509,17 @@ export interface JsInstallBuildOptions {
    * install there a day later.
    */
   license?: string | null
+  /**
+   * Run the build commands in a throwaway container instead of on this
+   * system, as `build()`'s `container`: what it protects, what it does not
+   * and what it costs is said there. Only the build runs in it: the
+   * connections to the sites do not. A build that cannot run in one at all
+   * (apvm runs in a container itself, `backwpup`) rejects before any site
+   * is contacted, also with `dryRun`; the engine is looked for when the
+   * build starts, after the plan, and no site has changed when that rejects.
+   * `null` is absent: the instance's default.
+   */
+  container?: boolean | null
   /**
    * The longest time for the whole build, in **milliseconds**, as
    * `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);
@@ -4041,6 +4275,17 @@ export interface WarmOptions {
    * one more step. `null` is the default.
    */
   stepTimeoutMs?: number | null
+  /**
+   * Warm with a build in a container, as `BuildOptions`' `container`. Only
+   * builds with the same choice are served from it. `null` is absent.
+   */
+  container?: boolean | null
+  /**
+   * Not an option of a warm: the engine is the instance's (`ApvmConfig`'s
+   * `containerEngine`). Any value but `null` rejects with `InvalidArg`,
+   * instead of using another engine. Typed `never`, as `fromRepo`.
+   */
+  containerEngine?: never
   /**
    * Any `AbortSignal`: cancels the warm when it aborts, as `BuildOptions`'. A cache write
    * under way ends on its own: what it stored is complete, or absent.
