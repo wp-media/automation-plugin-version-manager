@@ -170,15 +170,18 @@ fn a_container_starts_with_exactly_these_options() {
 fn what_is_left_over_is_removed_first() {
     test(|| async {
         let setup = Setup::docker("");
-        let ps = "cat <<'E'\nEmulating Docker\n0a1b2c3d4e5f exited 2 minutes ago\n\n\
-                  aaaaaaaaaaaa running 2 days ago\nff00ff00ff00 created 3 hours ago\nE";
+        let ps = "cat <<'E'\nEmulating Docker\n\
+                  0a1b2c3d4e5f apvm-build-1-01234567 exited 2 minutes ago\n\n\
+                  aaaaaaaaaaaa apvm-build-2-01234567 running 2 days ago\n\
+                  bbbbbbbbbbbb my-debugging exited 2 days ago\n\
+                  ff00ff00ff00 apvm-image-3-01234567 created 3 hours ago\nE";
         setup.fake.answer("ps", ps);
         // That it fails is no matter
         setup.fake.answer("rm", "exit 1");
         let _container = setup.container().await;
         let calls: Vec<String> = setup.fake.calls().iter().map(|c| c.join(" ")).collect();
         let ps = "ps -a --filter label=dev.apvm.container=1 \
-                  --format {{.ID}} {{.State}} {{.RunningFor}}";
+                  --format {{.ID}} {{.Names}} {{.State}} {{.RunningFor}}";
         assert_eq!(calls[0], ps);
         assert_eq!(calls[1], "rm -f -v 0a1b2c3d4e5f ff00ff00ff00");
         assert!(calls[2].starts_with("volume "), "{calls:?}");
@@ -190,19 +193,21 @@ fn what_is_left_over_is_removed_first() {
 fn volumes_that_lost_their_container_are_removed_first() {
     test(|| async {
         let setup = Setup::docker("");
-        let volumes = format!("echo 0a1b 5; echo ff00 {}; echo cc33 77", volumes::now());
+        let [old, new, older] = ["0a1b", "ff00", "cc33"].map(|digits| digits.repeat(16));
+        let now = volumes::now();
+        let volumes = format!("echo {old} 77; echo {new} {now}; echo {older} 5; echo mine 5");
         setup.fake.answer("volume.1", &volumes);
         let _container = setup.container().await;
         let calls: Vec<String> = setup.fake.calls().iter().map(|c| c.join(" ")).collect();
         let ls = "volume ls --filter dangling=true --filter label=dev.apvm.volume \
                   --format {{.Name}} {{.Label \"dev.apvm.volume\"}}";
         assert_eq!(calls[1], ls);
-        assert_eq!(calls[2], "volume rm 0a1b cc33");
+        assert_eq!(calls[2], format!("volume rm {old} {older}"));
         assert!(calls[3].starts_with("run "), "{calls:?}");
     });
     test(|| async {
         let setup = Setup::docker("");
-        setup.fake.answer("volume", "echo 0a1b 5; exit 1");
+        setup.fake.answer("volume", "printf '%064d 5\n' 1; exit 1");
         let _container = setup.container().await;
         assert_eq!(setup.fake.calls().len(), 3, "ps, volume ls, run");
     });
@@ -283,33 +288,43 @@ fn a_podman_that_does_not_tell_its_mounts_starts_no_build() {
 
 #[test]
 fn left_over_is_what_ended_or_never_started_for_an_hour() {
-    for (state, left) in [
-        ("exited Less than a second ago", true),
-        ("dead 3 seconds ago", true),
-        ("stopped 3 seconds ago", true),
-        ("created About a minute ago", false),
-        ("created 59 minutes ago", false),
-        ("created About an hour ago", true),
-        ("initialized 2 days ago", true),
-        ("created 5 weeks ago", true),
-        ("created", false),
-        ("running 2 years ago", false),
-        ("paused 2 months ago", false),
-        ("removing 2 hours ago", false),
-        ("", false),
+    use State::{LeftOver, Running, Starting};
+    let name = "apvm-build-7-0a1b2c3d";
+    for (told, state) in [
+        ("exited Less than a second ago", LeftOver),
+        ("dead 3 seconds ago", LeftOver),
+        ("stopped 3 seconds ago", LeftOver),
+        ("created About a minute ago", Starting),
+        ("created 59 minutes ago", Starting),
+        ("created About an hour ago", LeftOver),
+        ("initialized 2 days ago", LeftOver),
+        ("created 5 weeks ago", LeftOver),
+        ("created", Starting),
+        ("running 2 years ago", Running),
+        ("paused 2 months ago", Running),
+        ("removing 2 hours ago", Running),
     ] {
         let id = "0a1b2c3d4e5f";
-        let found = is_left_over(&format!("{id} {state}"));
-        assert_eq!(found.as_deref(), left.then_some(id), "{state}");
+        let listed = Listed::of(&format!("{id} {name} {told}"));
+        let (id, name) = (id.to_string(), name.to_string());
+        assert_eq!(listed, Some(Listed { id, name, state }), "{told}");
     }
     for id in ["--all", "deadbeef", "0a1b2c3d4e5g", "Emulating"] {
-        assert_eq!(is_left_over(&format!("{id} exited 1 day ago")), None);
+        assert_eq!(Listed::of(&format!("{id} {name} exited 1 day ago")), None);
+    }
+    for name in ["my-debugging", "", "apvm-build-7-0a1b2c3d,other/link"] {
+        let line = format!("0a1b2c3d4e5f {name} exited 1 day ago");
+        assert_eq!(Listed::of(&line), None, "{name}");
     }
 }
 
 #[test]
 fn nothing_is_removed_when_the_engine_does_not_know() {
-    for ps in ["", "echo 0a1b2c3d4e5f exited; exit 1", "echo unknown"] {
+    for ps in [
+        "",
+        "echo 0a1b2c3d4e5f apvm-build-1-01234567 exited; exit 1",
+        "echo unknown",
+    ] {
         test(move || async move {
             let setup = Setup::docker("");
             setup.fake.answer("ps", ps);

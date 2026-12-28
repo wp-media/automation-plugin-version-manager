@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use apvm_core::container::Kind;
+use apvm_core::container::upkeep::Stored;
 use apvm_core::engine_with_images;
 use apvm_core::error::{Error, Result};
 
@@ -219,8 +219,8 @@ struct Plan {
     bin_dir: PathBuf,
     /// The global skill copies found.
     skills: Vec<GlobalSkill>,
-    /// The engine that has images of apvm's, which stay ([`images_note`]).
-    images_in: Option<Kind>,
+    /// apvm's images in Docker or Podman, which stay ([`images_note`]).
+    images: Option<Stored>,
 }
 
 /// What there is to remove, and what stays. Changes nothing.
@@ -237,16 +237,27 @@ async fn plan() -> Result<Plan> {
         exe_path,
         bin_dir,
         skills,
-        images_in: timeout(ENGINE_PATIENCE, engine_with_images(None))
+        images: timeout(ENGINE_PATIENCE, engine_with_images(None))
             .await
             .unwrap_or_default(),
     })
 }
 
-/// What is said of apvm's images in `engine`: only this apvm removes them, and
-/// it is about to go.
-fn images_note(engine: Kind) -> String {
-    format!("Build images stay in {engine}: remove them first with 'apvm container clean'")
+/// What is said of apvm's images: how to remove them while apvm is there, and
+/// without it, as with `--yes` nobody can do the first any more. The engine's
+/// command names each image, so it removes no other, and refuses one that a
+/// container uses.
+///
+/// # Arguments
+///
+/// * `stored` - The images. Their names are safe in a shell
+fn images_note(stored: &Stored) -> String {
+    let Stored { engine, images } = stored;
+    let names = images.join(" ");
+    format!(
+        "Build images stay in {engine}: remove them before with 'apvm container clean', \
+         or afterwards with '{engine} image rm {names}'"
+    )
 }
 
 /// Print `plan`: what will be removed and what will be kept.
@@ -261,9 +272,9 @@ fn show_plan(plan: &Plan) {
     for line in plan_lines(&plan.exe_path, &plan.skills, colors_enabled(Stream::Stderr)) {
         print_line(&line);
     }
-    if let Some(engine) = plan.images_in {
+    if let Some(stored) = &plan.images {
         print_line("");
-        info(&images_note(engine));
+        info(&images_note(stored));
     }
 }
 

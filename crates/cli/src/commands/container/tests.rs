@@ -23,8 +23,8 @@ fn cleaned(kept: Vec<Kept>) -> Cleaned {
     Cleaned {
         engine: used(Kind::Docker, None),
         images: Vec::new(),
-        containers: 0,
-        volumes: 0,
+        containers: Vec::new(),
+        volumes: Vec::new(),
         kept,
     }
 }
@@ -166,9 +166,20 @@ fn an_image_whose_time_is_not_known_has_a_row_too() {
         bytes: 1024,
         created: None,
         current: false,
+        shared: false,
     };
     assert_eq!(
-        image_rows(&[image]),
+        image_rows(std::slice::from_ref(&image)),
         "    sha256:0f  1.0 KiB  -  left over, without a name\n"
     );
+    let shared = Image {
+        shared: true,
+        ..image.clone()
+    };
+    let images = [image, shared];
+    assert!(image_rows(&images).ends_with(
+        "left over, without a name; an image of yours has it too: removing it frees nothing\n"
+    ));
+    assert_eq!((size(&images), freed(&images)), (2048, 1024));
+    assert_eq!(freed_text(&images), "1.0 KiB freed");
 }

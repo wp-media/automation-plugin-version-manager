@@ -602,22 +602,27 @@ apvm container clean              # remove apvm's images, leftover containers an
 **Engine:** Docker; Podman if Docker is not installed or does not answer. One engine is
 looked at, the output names it, and the other one if that is installed too. `status` makes
 nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit 1).
+For a remote engine both print its address, without the user: `clean` removes there, without asking.
 An engine that hangs is given up (10 s to answer at all). Inside a container no engine is asked.
 
-**`clean` removes** every image of apvm's (label `dev.apvm.image`, name
-`localhost/apvm-build:…`), also those of other apvm versions, their downloads left by an
-interrupted making, containers of apvm's that ended, and volumes that lost their container
-over an hour ago (Docker, restarted in the middle of a build). An image's size does not count the
-base it stands on. The next build in a container makes its image again.
+**`clean` removes,** and names, every image of apvm's (label `dev.apvm.image`, name
+`localhost/apvm-build:<hash>-…`), also those of other apvm versions, their downloads left by an
+interrupted making, containers of apvm's that ended (label `dev.apvm.container`, name
+`apvm-build-…` or `apvm-image-…`), and volumes that lost their container over an hour ago (Docker,
+restarted in the middle of a build). An image's size does not count the base it stands on. One that
+an image of yours has too (your own tag, or built on it) frees nothing, and the output says so.
+The next build in a container makes its image again.
 
 **It leaves,** and says why: containers of a running apvm, an image that any container uses
 (the user's own too) with its base, and what an apvm may just be making (images without a
-name, or a base alone, younger than 10 minutes). Images, containers, volumes and build cache
-of the user are never touched: a pinned image (`alpine`, `php`) with a tag is the user's,
-and an image built `FROM` one of apvm's stays as long as it has a name. A build that starts in
-the same moment may fail for its missing image: run it again.
+name, or a base alone, younger than 10 minutes). Your own containers, volumes, build cache and
+images stay, also what you made of apvm's with `docker commit`. Two kinds of images cannot be told
+from apvm's, and go unless a container uses them: **one without a name built `FROM` apvm's, and a
+pinned `alpine` or `php` pulled by its digest and never tagged.** A tag keeps both. A build that
+starts in the same moment may fail for its missing image: run it again.
 
-`apvm uninstall` tells when such images stay (it asks for 5 s at most).
+`apvm uninstall` tells when such images stay (it asks for 5 s at most), with the engine's
+`image rm` command that removes exactly those when apvm is gone.
 
 ## License Command
 

@@ -70,6 +70,20 @@ pub struct Image {
     pub created: Option<String>,
     /// Whether this apvm uses it, and not another version.
     pub current: bool,
+    /// Whether an image of the user's has all of it too: a tag of their own,
+    /// or one built on it. Then removing it frees nothing.
+    pub shared: bool,
+}
+
+/// apvm's images in an engine, by name: what
+/// [`engine_with_images`](super::engine_with_images) found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// The engine.
+    pub engine: Kind,
+    /// Their names, a base after those on it: the order in which the engine's
+    /// `image rm` can remove them.
+    pub images: Vec<String>,
 }
 
 /// What [`clean`](super::clean) did, or would do.
@@ -79,10 +93,10 @@ pub struct Cleaned {
     pub engine: Used,
     /// The images that went.
     pub images: Vec<Image>,
-    /// How many containers went.
-    pub containers: usize,
-    /// How many volumes went that had lost their container.
-    pub volumes: usize,
+    /// The names of the containers that went.
+    pub containers: Vec<String>,
+    /// The names of the volumes that went, as they had lost their container.
+    pub volumes: Vec<String>,
     /// What stays of apvm's, and why.
     pub kept: Vec<Kept>,
 }

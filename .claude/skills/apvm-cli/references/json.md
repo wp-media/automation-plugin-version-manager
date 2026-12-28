@@ -280,22 +280,26 @@ container, container status
                images: [Image], leftover_containers, leftover_volumes, bytes}}
 container clean
   {container: {dry_run: bool, engine, context, address, other_engine,
-               images_removed: [Image], containers_removed, volumes_removed, bytes_removed,
+               images_removed: [Image], containers_removed: [name], volumes_removed: [name],
+               bytes_freed,
                kept: [{kind: "image"|"container", name, reason, message}]}}
 Image
   {tag, kind: "base"|"php"|"nameless"|"download", php: "7.4"|null, bytes,
-   created: time|null, current: bool}
+   created: time|null, current: bool, shared: bool}
 ```
 
 - `status` always exits 0. `problem` says why no engine can be used: `reason` is
   `insideContainer` (then `inside: true`), `noEngine`, `notRunning` or `noPermission`;
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
-- `other_engine` is installed too, and not looked at.
+- `other_engine` is installed too, and not looked at. `address` may be another machine's
+  (`ssh://[REDACTED]@…`); `null` for a Podman on this one.
 - `tag` is the full name with its tag; with its digest for a `download` left by an
   interrupted making; the id of a `nameless` image. `current: false`: of another
   apvm version, or `nameless`. `php` is also `null` for a version this apvm does not know.
-- `bytes` of an image is without the image it stands on, so they add up.
+- `bytes` of an image is without the image it stands on, so they add up. `shared: true`: an image
+  of the user's has all of it too (their own tag, or built on it), so removing it frees nothing;
+  `bytes_freed` leaves it out.
 - `kept[].reason`: `running`, `starting` (containers), `in_use`, `needed` (an image on it
   stays), `making`, `young` (under 10 minutes, may just be being made), `refused` (by the
   engine). Things that stay do not fail the command. The user's own are not listed.

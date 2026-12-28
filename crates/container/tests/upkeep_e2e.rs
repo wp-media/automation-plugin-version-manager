@@ -7,12 +7,15 @@
 //! APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test upkeep_e2e -- --ignored --nocapture
 //! ```
 //!
-//! apvm's images are stand-ins: one download from Docker Hub in all.
+//! apvm's images are stand-ins: two downloads of one image from Docker Hub in all.
 
 use std::collections::BTreeSet;
 
 use apvm_container::upkeep::{Cleaned, Purpose, Status, clean, status};
 use apvm_container::{Engine, Kind, Php};
+
+/// One test at a time: they look at all that the engine has.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The tag the user gives an image that is also one of apvm's pinned ones.
 const USERS_TAG: &str = "localhost/users-php:1";
@@ -113,15 +116,20 @@ fn went(cleaned: &Cleaned) -> BTreeSet<String> {
     went.map(|image| image.name.clone()).collect()
 }
 
+/// The engine to test with; `None` without `APVM_E2E_CONTAINER`.
+async fn engine() -> Option<Engine> {
+    let wanted = std::env::var("APVM_E2E_CONTAINER").ok()?;
+    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == wanted);
+    let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
+    Some(Engine::find(Some(kind), &[]).await.expect("an engine"))
+}
+
 #[tokio::test]
 #[ignore = "needs a real engine"]
 async fn only_what_is_apvms_and_free_goes() {
-    let Ok(wanted) = std::env::var("APVM_E2E_CONTAINER") else {
-        return;
-    };
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == wanted);
-    let kind = Some(kind.expect("APVM_E2E_CONTAINER is docker or podman"));
-    let engine = Engine::find(kind, &[]).await.expect("an engine");
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let kind = Some(engine.kind());
     clean(kind, &[], false).await.expect("a clean start");
     let empty = all(&engine).await;
 
@@ -196,7 +204,8 @@ async fn only_what_is_apvms_and_free_goes() {
     // has none
     let now = std::time::UNIX_EPOCH.elapsed().expect("a clock").as_secs();
     let new = format!("dev.apvm.volume={now}");
-    for (label, name) in [("dev.apvm.volume=5", "0a1b"), (new.as_str(), "0c1d")] {
+    let [old, young] = ["0a1b", "0c1d"].map(|digits| digits.repeat(16));
+    for (label, name) in [("dev.apvm.volume=5", &old), (new.as_str(), &young)] {
         run(&engine, &["volume", "create", "--label", label, name]).await;
     }
     let lost = usize::from(kind == Some(Kind::Docker));
@@ -221,12 +230,19 @@ async fn only_what_is_apvms_and_free_goes() {
     let done = clean(kind, &[], false).await.expect("a result");
     println!("{done:#?}");
     assert_eq!((went(&done), kept(&done)), (went(&dry), kept(&dry)));
-    assert_eq!((done.containers, dry.containers), (1, 1));
-    assert_eq!((done.volumes, dry.volumes), (lost, lost));
-    if lost == 0 {
-        run(&engine, &["volume", "rm", "0a1b"]).await;
+    let volumes: Vec<&str> = [old.as_str()].into_iter().take(lost).collect();
+    for cleaned in [&dry, &done] {
+        assert_eq!(cleaned.containers, ["apvm-build-2-00000002"]);
+        assert_eq!(cleaned.volumes, volumes);
+        // The user's image stands on both
+        let shared = cleaned.images.iter().filter(|image| image.shared);
+        let shared: BTreeSet<String> = shared.map(|image| image.name.clone()).collect();
+        assert_eq!(shared, apvms);
     }
-    run(&engine, &["volume", "rm", "0c1d"]).await;
+    if lost == 0 {
+        run(&engine, &["volume", "rm", &old]).await;
+    }
+    run(&engine, &["volume", "rm", &young]).await;
     let expected = ["aaaaaaaaaaaa", "dddddddddddd"]
         .into_iter()
         .flat_map(|hash| ["base", "php7.4"].map(|end| name(&format!("{hash}-{end}"))));
@@ -264,5 +280,56 @@ async fn only_what_is_apvms_and_free_goes() {
     run(&engine, &["image", "rm", USERS_IMAGE]).await;
     run(&engine, &["image", "rm", USERS_TAG]).await;
     clean(kind, &[], false).await.expect("the download goes");
+    assert_eq!(all(&engine).await, empty);
+}
+
+/// `docker commit` of a container of apvm's that runs: the copy, and what the
+/// user starts of it, have apvm's labels.
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn what_the_user_copies_from_a_container_of_apvms_stays() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let kind = Some(engine.kind());
+    clean(kind, &[], false).await.expect("a clean start");
+    let empty = all(&engine).await;
+    let php = format!("docker.io/library/php@{}", Php::V7_4.digest());
+    run(&engine, &["pull", "-q", &php]).await;
+    pair(&engine, &php, "aaaaaaaaaaaa").await;
+    let apvms = name("aaaaaaaaaaaa-php7.4");
+    let build = "apvm-build-1-00000001";
+    let label = ["--label", "dev.apvm.container=1"];
+    let start = ["run", "-d", "--name", build];
+    let sleep = [&apvms, "sh", "-c", "sleep 600"];
+    run(&engine, &[&start[..], &label, &sleep].concat()).await;
+    // One with a name, and one without
+    run(&engine, &["commit", build, "users-copy:1"]).await;
+    let nameless = run(&engine, &["commit", "-c", "LABEL its=users", build]).await;
+    run(&engine, &["rm", "-f", "-v", build]).await;
+    let write = "echo precious >/data/notes";
+    let theirs = ["run", "--name", "users-debugging", "-v", "/data"];
+    let theirs = [&theirs[..], &["users-copy:1", "sh", "-c", write]].concat();
+    run(&engine, &theirs).await;
+    let labels = "{{index .Config.Labels \"dev.apvm.container\"}}";
+    let inspect = ["inspect", "--format", labels, "users-debugging"];
+    assert_eq!(run(&engine, &inspect).await, "1", "the danger is real");
+
+    let done = clean(kind, &[], false).await.expect("a result");
+    println!("{done:#?}");
+    assert!(done.containers.is_empty() && done.volumes.is_empty());
+    assert!(
+        done.images
+            .iter()
+            .all(|image| { image.shared || matches!(image.purpose, Purpose::Download) })
+    );
+    let notes = ["cp", "users-debugging:/data/notes", "-"];
+    assert!(run(&engine, &notes).await.contains("precious"));
+    let inspect = ["image", "inspect", "--format", "{{.ID}}", &nameless];
+    run(&engine, &inspect).await;
+
+    run(&engine, &["rm", "-f", "-v", "users-debugging"]).await;
+    run(&engine, &["image", "rm", "users-copy:1"]).await;
+    run(&engine, &["image", "rm", &nameless]).await;
+    clean(kind, &[], false).await.expect("the rest goes");
     assert_eq!(all(&engine).await, empty);
 }

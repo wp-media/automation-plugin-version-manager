@@ -12,14 +12,20 @@ use std::time::{Duration, Instant};
 use apvm_container::Php;
 use apvm_container::test_support::{FakeEngine, recipe_hash};
 
-use common::engine::{engine, engine_at_work, engine_with_images};
+use common::engine::{
+    VOLUME, engine, engine_at_work, engine_with_images, engine_with_users_copies, make_remote,
+};
 use common::{NO_ENGINE, Sandbox, assert_exit, stderr, stdout};
 
-/// What `apvm <args>` ends with, the sandbox's fake engine first on `PATH`.
-fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
+/// A `PATH` with the sandbox's fake engine first.
+fn path(sandbox: &Sandbox) -> String {
     let tools = sandbox.scratch().join("bin");
-    let path = format!("{}:{}", tools.display(), sandbox.path());
-    sandbox.run_with_env(args, &[("PATH", OsStr::new(&path))])
+    format!("{}:{}", tools.display(), sandbox.path())
+}
+
+/// What `apvm <args>` ends with, with the sandbox's fake engine.
+fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
+    sandbox.run_with_env(args, &[("PATH", OsStr::new(&path(sandbox)))])
 }
 
 /// The text of a run that succeeds and says nothing on stderr, with the hash
@@ -89,6 +95,10 @@ fn clean_removes_all_that_is_apvms_and_nothing_else() {
     let dry = told(&sandbox, &["container", "clean", "--dry-run"]);
     let first = "Would remove 5 image(s) (495.9 MiB), 2 leftover container(s) and 1 leftover volume(s) from docker.\n";
     assert!(dry.starts_with(first), "{dry}");
+    let rest = format!(
+        "\n    container apvm-build-1-01234567\n    container apvm-image-2-89abcdef\n    volume {VOLUME}\n"
+    );
+    assert!(dry.contains(&rest), "{dry}");
     assert!(
         dry.contains("\n  (dry run — nothing was deleted)\n"),
         "{dry}"
@@ -97,7 +107,7 @@ fn clean_removes_all_that_is_apvms_and_nothing_else() {
 
     let done = told(&sandbox, &["container", "clean"]);
     let first = "Removed 5 image(s) (495.9 MiB), 2 leftover container(s) and 1 leftover volume(s) from docker.\n";
-    assert!(done.starts_with(first), "{done}");
+    assert!(done.starts_with(first) && done.contains(&rest), "{done}");
     assert!(!done.contains("in place"), "{done}");
     assert_eq!(fake.images(), ["nginx:1"]);
     assert_eq!(fake.containers(), ["web"]);
@@ -107,6 +117,38 @@ fn clean_removes_all_that_is_apvms_and_nothing_else() {
     assert!(again.starts_with(first), "{again}");
     let status = told(&sandbox, &["container"]);
     assert!(status.ends_with("  Images: none\n"), "{status}");
+}
+
+#[test]
+fn what_the_user_made_of_apvms_images_stays_and_frees_nothing() {
+    let sandbox = Sandbox::new();
+    let fake = engine_with_users_copies(&sandbox, "docker");
+    let text = told(&sandbox, &["container", "clean"]);
+    let first = "Removed 2 image(s) (0 B freed), 0 leftover container(s) and 0 leftover volume(s) from docker.\n";
+    assert!(text.starts_with(first), "{text}");
+    let remark = "2026-12-27  an image of yours has it too: removing it frees nothing\n";
+    assert_eq!(text.matches(remark).count(), 2, "{text}");
+    assert_eq!(fake.images(), ["me/tools:1", "debug:1"]);
+    assert_eq!(fake.containers(), ["my-debugging"]);
+}
+
+#[test]
+fn a_podman_on_another_machine_is_named_without_its_user() {
+    let sandbox = Sandbox::new();
+    make_remote(&engine_with_images(&sandbox, "podman"));
+    let address =
+        "\n  Address: ssh://[REDACTED]@build.example.test:22/run/user/1000/podman/podman.sock\n";
+    for args in [&["container"][..], &["container", "clean", "--dry-run"]] {
+        let path = path(&sandbox);
+        let environment = [
+            ("PATH", OsStr::new(&path)),
+            ("CONTAINER_CONNECTION", OsStr::new("build")),
+        ];
+        let out = sandbox.run_with_env(args, &environment);
+        assert_exit(&out, 0);
+        let text = stdout(&out);
+        assert!(text.contains(address), "{text}");
+    }
 }
 
 #[test]
@@ -216,10 +258,8 @@ fn no_test_reaches_a_real_engine() {
 /// Run `apvm uninstall -y` of a copy in the sandbox.
 fn uninstall(sandbox: &Sandbox) -> Output {
     let binary = sandbox.installed_copy();
-    let tools = sandbox.scratch().join("bin");
-    let path = format!("{}:{}", tools.display(), sandbox.path());
     let mut command = sandbox.command_for(&binary);
-    command.args(["uninstall", "-y"]).env("PATH", path);
+    command.args(["uninstall", "-y"]).env("PATH", path(sandbox));
     let out = common::spawn_retrying_busy(|| {
         command
             .stdin(std::process::Stdio::null())
@@ -238,14 +278,27 @@ fn uninstall(sandbox: &Sandbox) -> Output {
 
 #[test]
 fn uninstall_tells_of_images_that_stay_and_removes_none() {
-    let note = "Build images stay in docker: remove them first with 'apvm container clean'";
+    // The images of this apvm and of others, each before its base
+    let image = |tag: &str| format!("localhost/apvm-build:{tag}");
+    let ours = |end: &str| image(&format!("{}-{end}", recipe_hash()));
+    let names = [
+        image("0123456789ab-php8.4"),
+        ours("php7.4"),
+        image("0123456789ab-base"),
+        ours("base"),
+    ];
+    let command = format!("docker image rm {}", names.join(" "));
+    let note = format!(
+        "Build images stay in docker: remove them before with 'apvm container clean', \
+         or afterwards with '{command}'"
+    );
     let sandbox = Sandbox::new();
     let fake = engine_with_images(&sandbox, "docker");
     let before = fake.images();
     let text = stderr(&uninstall(&sandbox));
-    assert_eq!(text.matches(note).count(), 1, "{text}");
+    assert_eq!(text.matches(&note).count(), 1, "{text}");
     let removed = text.find("Binary removed").expect("it was");
-    assert!(text.find(note).expect("told") < removed, "told in time");
+    assert!(text.find(&note).expect("told") < removed, "told in time");
     assert_eq!(fake.images(), before);
 
     // Nothing to say without images, or without an engine

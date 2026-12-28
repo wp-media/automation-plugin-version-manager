@@ -35,7 +35,7 @@ pub use self::cost::Cost;
 use self::recipe::{BASE, LABEL, PHP_IN, PHP_OUT, Part, Proxy, READY};
 use crate::engine::message;
 use crate::error::ImageCause;
-use crate::held::Held;
+use crate::held::{self, Held};
 use crate::shown::Shown;
 use crate::{Engine, Error, Php, Result};
 
@@ -426,7 +426,7 @@ impl<'a> Making<'a> {
     /// * `proxies` - Whether it gets the engine's proxies ([`recipe::run`])
     async fn start(&self, image: &str, proxies: bool) -> Result<Held> {
         let args = recipe::run(self.engine.kind(), image, proxies);
-        let started = Held::start(self.engine, "image", &args, READY, START_LIMIT).await;
+        let started = Held::start(self.engine, held::IMAGE, &args, READY, START_LIMIT).await;
         started.map_err(|error| match error {
             Error::Start { detail, .. } => self.failed(detail.as_str()),
             other => other,

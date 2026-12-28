@@ -16,45 +16,44 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
+use crate::engine::PODMAN_CONNECTION;
 use crate::error::{Error, Result};
 use crate::image::calls::answer;
 use crate::image::tidy;
+use crate::run::{Listed, State};
 use crate::shown::Shown;
 use crate::{Engine, Kind, held, inside_container};
 
 mod images;
 mod report;
 
-use images::{Found, images, is_plain};
-pub use report::{Cleaned, Image, Kept, Purpose, Status, Used, Why};
+use images::{Found, images};
+pub use report::{Cleaned, Image, Kept, Purpose, Status, Stored, Used, Why};
 
 /// How long an engine may take to tell all that apvm has in it.
 const ASK_LIMIT: Duration = Duration::from_secs(30);
-
-/// How the name of a container starts in which an image is made.
-const MAKING: &str = "apvm-image-";
 
 /// The engine apvm builds with here, and what apvm has in it. Changes nothing
 /// and never fails: what is wrong is in [`Status::engine`]. Inside a container
 /// no engine is asked.
 ///
-/// Takes a second or less; at most 50 s with engines that hang.
+/// Takes a second or less; at most a minute with engines that hang.
 ///
 /// # Arguments
 ///
 /// * `wanted`, `credentials` - As for [`Engine::find`]
 pub async fn status(wanted: Option<Kind>, credentials: &[&str]) -> Status {
     let found = async {
-        let engine = usable(inside_container(), wanted, credentials).await?;
+        let engine = located(wanted, credentials).await?;
         let contents = Contents::of(&engine).await?;
         Ok((Used::of(&engine), contents))
     };
     match found.await {
         Ok((used, contents)) => Status {
             engine: Ok(used),
-            images: contents.images.into_iter().map(|it| it.image).collect(),
-            leftover_containers: contents.leftovers.len(),
+            leftover_containers: contents.leftovers().count(),
             leftover_volumes: contents.volumes.len(),
+            images: contents.images.into_iter().map(|it| it.image).collect(),
         },
         Err(error) => Status {
             engine: Err(error),
@@ -65,23 +64,27 @@ pub async fn status(wanted: Option<Kind>, credentials: &[&str]) -> Status {
     }
 }
 
-/// The engine apvm builds with here, if it has images of apvm's: [`status`] in
-/// a single question, for who only wants to tell that they are there. Without
-/// an answer `None`; how long to wait is for the caller to say.
+/// apvm's images in the engine it builds with here: [`status`] in a single
+/// question, for who only wants to tell that they are there. Without an answer,
+/// and without images, `None`; how long to wait is for the caller to say.
 ///
 /// # Arguments
 ///
 /// * `wanted`, `credentials` - As for [`Engine::find`]
-pub async fn engine_with_images(wanted: Option<Kind>, credentials: &[&str]) -> Option<Kind> {
+pub async fn engine_with_images(wanted: Option<Kind>, credentials: &[&str]) -> Option<Stored> {
     let engine = usable(inside_container(), wanted, credentials).await;
-    has_images(&engine.ok()?).await
+    stored(&engine.ok()?).await
 }
 
 /// [`engine_with_images`] for an engine that answers.
-async fn has_images(engine: &Engine) -> Option<Kind> {
-    let names = tidy::named(engine, None).await.ok()?;
-    let is_ours = |name: &String| tidy::tag_of(name).is_some_and(is_plain);
-    names.iter().any(is_ours).then_some(engine.kind())
+async fn stored(engine: &Engine) -> Option<Stored> {
+    let mut images = tidy::named(engine, None).await.ok()?;
+    images.retain(|name| tidy::tag_of(name).is_some());
+    images.sort_by_key(|name| tidy::is_base(name));
+    (!images.is_empty()).then(|| Stored {
+        engine: engine.kind(),
+        images,
+    })
 }
 
 /// Removes all that apvm has in the engine it builds with: every image, also
@@ -93,7 +96,7 @@ async fn has_images(engine: &Engine) -> Option<Kind> {
 /// image and did not start its container yet. It fails, and works when it is
 /// run again.
 ///
-/// Takes seconds; at most about 4 minutes with an engine that hangs.
+/// Takes seconds; at most about 5 minutes with an engine that hangs.
 ///
 /// # Arguments
 ///
@@ -103,11 +106,28 @@ async fn has_images(engine: &Engine) -> Option<Kind> {
 /// # Errors
 ///
 /// - [`Error::InsideContainer`], and those of [`Engine::find`]
-/// - [`Error::NotRunning`] when the engine stops answering; something may
-///   have gone by then
+/// - [`Error::NotRunning`] when the engine stops answering; it says so when
+///   something may have gone by then
 pub async fn clean(wanted: Option<Kind>, credentials: &[&str], dry_run: bool) -> Result<Cleaned> {
-    let engine = usable(inside_container(), wanted, credentials).await?;
+    let engine = located(wanted, credentials).await?;
     clean_with(&engine, dry_run).await
+}
+
+/// The engine, if apvm may use one here, with the address of a remote Podman:
+/// for who tells the user which engine it is.
+///
+/// # Arguments
+///
+/// * `wanted`, `credentials` - As for [`Engine::find`]
+///
+/// # Errors
+///
+/// Those of [`clean`].
+async fn located(wanted: Option<Kind>, credentials: &[&str]) -> Result<Engine> {
+    let mut engine = usable(inside_container(), wanted, credentials).await?;
+    let connection = std::env::var(PODMAN_CONNECTION).ok();
+    engine.locate(connection.as_deref()).await;
+    Ok(engine)
 }
 
 /// The engine, if apvm may use one here.
@@ -140,7 +160,8 @@ async fn clean_with(engine: &Engine, dry_run: bool) -> Result<Cleaned> {
         return Ok(Cleaned::new(used, before, plan, None));
     }
     let refused = before.remove(engine, &plan).await;
-    let after = Contents::of(engine).await?;
+    let after = Contents::of(engine).await;
+    let after = after.map_err(|error| before.half_removed(&plan, error))?;
     let plan = after.corrected(&before.images, plan, &refused);
     Ok(Cleaned::new(used, before, plan, Some(after)))
 }
@@ -178,21 +199,10 @@ fn other(used: Kind, program: &Path, installed: impl Fn(&str) -> Option<PathBuf>
 struct Contents {
     /// The images, a base before those on it.
     images: Vec<Found>,
-    /// The ids of the containers that are left over.
-    leftovers: Vec<String>,
+    /// The containers.
+    containers: Vec<Listed>,
     /// The names of the volumes that lost their container.
     volumes: Vec<String>,
-    /// The other containers.
-    busy: Vec<Busy>,
-}
-
-/// A container that is not left over.
-#[derive(Debug)]
-struct Busy {
-    /// Its name.
-    name: String,
-    /// Whether it did not start yet.
-    is_starting: bool,
 }
 
 /// What becomes of each image: why it stays, or `None` if it goes.
@@ -206,13 +216,10 @@ impl Contents {
     /// [`Error::NotRunning`] when it does not tell, or not within 30 s.
     async fn of(engine: &Engine) -> Result<Self> {
         let asked = async {
-            let leftovers = engine.leftovers().await;
-            let volumes = engine.lost_volumes().await;
             Ok(Self {
-                volumes,
-                busy: busy(engine, &leftovers).await?,
+                containers: engine.containers().await?,
+                volumes: engine.lost_volumes().await,
                 images: images(engine).await?,
-                leftovers,
             })
         };
         within(engine, asked).await
@@ -227,10 +234,13 @@ impl Contents {
         let asked = async {
             let age = Some(tidy::YOUNG);
             let mut old = tidy::named(engine, age).await?;
-            old.extend(tidy::nameless(engine, age).await?);
+            old.extend(tidy::nameless(engine, age).await?.ours);
+            let ids: Vec<&str> = self.images.iter().map(|found| found.id.as_str()).collect();
+            // Mostly none is, and one question is enough
+            let is_any_used = self.is_used(engine, &ids).await?;
             let mut plan = Plan::new();
-            for found in &self.images {
-                let is_used = self.is_used(engine, &found.id).await?;
+            for (found, id) in self.images.iter().zip(ids) {
+                let is_used = is_any_used && self.is_used(engine, &[id]).await?;
                 plan.push(self.why(&found.image, is_used, !old.contains(&found.image.name)));
             }
             // Last, as it depends on what becomes of the images on it
@@ -248,21 +258,34 @@ impl Contents {
         within(engine, asked).await
     }
 
-    /// Whether a container uses an image, but for those that are left over.
+    /// The containers that are left over.
+    fn leftovers(&self) -> impl Iterator<Item = &Listed> {
+        let containers = self.containers.iter();
+        containers.filter(|it| it.state == State::LeftOver)
+    }
+
+    /// Whether a container uses one of some images, but for those that are left
+    /// over.
     ///
     /// # Arguments
     ///
     /// * `engine` - The engine
-    /// * `id` - The image's id
+    /// * `ids` - The images' ids
     ///
     /// # Errors
     ///
     /// What the engine said instead.
-    async fn is_used(&self, engine: &Engine, id: &str) -> std::result::Result<bool, Shown> {
-        let image = format!("ancestor={id}");
-        let users = answer(engine, &["ps", "-a", "-q", "--filter", &image]).await?;
+    async fn is_used(&self, engine: &Engine, ids: &[&str]) -> std::result::Result<bool, Shown> {
+        if ids.is_empty() {
+            // Without a filter all containers would be listed
+            return Ok(false);
+        }
+        let images: Vec<String> = ids.iter().map(|id| format!("ancestor={id}")).collect();
+        let filters = images.iter().flat_map(|image| ["--filter", image]);
+        let list: Vec<&str> = ["ps", "-a", "-q"].into_iter().chain(filters).collect();
+        let users = answer(engine, &list).await?;
         let mut users = users.lines().map(str::trim).filter(|id| !id.is_empty());
-        Ok(users.any(|user| !self.leftovers.iter().any(|left| left == user)))
+        Ok(users.any(|user| !self.leftovers().any(|left| left.id == user)))
     }
 
     /// Why an image stays, whatever becomes of the others.
@@ -309,7 +332,10 @@ impl Contents {
 
     /// Whether an apvm is making an image.
     fn is_making(&self) -> bool {
-        self.busy.iter().any(|busy| busy.name.starts_with(MAKING))
+        let is_making = |it: &Listed| {
+            it.state != State::LeftOver && held::purpose_of(&it.name) == Some(held::IMAGE)
+        };
+        self.containers.iter().any(is_making)
     }
 
     /// Removes what the plan says, with the clean-ups of the builds.
@@ -348,27 +374,48 @@ impl Contents {
     /// * `plan` - What was to become of them
     /// * `refused` - Those the engine did not remove, and why
     fn corrected(&self, before: &[Found], plan: Plan, refused: &[(String, Shown)]) -> Plan {
-        let becomes = |(found, why): (&Found, Option<Why>)| {
-            let name = &found.image.name;
-            let is_there = self.images.iter().any(|now| now.image.name == *name);
+        let there = || self.images.iter().map(|now| now.image.name.as_str());
+        let refusal = |name: &str| {
             let said = refused.iter().find(|(refused, _)| refused == name);
             let said = said.map(|(_, said)| said.clone());
-            is_there.then(|| why.unwrap_or(Why::Refused { said }))
+            // Nobody asked for a base below an image that stays
+            let is_base = tidy::tag_of(name).is_some() && tidy::is_base(name);
+            if said.is_none() && is_base && there().any(|other| tidy::is_on(other, name)) {
+                return Why::Needed;
+            }
+            Why::Refused { said }
+        };
+        let becomes = |(found, why): (&Found, Option<Why>)| {
+            let name = found.image.name.as_str();
+            let is_there = there().any(|now| now == name);
+            is_there.then(|| why.unwrap_or_else(|| refusal(name)))
         };
         before.iter().zip(plan).map(becomes).collect()
     }
 
-    /// The containers that stay.
-    fn containers(self) -> impl Iterator<Item = Kept> {
-        self.busy.into_iter().map(|busy| Kept {
-            name: busy.name,
-            is_container: true,
-            why: if busy.is_starting {
-                Why::Starting
-            } else {
-                Why::Running
+    /// The error of an engine that stopped answering after a removal.
+    ///
+    /// # Arguments
+    ///
+    /// * `plan` - What was to become of the images. `self` is what was there
+    /// * `error` - Its error
+    ///
+    /// # Returns
+    ///
+    /// The error, with a line about what may have gone if anything was to.
+    fn half_removed(&self, plan: &Plan, error: Error) -> Error {
+        let is_nothing = !plan.iter().any(Option::is_none)
+            && self.leftovers().next().is_none()
+            && self.volumes.is_empty();
+        match error {
+            Error::NotRunning { engine, detail } if !is_nothing => Error::NotRunning {
+                engine,
+                detail: Shown::text(&format!(
+                    "{detail}\nSome of apvm's images, containers or volumes may be gone already"
+                )),
             },
-        })
+            error => error,
+        }
     }
 }
 
@@ -381,10 +428,10 @@ impl Cleaned {
     /// * `before` - What was there
     /// * `plan` - What became of its images, or would
     /// * `after` - What is there now; `None` for a dry run
-    fn new(engine: Used, mut before: Contents, plan: Plan, after: Option<Contents>) -> Self {
+    fn new(engine: Used, before: Contents, plan: Plan, after: Option<Contents>) -> Self {
         let mut images = Vec::new();
         let mut stay = Vec::new();
-        for (found, why) in std::mem::take(&mut before.images).into_iter().zip(plan) {
+        for (found, why) in before.images.into_iter().zip(plan) {
             match why {
                 None => images.push(found.image),
                 Some(why) => stay.push(Kept {
@@ -394,29 +441,44 @@ impl Cleaned {
                 }),
             }
         }
-        let left = std::mem::take(&mut before.leftovers);
-        let is_there = |id: &String| after.as_ref().is_some_and(|now| now.leftovers.contains(id));
-        let (still, gone): (Vec<String>, Vec<String>) = left.into_iter().partition(is_there);
-        let still = still.into_iter().map(|id| Kept {
-            name: id,
-            is_container: true,
-            why: Why::Refused { said: None },
-        });
-        let containers = gone.len();
-        let mut volumes = std::mem::take(&mut before.volumes);
-        if let Some(after) = &after {
+        let is_left = |it: &Listed| it.state == State::LeftOver;
+        let (mut gone, mut staying): (Vec<_>, Vec<_>) =
+            before.containers.into_iter().partition(is_left);
+        let mut volumes = before.volumes;
+        let mut kept = Vec::new();
+        if let Some(after) = after {
+            let is_there = |it: &Listed| after.containers.iter().any(|now| now.id == it.id);
+            let still;
+            (still, gone) = gone.into_iter().partition(is_there);
+            kept.extend(still.into_iter().map(Kept::from));
             volumes.retain(|name| !after.volumes.contains(name));
+            staying = after.containers;
+            // One that ended just now was not to go
+            staying.retain(|it| !is_left(it));
         }
-        let kept = still
-            .chain(after.unwrap_or(before).containers())
-            .chain(stay)
-            .collect();
+        kept.extend(staying.into_iter().map(Kept::from));
+        kept.extend(stay);
         Self {
             engine,
             images,
-            containers,
-            volumes: volumes.len(),
+            containers: gone.into_iter().map(|it| it.name).collect(),
+            volumes,
             kept,
+        }
+    }
+}
+
+impl From<Listed> for Kept {
+    /// A container that stays, and why.
+    fn from(container: Listed) -> Self {
+        Self {
+            name: container.name,
+            is_container: true,
+            why: match container.state {
+                State::LeftOver => Why::Refused { said: None },
+                State::Starting => Why::Starting,
+                State::Running => Why::Running,
+            },
         }
     }
 }
@@ -446,36 +508,6 @@ async fn within<T>(
             engine: engine.kind(),
             detail,
         })
-}
-
-/// apvm's containers that are not left over.
-///
-/// # Arguments
-///
-/// * `engine` - The engine
-/// * `leftovers` - The ids of those that are
-///
-/// # Errors
-///
-/// What the engine said instead.
-async fn busy(engine: &Engine, leftovers: &[String]) -> std::result::Result<Vec<Busy>, Shown> {
-    let ours = format!("label={}", held::LABEL);
-    let format = "{{.ID}} {{.State}} {{.Names}}";
-    let list = ["ps", "-a", "--filter", &ours, "--format", format];
-    let lines = answer(engine, &list).await?;
-    let busy = |line: &str| {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        // A wrapper around the engine may print other lines
-        let [id, state, name] = words[..] else {
-            return None;
-        };
-        let is_ours = name.starts_with("apvm-") && !leftovers.iter().any(|left| left == id);
-        is_ours.then(|| Busy {
-            name: Shown::line(name).to_string(),
-            is_starting: matches!(state, "created" | "initialized"),
-        })
-    };
-    Ok(lines.lines().filter_map(busy).collect())
 }
 
 #[cfg(all(test, unix))]

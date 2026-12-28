@@ -10,7 +10,7 @@
   "notices": [
     {
       "kind": "hint",
-      "message": "Build images stay in docker: remove them first with 'apvm container clean'"
+      "message": "Build images stay in docker: remove them before with 'apvm container clean', or afterwards with 'docker image rm localhost/apvm-build:0123456789ab-php8.4 localhost/apvm-build:<RECIPE>-php7.4 localhost/apvm-build:0123456789ab-base localhost/apvm-build:<RECIPE>-base'"
     },
     {
       "kind": "hint",

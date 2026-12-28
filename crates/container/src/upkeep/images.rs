@@ -1,15 +1,17 @@
 //! apvm's images in an engine, and the facts about them.
 
 use super::report::{Image, Purpose};
-use crate::image::calls::answer;
+use crate::image::calls;
 use crate::image::{recipe, tidy};
 use crate::shown::Shown;
 use crate::{Engine, Php};
 
-/// The facts about an image, one per line, each after its name. Podman knows
-/// its id as `ID` only, Docker by both names.
+/// The facts about an image, one per line, each after its name; `id` starts
+/// the next image. Podman knows its id as `ID` only, Docker by both names.
 const FACTS: &str = "{{println \"id\" .ID}}{{println \"size\" .Size}}\
                      {{println \"created\" (json .Created)}}\
+                     {{range .RepoDigests}}{{println \"digest\" .}}{{end}}\
+                     {{range .RepoTags}}{{println \"tag\" .}}{{end}}\
                      {{range .RootFS.Layers}}{{println \"layer\" .}}{{end}}";
 
 /// An image, with what only this module needs.
@@ -20,7 +22,15 @@ pub(super) struct Found {
     /// Its id.
     pub(super) id: String,
     /// Its layers, the lowest first.
-    pub(super) layers: Vec<String>,
+    layers: Vec<String>,
+}
+
+impl Found {
+    /// Whether this image has all that `other` has: then removing `other`
+    /// frees nothing.
+    fn stands_on(&self, other: &Self) -> bool {
+        !other.layers.is_empty() && self.layers.starts_with(&other.layers)
+    }
 }
 
 /// apvm's images in an engine, a base before those on it, with their sizes
@@ -33,9 +43,31 @@ pub(super) struct Found {
 /// # Errors
 ///
 /// What the engine said instead.
-pub(super) async fn images(engine: &Engine) -> std::result::Result<Vec<Found>, Shown> {
-    let mut names = tidy::named(engine, None).await?;
-    names.retain(|name| tidy::tag_of(name).is_some_and(is_plain));
+pub(super) async fn images(engine: &Engine) -> Result<Vec<Found>, Shown> {
+    let mut found = match labelled(engine).await {
+        Ok(found) => found,
+        // Another apvm may just have removed one of the list; else the engine
+        // is ill, and says so again
+        Err(_) => labelled(engine).await?,
+    };
+    found.extend(downloads(engine).await);
+    add_up(&mut found);
+    Ok(found)
+}
+
+/// The images with apvm's label that are apvm's.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+///
+/// # Errors
+///
+/// What the engine said instead, also when an image went meanwhile.
+async fn labelled(engine: &Engine) -> Result<Vec<Found>, Shown> {
+    let named = tidy::named(engine, None).await?;
+    let is_ours = |name: &String| tidy::tag_of(name).is_some();
+    let (mut names, mut users): (Vec<_>, Vec<_>) = named.into_iter().partition(is_ours);
     names.sort_by_key(|name| {
         // This apvm's first, then by recipe, and in it the base first
         let recipe = name.rsplit_once('-').map(|(recipe, _)| recipe.to_string());
@@ -48,56 +80,117 @@ pub(super) async fn images(engine: &Engine) -> std::result::Result<Vec<Found>, S
     });
     names.dedup();
     let nameless = tidy::nameless(engine, None).await?;
+    names.extend(nameless.ours);
+    // One without a tag cannot be asked for by such a name
+    users.retain(|name| !name.contains("<none>"));
+    users.extend(nameless.copies);
 
-    let mut found = Vec::new();
-    for name in names.into_iter().chain(nameless) {
-        match facts(engine, &name).await {
-            Ok(facts) => found.push(facts),
-            // Another apvm may just have removed it; else the engine is ill
-            Err(said) if is_listed(engine, &name).await? => return Err(said),
-            Err(_) => {}
-        }
+    let mut found = facts_of(engine, &names, &users).await?;
+    let users = found.split_off(names.len());
+    for ours in &mut found {
+        ours.image.shared = users.iter().any(|users| users.stands_on(ours));
     }
-    for source in recipe::sources() {
-        if tidy::is_untagged(engine, &source).await
-            && let Ok(facts) = facts(engine, &source).await
-        {
-            found.push(facts);
-        }
-    }
-    add_up(&mut found);
     Ok(found)
 }
 
-/// Whether one of apvm's images is there.
+/// Asks for the facts about apvm's images and the user's, all at once: each
+/// question may take seconds.
 ///
 /// # Arguments
 ///
 /// * `engine` - The engine
-/// * `name` - Its name or id
+/// * `ours`, `users` - Their names or ids
+///
+/// # Returns
+///
+/// The images in that order.
 ///
 /// # Errors
 ///
 /// What the engine said instead.
-async fn is_listed(engine: &Engine, name: &str) -> std::result::Result<bool, Shown> {
-    let mut there = tidy::named(engine, None).await?;
-    there.extend(tidy::nameless(engine, None).await?);
-    Ok(there.iter().any(|there| there == name))
+async fn facts_of(engine: &Engine, ours: &[String], users: &[String]) -> Result<Vec<Found>, Shown> {
+    if ours.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<&str> = ours.iter().chain(users).map(String::as_str).collect();
+    let (told, failed) = facts(engine, &names).await;
+    failed?;
+    let told = each(&told);
+    if told.len() != names.len() {
+        return Err(Shown::text("it did not tell about each image"));
+    }
+    let images = names.iter().zip(told);
+    Ok(images.map(|(name, told)| found(name, told)).collect())
 }
 
-/// Asks for the facts about an image.
+/// The pinned images that are there for apvm only, as they have no tag: left
+/// by a making that was stopped. None if the engine does not tell.
 ///
 /// # Arguments
 ///
 /// * `engine` - The engine
-/// * `name` - Its name or id
+async fn downloads(engine: &Engine) -> Vec<Found> {
+    let sources: Vec<String> = recipe::sources().collect();
+    let names: Vec<&str> = sources.iter().map(String::as_str).collect();
+    // It fails for those that are not there, which is the usual case
+    let (told, _) = facts(engine, &names).await;
+    let download = |told: &str| {
+        if all(told, "tag").any(tidy::is_tag) {
+            return None;
+        }
+        let is_it = |source: &&String| {
+            let digest = source.split_once('@').map(|(_, digest)| digest);
+            digest.is_some_and(|digest| all(told, "digest").any(|it| it.ends_with(digest)))
+        };
+        sources.iter().find(is_it).map(|source| found(source, told))
+    };
+    each(&told).into_iter().filter_map(download).collect()
+}
+
+/// Asks for [`FACTS`].
 ///
-/// # Errors
+/// # Arguments
 ///
-/// What the engine said instead.
-async fn facts(engine: &Engine, name: &str) -> std::result::Result<Found, Shown> {
-    let told = answer(engine, &["image", "inspect", "--format", FACTS, name]).await?;
-    Ok(found(name, &told))
+/// * `engine` - The engine
+/// * `names` - The names or ids of the images
+///
+/// # Returns
+///
+/// As [`calls::facts`].
+async fn facts(engine: &Engine, names: &[&str]) -> (String, Result<(), Shown>) {
+    let question = ["image", "inspect", "--format", FACTS];
+    calls::facts(engine, &[&question[..], names].concat()).await
+}
+
+/// The answer to [`FACTS`] in pieces, one for each image.
+///
+/// # Arguments
+///
+/// * `told` - The answer
+fn each(told: &str) -> Vec<&str> {
+    const START: &str = "id ";
+    let starts = told
+        .match_indices(START)
+        .map(|(at, _)| at)
+        .filter(|&at| at == 0 || told[..at].ends_with('\n'));
+    let starts: Vec<usize> = starts.collect();
+    let ends = starts.iter().skip(1).copied().chain([told.len()]);
+    let pieces = starts.iter().zip(ends);
+    pieces.map(|(&start, end)| &told[start..end]).collect()
+}
+
+/// The values of a fact.
+///
+/// # Arguments
+///
+/// * `told` - The answer to [`FACTS`] for one image
+/// * `fact` - The fact's name
+fn all<'a>(told: &'a str, fact: &'static str) -> impl Iterator<Item = &'a str> {
+    let lines = told.lines().filter_map(move |line| {
+        let (found, value) = line.trim().split_once(' ')?;
+        (found == fact).then_some(value.trim())
+    });
+    lines.filter(|value| !value.is_empty())
 }
 
 /// An image from the facts about it. Its size is still that of all of it.
@@ -107,13 +200,6 @@ async fn facts(engine: &Engine, name: &str) -> std::result::Result<Found, Shown>
 /// * `name` - Its name or id
 /// * `told` - The answer to [`FACTS`]
 fn found(name: &str, told: &str) -> Found {
-    let all = |fact: &'static str| {
-        let lines = told.lines().filter_map(move |line| {
-            let (found, value) = line.trim().split_once(' ')?;
-            (found == fact).then_some(value.trim())
-        });
-        lines.filter(|value| !value.is_empty())
-    };
     let purpose = purpose(name);
     let current = match purpose {
         Purpose::Base | Purpose::Php(_) => is_current(name),
@@ -124,12 +210,15 @@ fn found(name: &str, told: &str) -> Found {
         image: Image {
             name: name.to_string(),
             purpose,
-            bytes: all("size").find_map(|size| size.parse().ok()).unwrap_or(0),
-            created: all("created").find_map(time),
+            bytes: all(told, "size")
+                .find_map(|size| size.parse().ok())
+                .unwrap_or(0),
+            created: all(told, "created").find_map(time),
             current,
+            shared: false,
         },
-        id: all("id").next().unwrap_or(name).to_string(),
-        layers: all("layer").map(str::to_string).collect(),
+        id: all(told, "id").next().unwrap_or(name).to_string(),
+        layers: all(told, "layer").map(str::to_string).collect(),
     }
 }
 
@@ -177,16 +266,6 @@ pub(super) fn time(told: &str) -> Option<String> {
     is_time.then(|| time.to_string())
 }
 
-/// Whether a tag has only the characters a tag may have.
-///
-/// # Arguments
-///
-/// * `tag` - The tag
-pub(super) fn is_plain(tag: &str) -> bool {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
-    !tag.is_empty() && tag.bytes().all(plain)
-}
-
 /// Takes from each size that of the image it stands on.
 ///
 /// # Arguments
@@ -194,11 +273,8 @@ pub(super) fn is_plain(tag: &str) -> bool {
 /// * `images` - The images, each with the size of all of it
 fn add_up(images: &mut [Found]) {
     let below = |image: &Found| {
-        let stands_on = |other: &&Found| {
-            other.layers.len() < image.layers.len()
-                && !other.layers.is_empty()
-                && image.layers.starts_with(&other.layers)
-        };
+        let stands_on =
+            |other: &&Found| other.layers.len() < image.layers.len() && image.stands_on(other);
         let below = images.iter().filter(stands_on);
         let highest = below.max_by_key(|other| other.layers.len());
         highest.map_or(0, |other| other.image.bytes)

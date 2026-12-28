@@ -628,15 +628,19 @@ The images apvm makes in Docker or Podman for builds in a container, and leftove
 | Subcommand | Does |
 | ---------- | ---- |
 | `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers and volumes. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
-| `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too), leftover containers and volumes, without asking. No usable engine: exit 1, `container_unavailable` |
+| `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too), leftover containers and volumes, without asking, and names each. No usable engine: exit 1, `container_unavailable` |
 
 - Engine: Docker; Podman if Docker is missing or does not answer. Only that one is looked at;
   `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
+  `Address:` may be another machine (no user shown): `clean` removes there.
 - `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
   image in use (by any container) and its base, what may just be being made (under 10 minutes
   old). Run `clean` again later. This is no failure (exit 0).
-- The user's images, containers, volumes and build cache are never touched. Do not use
-  `docker image prune` or `docker system prune` for apvm's images.
+- `(0 B freed)` and `an image of yours has it too: removing it frees nothing`: the user's own tag,
+  or an image built on it, keeps the space.
+- The user's containers, volumes, build cache and images stay, but for two kinds of images without a
+  tag and container: one built `FROM` apvm's, and a pinned `alpine`/`php` pulled by its digest.
+  Tag them to keep them. Do not use `docker image prune` or `docker system prune` for apvm's images.
 
 ```sh
 apvm container status
@@ -1328,7 +1332,8 @@ symlink to `~/.claude/skills`, both rows name one directory (the second marked
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repos) — remove those per project
 with `apvm skill uninstall` (both targets by default) *before* uninstalling
 the binary. If apvm has images in Docker or Podman (asked for 5 s at most), the plan ends with
-`Build images stay in docker: remove them first with 'apvm container clean'` (`--json`: a `hint`).
+`Build images stay in docker: remove them before with 'apvm container clean', or afterwards with
+'docker image rm <each image>'` (`--json`: a `hint`). That command removes nothing else.
 
 - **Unix:** `unlink(2)` — kernel keeps the inode alive until the process exits.
 - **Windows:** renames the `.exe` aside and spawns a helper with

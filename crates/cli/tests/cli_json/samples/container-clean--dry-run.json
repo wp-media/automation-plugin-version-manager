@@ -13,7 +13,8 @@
         "php": null,
         "bytes": "<BYTES>",
         "created": "<TIME>",
-        "current": false
+        "current": false,
+        "shared": false
       },
       {
         "tag": "localhost/apvm-build:0123456789ab-php8.4",
@@ -21,7 +22,8 @@
         "php": "8.4",
         "bytes": "<BYTES>",
         "created": "<TIME>",
-        "current": false
+        "current": false,
+        "shared": false
       },
       {
         "tag": "docker.io/library/php@<PHP-7.4>",
@@ -29,12 +31,16 @@
         "php": null,
         "bytes": "<BYTES>",
         "created": "<TIME>",
-        "current": true
+        "current": true,
+        "shared": false
       }
     ],
-    "containers_removed": 2,
-    "volumes_removed": 0,
-    "bytes_removed": 315000000,
+    "containers_removed": [
+      "apvm-build-1-01234567",
+      "apvm-image-2-89abcdef"
+    ],
+    "volumes_removed": [],
+    "bytes_freed": 315000000,
     "kept": [
       {
         "kind": "container",

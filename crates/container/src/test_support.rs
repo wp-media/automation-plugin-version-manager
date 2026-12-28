@@ -63,8 +63,9 @@ impl FakeEngine {
     ///
     /// * `images` - The images, a row for each: `name|label|age|id|size|layers|tags`.
     ///   `name` is `<none>` for one without a name, `label` is `yes` for one
-    ///   with apvm's label, `age` is in seconds, `layers` and `tags` are
-    ///   separated by commas
+    ///   with apvm's label, `copy` for one that was committed from a container
+    ///   of apvm's, `age` is in seconds, `layers` and `tags` are separated by
+    ///   commas. One with two names has two rows with the same id
     /// * `containers` - The containers: `id|name|label|state|age|image`, with
     ///   the age in the engine's words and the image's id
     pub fn store(&self, images: &[&str], containers: &[&str]) {
@@ -80,7 +81,8 @@ impl FakeEngine {
         }
     }
 
-    /// Adds a volume of apvm's to a store that lost its container long ago.
+    /// Adds a volume with apvm's label to a store, which lost its container
+    /// long ago.
     pub fn lose_volume(&self, name: &str) {
         fs::write(self.state.join("volumes"), format!("{name} 5\n")).expect("its store");
     }
@@ -146,13 +148,15 @@ impl FakeEngine {
 const STORE: [(&str, &str); 6] = [
     (
         "image-ls",
-        r#"nameless='' least=0
+        r#"nameless='' least=0 of='yes copy'
         for arg; do case $arg in
             dangling=true) nameless=yes ;;
             until=*) least=${arg#until=}; least=${least%s} ;;
+            label=dev.apvm.container=1) of=copy ;;
         esac; done
         while IFS='|' read -r name label age id _; do
-            [ "$label" = yes ] && [ "$age" -ge "$least" ] || continue
+            case $of in *"$label"*) ;; *) continue ;; esac
+            [ "$age" -ge "$least" ] || continue
             case $nameless$name in
                 'yes<none>') echo "$id" ;;
                 yes*) ;;
@@ -163,43 +167,47 @@ const STORE: [(&str, &str); 6] = [
     ),
     (
         "image-inspect",
-        r#"while IFS='|' read -r name _ _ id size layers tags; do
-            [ "$5" = "$name" ] || [ "$5" = "$id" ] || continue
-            case $4 in
-                *RepoTags*) echo "$tags" | tr , '\n' ;;
+        r#"format=$4 missing=''
+        shift 4
+        for wanted; do
+            row=$(awk -F'|' -v it="$wanted" '$1 == it || $4 == it { print; exit }' "$state/images")
+            [ -n "$row" ] || { missing=$wanted; continue; }
+            IFS='|' read -r name _ _ id size layers tags <<ROW
+$row
+ROW
+            case $format in
+                '{{range .RepoTags'*) echo "$tags" | tr , '\n' ;;
                 *)
                     printf 'id %s\nsize %s\ncreated "2026-12-27T10:20:30.5Z"\n' "$id" "$size"
-                    echo "$layers" | tr , '\n' | sed 's/^/layer /' ;;
+                    case $name in *@sha256:*) echo "digest $name" ;; esac
+                    echo "$tags" | tr , '\n' | sed 's/^/tag /'
+                    echo "$layers" | tr , '\n' | sed 's/^/layer /'
+                    echo ;;
             esac
-            exit 0
-        done <"$state/images"
-        fail "No such image: $5" 1"#,
+        done
+        [ -z "$missing" ] || fail "No such image: $missing" 1"#,
     ),
     (
         "image-rm",
-        r#"found=''
-        while IFS='|' read -r name _ _ id _; do
-            [ "$3" = "$name" ] || [ "$3" = "$id" ] || continue
-            found=$id
-        done <"$state/images"
+        r#"found=$(awk -F'|' -v it="$3" '$1 == it || $4 == it { print $4; exit }' "$state/images")
         [ -n "$found" ] || fail "No such image: $3" 1
         ! grep -q "|$found\$" "$state/containers" || fail "conflict: a container uses $3" 1
-        grep -v "|$found|" "$state/images" >"$state/left" || :
+        awk -F'|' -v it="$3" '$1 != it && $4 != it' "$state/images" >"$state/left"
         mv "$state/left" "$state/images""#,
     ),
     (
         "ps",
-        r#"image='' format=''
+        r#"images='' format=''
         for arg; do case $arg in
-            ancestor=*) image=${arg#ancestor=} ;;
+            ancestor=*) images="$images ${arg#ancestor=} " ;;
             label=dev.apvm.none) exit 0 ;;
             '{{'*) format=$arg ;;
         esac; done
         while IFS='|' read -r id name label status age of; do
-            case $image$format in
-                '{{.ID}} {{.State}} {{.RunningFor}}') [ "$label" != yes ] || echo "$id $status $age" ;;
-                '{{.ID}} {{.State}} {{.Names}}') [ "$label" != yes ] || echo "$id $status $name" ;;
-                "$of") echo "$id" ;;
+            case $format in
+                '{{.ID}} {{.Names}} {{.State}} {{.RunningFor}}')
+                    [ "$label" != yes ] || echo "$id $name $status $age" ;;
+                '') case $images in *" $of "*) echo "$id" ;; esac ;;
             esac
         done <"$state/containers""#,
     ),

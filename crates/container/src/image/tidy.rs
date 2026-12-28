@@ -6,9 +6,13 @@
 //! container uses; and none that is the user's: only what has apvm's label,
 //! or is one of the pinned images and has no tag.
 //!
-//! One exception: an image somebody built `FROM` one of apvm's inherits the
-//! label, as it does everything else that both engines tell. When such a one
-//! has lost its name and no container uses it, it goes too.
+//! The label alone does not tell: what somebody makes of apvm's images has it
+//! too. So one with a name counts only with a name of apvm's ([`tag_of`]), and
+//! one without only if it is no copy of a container ([`Nameless`]).
+//!
+//! Two exceptions, as nothing tells them apart: an image without a name that
+//! somebody built `FROM` one of apvm's, and a pinned one that somebody pulled
+//! by its digest and gave no tag. Both go when no container uses them.
 
 use std::time::Duration;
 
@@ -17,8 +21,8 @@ use tokio::time::timeout;
 use super::NAMES;
 use super::calls::answer;
 use super::recipe::{self, BASE_TAG, LABEL, REPOSITORY};
-use crate::Engine;
 use crate::shown::Shown;
+use crate::{Engine, held};
 
 /// How long all of a clean-up may take: an engine that hangs holds up no
 /// build.
@@ -96,8 +100,8 @@ pub(crate) async fn tidy(engine: &Engine, commits: &[String]) {
 /// * `engine` - The engine
 async fn remove_nameless(engine: &Engine) {
     match nameless(engine, Some(YOUNG)).await {
-        Ok(ids) => {
-            for id in &ids {
+        Ok(found) => {
+            for id in &found.ours {
                 let _ = remove(engine, &["image", "rm", id]).await;
             }
         }
@@ -105,7 +109,17 @@ async fn remove_nameless(engine: &Engine) {
     }
 }
 
-/// The ids of apvm's images that have no name.
+/// The ids of the images without a name that have apvm's label.
+#[derive(Debug, Default)]
+pub(crate) struct Nameless {
+    /// apvm's.
+    pub(crate) ours: Vec<String>,
+    /// The user's: copies of apvm's containers (`docker commit`). They have
+    /// the containers' label, which apvm takes off its own images.
+    pub(crate) copies: Vec<String>,
+}
+
+/// The images without a name that have apvm's label.
 ///
 /// # Arguments
 ///
@@ -115,9 +129,18 @@ async fn remove_nameless(engine: &Engine) {
 /// # Errors
 ///
 /// What the engine said instead.
-pub(crate) async fn nameless(engine: &Engine, age: Option<Duration>) -> Result<Vec<String>, Shown> {
+pub(crate) async fn nameless(engine: &Engine, age: Option<Duration>) -> Result<Nameless, Shown> {
     let start = ["image", "ls", "-q", "--no-trunc"];
-    list(engine, &start, age, &["--filter", "dangling=true"]).await
+    let all = list(engine, &start, age, &["--filter", "dangling=true"]).await?;
+    if all.is_empty() {
+        return Ok(Nameless::default());
+    }
+    let copied = format!("label={}", held::LABEL);
+    let copied = ["--filter", "dangling=true", "--filter", &copied];
+    let copied = answer(engine, &[&start[..], &copied].concat()).await?;
+    let is_copy = |id: &String| copied.lines().any(|copy| copy.trim() == id);
+    let (copies, ours) = all.into_iter().partition(is_copy);
+    Ok(Nameless { ours, copies })
 }
 
 /// The names of apvm's images, and of all that somebody built `FROM` one:
@@ -185,7 +208,7 @@ pub(super) async fn remove_untagged(engine: &Engine, image: &str) {
 ///
 /// * `engine` - The engine
 /// * `image` - Its name with its digest, or its id
-pub(crate) async fn is_untagged(engine: &Engine, image: &str) -> bool {
+async fn is_untagged(engine: &Engine, image: &str) -> bool {
     // It fails for an image that is not there
     let tags = answer(engine, &["image", "inspect", "--format", TAGS, image]).await;
     tags.is_ok_and(|tags| !has_tag(&tags))
@@ -198,8 +221,13 @@ pub(crate) async fn is_untagged(engine: &Engine, image: &str) -> bool {
 /// * `names` - The answer to [`TAGS`]. Docker 29 lists an image that was
 ///   loaded by its digest there too, as `name@sha256:…`
 fn has_tag(names: &str) -> bool {
-    let mut names = names.lines().map(str::trim);
-    names.any(|name| !name.is_empty() && !name.contains("@sha256:"))
+    names.lines().any(is_tag)
+}
+
+/// Whether a line of [`TAGS`] is a tag: see [`has_tag`].
+pub(crate) fn is_tag(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !name.contains("@sha256:")
 }
 
 /// [`Engine::remove_old_images`] for any age.
@@ -258,14 +286,27 @@ fn others<'a>(names: &'a [String], hash: &str) -> Vec<&'a str> {
     names.iter().map(String::as_str).filter(is_other).collect()
 }
 
-/// The tag in a name that apvm gives its images; `None` for another name.
+/// The tag in a name that apvm gives its images, of any version of apvm:
+/// `<12 hexadecimal digits>-base` or `…-php<version>`.
 ///
 /// # Arguments
 ///
 /// * `name` - The name
+///
+/// # Returns
+///
+/// `None` for another name: that image is the user's, whatever its label.
 pub(crate) fn tag_of(name: &str) -> Option<&str> {
     let tag = name.strip_prefix(REPOSITORY)?.strip_prefix(':')?;
-    (tag != "<none>").then_some(tag)
+    let (recipe, _) = tag.split_once('-')?;
+    let part = &tag[recipe.len()..];
+    let is_version = |version: &str| {
+        let mut numbers = version.split('.');
+        numbers.all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let is_part = part == BASE_TAG || part.strip_prefix("-php").is_some_and(is_version);
+    let is_ours = is_part && recipe.len() == 12 && recipe.bytes().all(held::is_hex);
+    is_ours.then_some(tag)
 }
 
 /// Whether a name of apvm's is that of a base.
@@ -328,35 +369,63 @@ mod tests {
     #[test]
     fn only_images_of_other_recipes_are_others() {
         let names = [
-            "localhost/apvm-build:aaa-base",
-            "localhost/apvm-build:bbb-base",
-            "localhost/apvm-build:aaa-php7.4",
-            "localhost/apvm-build:bbb-php8.4",
+            "localhost/apvm-build:aaaaaaaaaaaa-base",
+            "localhost/apvm-build:bbbbbbbbbbbb-base",
+            "localhost/apvm-build:aaaaaaaaaaaa-php7.4",
+            "localhost/apvm-build:bbbbbbbbbbbb-php8.4",
             "localhost/apvm-build:<none>",
-            "localhost/apvm-builder:bbb-base",
-            "mine:bbb-base",
+            "localhost/apvm-builder:bbbbbbbbbbbb-base",
+            "mine:bbbbbbbbbbbb-base",
             "<none>:<none>",
         ]
         .map(String::from);
         assert_eq!(
-            others(&names, "aaa"),
+            others(&names, "aaaaaaaaaaaa"),
             [
-                "localhost/apvm-build:bbb-base",
-                "localhost/apvm-build:bbb-php8.4"
+                "localhost/apvm-build:bbbbbbbbbbbb-base",
+                "localhost/apvm-build:bbbbbbbbbbbb-php8.4"
             ]
         );
     }
 
     #[test]
+    fn only_a_name_apvm_gives_has_a_tag() {
+        for tag in [
+            "0123456789ab-base",
+            "0123456789ab-php7.4",
+            "0123456789ab-php10",
+        ] {
+            assert_eq!(tag_of(&format!("{REPOSITORY}:{tag}")), Some(tag));
+        }
+        for tag in [
+            "",
+            "latest",
+            "<none>",
+            "mine-php7.4",
+            "0123456789ab",
+            "0123456789ab-",
+            "0123456789ab-php",
+            "0123456789ab-php7.",
+            "0123456789ab-php7.4-mine",
+            "0123456789ab-base2",
+            "0123456789AB-base",
+            "0123456789abc-base",
+        ] {
+            assert_eq!(tag_of(&format!("{REPOSITORY}:{tag}")), None, "{tag}");
+        }
+        assert_eq!(tag_of("mine/apvm-build:0123456789ab-base"), None);
+    }
+
+    #[test]
     fn a_base_is_told_from_the_images_on_it() {
         let name = |tag: &str| format!("{REPOSITORY}:{tag}");
-        let base = name("aaa-base");
-        assert!(is_base(&base) && !is_base(&name("aaa-php7.4")));
+        let base = name("aaaaaaaaaaaa-base");
+        assert!(is_base(&base) && !is_base(&name("aaaaaaaaaaaa-php7.4")));
         for (other, on) in [
-            ("aaa-php7.4", true),
-            ("aaa-base", false),
-            ("aaab-php7.4", false),
-            ("bbb-php7.4", false),
+            ("aaaaaaaaaaaa-php7.4", true),
+            ("aaaaaaaaaaaa-base", false),
+            ("aaaaaaaaaaab-php7.4", false),
+            ("bbbbbbbbbbbb-php7.4", false),
         ] {
             assert_eq!(is_on(&name(other), &base), on, "{other}");
         }

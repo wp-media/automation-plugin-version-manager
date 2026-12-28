@@ -12,6 +12,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine::{Engine, Kind};
+use crate::held::is_hex;
 
 /// The label of a volume; its value is when it was made, in seconds since 1970.
 const LABEL: &str = "dev.apvm.volume";
@@ -89,7 +90,9 @@ pub(super) async fn lost(engine: &Engine) -> Vec<String> {
     }
 }
 
-/// The name in a line `<name> <seconds>` if that volume is old.
+/// The name in a line `<name> <seconds>` if that volume is old and has a name
+/// that Docker gave it, 64 hexadecimal digits. One with a name of its own is
+/// the user's, whatever its label: tools that copy volumes copy labels too.
 ///
 /// # Arguments
 ///
@@ -98,7 +101,7 @@ pub(super) async fn lost(engine: &Engine) -> Vec<String> {
 fn is_lost(line: &str, now: u64) -> Option<&str> {
     let (name, made) = line.trim().split_once(' ')?;
     let made: u64 = made.parse().ok()?;
-    let is_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric());
+    let is_name = name.len() == 64 && name.bytes().all(is_hex);
     (is_name && now.saturating_sub(made) >= OLD).then_some(name)
 }
 
@@ -109,19 +112,29 @@ mod tests {
     #[test]
     fn only_a_volume_of_an_hour_or_more_is_lost() {
         const NOW: u64 = 1_800_000_000;
-        for (line, lost) in [
-            ("0a1b 1799996400", Some("0a1b")),
-            (" 0a1b 5 ", Some("0a1b")),
-            ("0a1b 1799996401", None),
-            ("0a1b 1800000000", None),
+        let name = "0a1b".repeat(16);
+        for (made, is_old) in [
+            ("1799996400", true),
+            ("5 ", true),
+            ("1799996401", false),
+            ("1800000000", false),
             // A clock that is ahead: not now
-            ("0a1b 1800009999", None),
-            ("0a1b", None),
-            ("0a1b x", None),
-            ("--force 5", None),
-            ("", None),
+            ("1800009999", false),
+            ("", false),
+            ("x", false),
         ] {
-            assert_eq!(is_lost(line, NOW), lost, "{line}");
+            let line = format!(" {name} {made}");
+            let lost = is_old.then_some(name.as_str());
+            assert_eq!(is_lost(&line, NOW), lost, "{made}");
+        }
+    }
+
+    #[test]
+    fn only_a_volume_that_docker_named_is_lost() {
+        let copy = format!("{}-copy", "0a1b".repeat(16));
+        let capitals = "0A1B".repeat(16);
+        for name in ["0a1b", "users-data", "--force", "", &copy, &capitals] {
+            assert_eq!(is_lost(&format!("{name} 5"), 1_800_000_000), None, "{name}");
         }
     }
 

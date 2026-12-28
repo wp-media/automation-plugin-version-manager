@@ -109,8 +109,8 @@ fn answer(
     delete_binary: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Reply, Failure> {
     show_plan(plan);
-    if let Some(engine) = plan.images_in {
-        console.note(HINT, &images_note(engine));
+    if let Some(stored) = &plan.images {
+        console.note(HINT, &images_note(stored));
     }
     if !yes {
         print_line("");
@@ -230,7 +230,7 @@ mod tests {
                 skills: [Claude, Agents]
                     .map(|target| GlobalSkill::new(target, self.skill(target)))
                     .into(),
-                images_in: None,
+                images: None,
             }
         }
 

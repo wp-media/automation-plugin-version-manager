@@ -205,7 +205,7 @@ fn image_rows(images: &[Image]) -> String {
             short(&image.name).to_string(),
             human_bytes(image.bytes),
             day.unwrap_or("-").to_string(),
-            remark(image).to_string(),
+            remark(image),
         ]
     };
     table("    ", &images.iter().map(row).collect::<Vec<_>>())
@@ -223,18 +223,25 @@ fn short(name: &str) -> &str {
     end.and_then(|end| name.get(..end)).unwrap_or(name)
 }
 
-/// What is special about an image; empty for one that this apvm uses.
+/// What is special about an image; empty for one that only this apvm uses.
 ///
 /// # Arguments
 ///
 /// * `image` - The image
-fn remark(image: &Image) -> &'static str {
-    match image.purpose {
+fn remark(image: &Image) -> String {
+    let origin = match image.purpose {
         Purpose::Base | Purpose::Php(_) if image.current => "",
         Purpose::Base | Purpose::Php(_) => "of another apvm version",
         Purpose::Nameless => "left over, without a name",
         Purpose::Download => "left over, a download",
-    }
+    };
+    let shared = if image.shared {
+        "an image of yours has it too: removing it frees nothing"
+    } else {
+        ""
+    };
+    let remarks = [origin, shared].into_iter().filter(|it| !it.is_empty());
+    remarks.collect::<Vec<_>>().join("; ")
 }
 
 /// The text of `clean`.
@@ -250,7 +257,8 @@ fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
         ("Removed", "Nothing was")
     };
     let (used, images) = (&cleaned.engine, &cleaned.images);
-    let is_nothing = images.is_empty() && cleaned.containers + cleaned.volumes == 0;
+    let is_nothing =
+        images.is_empty() && cleaned.containers.is_empty() && cleaned.volumes.is_empty();
     let mut text = if is_nothing && cleaned.kept.is_empty() {
         format!("Nothing to remove: apvm has nothing in {}.\n", used.kind)
     } else if is_nothing {
@@ -259,19 +267,42 @@ fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
         format!(
             "{verb} {} image(s) ({}), {} leftover container(s) and {} leftover volume(s) from {}.\n",
             images.len(),
-            human_bytes(size(images)),
-            cleaned.containers,
-            cleaned.volumes,
+            freed_text(images),
+            cleaned.containers.len(),
+            cleaned.volumes.len(),
             used.kind,
         )
     };
     text.push_str(&image_rows(images));
+    for (kind, names) in [
+        ("container", &cleaned.containers),
+        ("volume", &cleaned.volumes),
+    ] {
+        for name in names {
+            let _ = writeln!(text, "    {kind} {name}");
+        }
+    }
     if dry_run {
         text.push_str("  (dry run — nothing was deleted)\n");
     }
     text.push_str(&engine_lines(used));
     text.push_str(&kept_text(&cleaned.kept));
     text
+}
+
+/// The space that images take or, if the user has some of them too, what of it
+/// their removal frees.
+///
+/// # Arguments
+///
+/// * `images` - The images
+fn freed_text(images: &[Image]) -> String {
+    let space = human_bytes(freed(images));
+    if images.iter().any(|image| image.shared) {
+        format!("{space} freed")
+    } else {
+        space
+    }
 }
 
 /// What stays of apvm's and why, one line each; empty when nothing does.
@@ -299,6 +330,16 @@ fn kept_text(kept: &[Kept]) -> String {
 /// * `images` - The images
 fn size(images: &[Image]) -> u64 {
     images.iter().map(|image| image.bytes).sum()
+}
+
+/// The space that the removal of images frees.
+///
+/// # Arguments
+///
+/// * `images` - The images
+fn freed(images: &[Image]) -> u64 {
+    let alone = images.iter().filter(|image| !image.shared);
+    alone.map(|image| image.bytes).sum()
 }
 
 #[cfg(test)]

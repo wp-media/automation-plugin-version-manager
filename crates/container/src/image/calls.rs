@@ -40,13 +40,54 @@ pub(super) const KEPT: usize = 64 * 1024;
 ///
 /// Why it failed, or that it gave no answer in time.
 pub(crate) async fn answer(engine: &Engine, args: &[&str]) -> Result<String, Shown> {
+    match output(engine, args, KEPT).await? {
+        output if output.status.success() => Ok(text(&output)),
+        output => Err(message(&output)),
+    }
+}
+
+/// Asks for facts about several things, of which some may not be there: the
+/// engine tells the others, and fails.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `args` - The arguments of its program
+///
+/// # Returns
+///
+/// What it printed, and why it failed if it did.
+pub(crate) async fn facts(engine: &Engine, args: &[&str]) -> (String, Result<(), Shown>) {
+    /// Many images with many layers each.
+    const MOST: usize = 4 * 1024 * 1024;
+    match output(engine, args, MOST).await {
+        Ok(output) if output.status.success() => (text(&output), Ok(())),
+        Ok(output) => (text(&output), Err(message(&output))),
+        Err(said) => (String::new(), Err(said)),
+    }
+}
+
+/// What a program printed on stdout.
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Runs the engine's program to its end, within [`ANSWER_LIMIT`].
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `args` - The arguments
+/// * `kept` - How much is kept of what it prints
+///
+/// # Errors
+///
+/// That it did not run, or not in time.
+async fn output(engine: &Engine, args: &[&str], kept: usize) -> Result<Output, Shown> {
     let mut command = engine.command();
-    let running = apvm_process::output_tail(command.args(args), KEPT);
+    let running = apvm_process::output_tail(command.args(args), kept);
     match timeout(ANSWER_LIMIT, running).await {
-        Ok(Ok(tail)) if tail.output.status.success() => {
-            Ok(String::from_utf8_lossy(&tail.output.stdout).into_owned())
-        }
-        Ok(Ok(tail)) => Err(message(&tail.output)),
+        Ok(Ok(tail)) => Ok(tail.output),
         Ok(Err(error)) => Err(Shown::text(&error.to_string())),
         Err(_) => {
             let seconds = ANSWER_LIMIT.as_secs();

@@ -19,13 +19,16 @@ pub fn engine(sandbox: &Sandbox, name: &str) -> FakeEngine {
     fake
 }
 
+/// The volume of [`engine_with_images`], named as Docker does.
+pub const VOLUME: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
+
 /// [`engine`] with this apvm's base and PHP 7.4, the same of another version,
 /// a download, two containers and a volume that were left over, and images and a
 /// container of the user's.
 pub fn engine_with_images(sandbox: &Sandbox, name: &str) -> FakeEngine {
     let fake = engine(sandbox, name);
     fake.store(&images(), &[LEFT[0], LEFT[1], USERS]);
-    fake.lose_volume("0a1b2c");
+    fake.lose_volume(VOLUME);
     fake
 }
 
@@ -35,6 +38,31 @@ pub fn engine_at_work(sandbox: &Sandbox, name: &str) -> FakeEngine {
     let running = "0c0c0c0c0c0c|apvm-build-7-abcdef01|yes|running|8 seconds ago|sha256:c2";
     fake.store(&images(), &[LEFT[0], LEFT[1], USERS, running]);
     fake
+}
+
+/// [`engine`] with this apvm's base and PHP 7.4, to which the user gave a tag of
+/// their own, and a container of the user's that was made of a copy of one of
+/// apvm's, so it has apvm's label.
+pub fn engine_with_users_copies(sandbox: &Sandbox, name: &str) -> FakeEngine {
+    let fake = engine(sandbox, name);
+    let mut rows = images();
+    rows.retain(|row| row.contains(&recipe_hash()));
+    let copy = format!("debug:1|copy|{OLD}|sha256:c3|206000000|x,y,z,m|debug:1");
+    rows.push("me/tools:1|yes|3600|sha256:c2|205000000|x,y,z|me/tools:1");
+    rows.push(&copy);
+    let theirs = "0e0e0e0e0e0e|my-debugging|yes|exited|2 days ago|sha256:c3";
+    fake.store(&rows, &[theirs]);
+    fake
+}
+
+/// Makes a fake Podman work with another machine: with the connection `build`.
+/// The environment has to name it, as the sandbox gives Podman an address.
+pub fn make_remote(podman: &FakeEngine) {
+    let own = "echo 'apvm-remote true unix:///run/user/1000/podman/podman.sock'";
+    podman.answer("info", own);
+    let address = "ssh://qa:pw@build.example.test:22/run/user/1000/podman/podman.sock";
+    let connection = format!("echo 'apvm-connection false {address} build'");
+    podman.answer("system-connection", &connection);
 }
 
 /// Two containers that are left over.

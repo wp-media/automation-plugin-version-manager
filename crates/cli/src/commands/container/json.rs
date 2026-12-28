@@ -9,7 +9,7 @@ use serde::Serialize;
 use apvm_core::container::Error;
 use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Used};
 
-use super::size;
+use super::{freed, size};
 use crate::commands::inventory::Failure;
 use crate::commands::json::Reply;
 
@@ -78,6 +78,9 @@ struct ImageView<'a> {
     created: Option<&'a str>,
     /// Whether this version of apvm uses it.
     current: bool,
+    /// Whether an image of the user's has all of it too: removing it frees
+    /// nothing.
+    shared: bool,
 }
 
 /// What `clean` did, or would do.
@@ -90,12 +93,12 @@ struct CleanedView<'a> {
     engine: EngineView,
     /// The images that went.
     images_removed: Vec<ImageView<'a>>,
-    /// How many leftover containers went.
-    containers_removed: usize,
-    /// How many leftover volumes went.
-    volumes_removed: usize,
-    /// The size of the images that went.
-    bytes_removed: u64,
+    /// The names of the leftover containers that went.
+    containers_removed: &'a [String],
+    /// The names of the leftover volumes that went.
+    volumes_removed: &'a [String],
+    /// The space that frees: the images that went, without `shared` ones.
+    bytes_freed: u64,
     /// What stays of apvm's.
     kept: Vec<KeptView<'a>>,
 }
@@ -140,6 +143,7 @@ impl<'a> From<&'a Image> for ImageView<'a> {
             bytes,
             created,
             current,
+            shared,
         } = image;
         Self {
             tag: name,
@@ -151,6 +155,7 @@ impl<'a> From<&'a Image> for ImageView<'a> {
             bytes: *bytes,
             created: created.as_deref(),
             current: *current,
+            shared: *shared,
         }
     }
 }
@@ -232,9 +237,9 @@ pub fn cleaned(cleaned: &Cleaned, dry_run: bool) -> Result<Reply, Failure> {
         dry_run,
         engine: engine.into(),
         images_removed: images.iter().map(ImageView::from).collect(),
-        containers_removed: *containers,
-        volumes_removed: *volumes,
-        bytes_removed: size(images),
+        containers_removed: containers,
+        volumes_removed: volumes,
+        bytes_freed: freed(images),
         kept: kept.iter().map(KeptView::from).collect(),
     };
     Reply::document(&Document { container }, Ok(()))

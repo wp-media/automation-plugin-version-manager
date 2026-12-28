@@ -1,6 +1,6 @@
 //! Samples of `container`, all with a fake engine.
 
-use crate::common::engine::{engine, engine_at_work, engine_with_images};
+use crate::common::engine::{engine, engine_at_work, engine_with_images, engine_with_users_copies};
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::Scene;
 
@@ -34,6 +34,10 @@ pub const ROWS: &[Row] = &[
                 ..sample(at_work, &["--dry-run"])
             },
             Sample {
+                case: "shared",
+                ..sample(with_users_copies, &[])
+            },
+            Sample {
                 case: "nothing",
                 ..sample(empty, &[])
             },
@@ -64,6 +68,13 @@ fn at_work() -> Option<Scene> {
 fn podman() -> Option<Scene> {
     let scene = Scene::bare()?;
     engine(scene.sandbox(), "podman");
+    Some(scene)
+}
+
+/// A Docker with images of apvm's that the user gave a tag of their own.
+fn with_users_copies() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    engine_with_users_copies(scene.sandbox(), "docker");
     Some(scene)
 }
 

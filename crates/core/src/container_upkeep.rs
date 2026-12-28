@@ -2,7 +2,7 @@
 //! and Node.js: [`apvm_container::upkeep`], with apvm's credentials kept out
 //! of the engine's program.
 
-use apvm_container::upkeep::{self, Cleaned, Status};
+use apvm_container::upkeep::{self, Cleaned, Status, Stored};
 use apvm_container::{Kind, Result};
 
 use crate::commands::trust::CREDENTIAL_ENV_VARS;
@@ -17,13 +17,13 @@ pub async fn container_status(wanted: Option<Kind>) -> Status {
     upkeep::status(wanted, &CREDENTIAL_ENV_VARS).await
 }
 
-/// That engine, if it has images of apvm's: see
+/// The names of apvm's images in that engine, if it has any: see
 /// [`upkeep::engine_with_images`]. Limit the time it may take.
 ///
 /// # Arguments
 ///
 /// * `wanted` - As for [`container_status`]
-pub async fn engine_with_images(wanted: Option<Kind>) -> Option<Kind> {
+pub async fn engine_with_images(wanted: Option<Kind>) -> Option<Stored> {
     upkeep::engine_with_images(wanted, &CREDENTIAL_ENV_VARS).await
 }
 
