@@ -714,13 +714,24 @@ async fn it_ends_by_itself_at_its_limits() {
 async fn why_it_ended_is_known_before_its_many_files_are_removed() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
-    let limits = Limits {
-        time: Duration::from_secs(30),
-        ..Limits::of(None)
+    // It must end after all files are there. A slow machine needs more than
+    // 30 s for them, and gets a second try with more time
+    let run = async |seconds| {
+        let limits = Limits {
+            time: Duration::from_secs(seconds),
+            ..Limits::of(None)
+        };
+        let container = start_within(&engine, limits).await;
+        let many = "seq 200000 | xargs touch; echo made; sleep 600";
+        let (code, out, _) = step(&container, "/work", many).await;
+        (container, code, out)
     };
-    let mut container = start_within(&engine, limits).await;
-    let many = "seq 200000 | xargs touch; echo made; sleep 60";
-    let (code, out, _) = step(&container, "/work", many).await;
+    let (mut container, mut code, mut out) = run(30).await;
+    if out != "made" {
+        println!("not all files within 30 s: once more");
+        container.finish().await;
+        (container, code, out) = run(180).await;
+    }
     assert_eq!(out, "made", "too slow for this test");
     let error = container.failure("npm ci", code).await.expect("a reason");
     assert_eq!(error.to_string(), "the container ended during 'npm ci'");
