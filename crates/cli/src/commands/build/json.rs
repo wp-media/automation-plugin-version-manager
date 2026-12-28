@@ -20,11 +20,12 @@ use apvm_core::build::progress::BuildEvent;
 use apvm_core::deploy::BUILD_FAILED;
 use apvm_core::git::RefSource;
 use apvm_core::{
-    Apvm, ArtifactOrigin, BuildOutput, Error, ForkInfo, LocalOrigin, ProducedArtifact, ResolvedRef,
+    Apvm, ArtifactOrigin, BuildOutput, ContainerOrigin, Error, ForkInfo, LocalOrigin,
+    ProducedArtifact, ResolvedRef,
 };
 
 use super::approval::{Ask, BUILD_LIMITS, raise_advice};
-use super::{BuildArgs, BuildFailure, SourceArgs, View, reference_line};
+use super::{BuildArgs, BuildFailure, BuildSetup, SourceArgs, View, reference_line};
 use crate::commands::inventory::{Console, Failure, HINT, Note};
 use crate::commands::json::Reply;
 
@@ -148,6 +149,20 @@ pub struct Built {
     from_repo: Option<String>,
     /// The name of the license in the zip; `null` without one.
     license: Option<String>,
+    /// The container it was built in; `null` for a build on the system and a
+    /// release.
+    container: Option<Container>,
+}
+
+/// The container that files were built in. Both are `null` when all of them
+/// came from the cache, which only knows that there was one; else they are
+/// about the files built now.
+#[derive(Debug, Serialize)]
+struct Container {
+    /// The PHP in it (`7.4`).
+    php: Option<String>,
+    /// The engine that ran it: `docker` or `podman`.
+    engine: Option<&'static str>,
 }
 
 /// A resolved git reference.
@@ -264,8 +279,7 @@ impl Built {
             local,
             from_repo,
             license,
-            // Nobody can ask for one yet (container-builds plan, P5.1).
-            container: _,
+            container,
         } = output;
         let BuildResult {
             artifacts,
@@ -293,6 +307,18 @@ impl Built {
             local: local.as_ref().map(Local::from),
             from_repo: from_repo.clone(),
             license: license.clone(),
+            container: container.as_ref().map(Container::from),
+        }
+    }
+}
+
+impl From<&ContainerOrigin> for Container {
+    /// The view of `origin`.
+    fn from(origin: &ContainerOrigin) -> Self {
+        let ContainerOrigin { php, engine } = origin;
+        Self {
+            php: php.map(|php| php.to_string()),
+            engine: engine.map(|engine| engine.name()),
         }
     }
 }
@@ -424,7 +450,7 @@ fn document(
 ///
 /// * `args` - The command
 /// * `apvm` - The apvm instance
-/// * `licenses` - The license file, read only for `--license`
+/// * `setup` - The license file and the container settings
 /// * `verbose` - `--verbose`
 /// * `all_terminals` - Whether stdin, stdout and stderr are all terminals
 /// * `ask` - Asks whether untrusted code may be built
@@ -436,7 +462,7 @@ fn document(
 pub(super) async fn reply(
     args: &BuildArgs,
     apvm: &Apvm,
-    licenses: &Path,
+    setup: BuildSetup<'_>,
     verbose: bool,
     all_terminals: bool,
     ask: Ask<'_>,
@@ -448,7 +474,7 @@ pub(super) async fn reply(
         notes: Some(notes.clone()),
         all_terminals,
     };
-    let result = args.run(apvm, licenses, &view, ask).await;
+    let result = args.run(apvm, setup, &view, ask).await;
     if let Ok((_, output)) = &result {
         view.warn_of_key(output);
     }
@@ -466,8 +492,9 @@ pub(super) async fn reply(
     }
 }
 
-/// The failure of a build. When it reached a time limit that can be raised,
-/// how to is told too: the text output has it in the error's line.
+/// The failure of a build. The option that raises the time limit it reached is
+/// told too, as a hint; the text output has that in the error. What helps when
+/// there was no container is the failure's own ([`Failure::command`]).
 ///
 /// # Arguments
 ///

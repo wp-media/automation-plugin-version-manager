@@ -54,7 +54,7 @@ fn document(reply: Result<Reply, Failure>) -> Value {
 fn inside_a_container_status_says_so_and_clean_is_refused() {
     let status = without(Error::InsideContainer);
     assert_eq!(
-        status_text(&status),
+        status_text(&status, None),
         format!(
             "Container engine: not used here\n  {}\n",
             Error::InsideContainer
@@ -85,7 +85,7 @@ fn inside_a_container_status_says_so_and_clean_is_refused() {
 fn an_engine_that_cannot_be_used_is_named_with_all_its_error_says() {
     let detail = Shown::text("one\ntwo");
     let error = Error::NoPermission { detail };
-    let text = status_text(&without(error.clone()));
+    let text = status_text(&without(error.clone()), None);
     assert!(
         text.starts_with("Container engine: docker (not usable)\n  your user may not use Docker"),
         "{text}"
@@ -107,7 +107,7 @@ fn an_engine_elsewhere_is_told_without_its_user() {
         leftover_volumes: 0,
     };
     assert_eq!(
-        status_text(&status),
+        status_text(&status, None),
         "Container engine: docker (ready)\n  Context: prod\\u{a}x\n  \
          Address: ssh://[REDACTED]@example.test\n  Images: none\n"
     );
@@ -126,7 +126,7 @@ fn a_reason_of_several_lines_stays_with_its_item() {
             said: Some(Shown::text("one\ntwo")),
         },
     };
-    let text = cleaned_text(&cleaned(vec![kept.clone()]), true);
+    let text = cleaned_text(&cleaned(vec![kept.clone()]), None, true);
     let end = "  Left 1 item(s) in place:\n    - localhost/apvm-build:x-base: \
                the engine did not remove it: one\n      two\n";
     assert!(text.ends_with(end), "{text}");

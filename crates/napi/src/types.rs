@@ -2175,6 +2175,7 @@ mod tests {
     #[test]
     fn the_cost_of_an_image_is_no_event_for_javascript_yet() {
         let event = BuildEvent::ContainerImage(apvm_core::container::image::Cost {
+            engine: apvm_core::container::Kind::Docker,
             download: 1,
             peak: 2,
             kept: 1,

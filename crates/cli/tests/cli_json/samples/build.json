@@ -38,6 +38,7 @@
   },
   "from_repo": null,
   "license": null,
+  "container": null,
   "output_dir": "<SCRATCH>/out",
   "notices": [
     {

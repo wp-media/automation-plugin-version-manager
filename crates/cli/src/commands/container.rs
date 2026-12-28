@@ -18,6 +18,10 @@ use super::inventory::{Console, Failure, table};
 use super::json::Reply;
 
 mod json;
+mod settings;
+
+use settings::with_advice;
+pub use settings::{ContainerSettings, engine_advice, engine_named};
 
 /// Arguments for the `container` command.
 #[derive(Args, Debug)]
@@ -32,8 +36,9 @@ pub struct ContainerArgs {
 pub enum ContainerAction {
     /// Show the engine apvm uses, and its images there with their sizes
     ///
-    /// The engine is Docker or, if that does not answer, Podman. Exits 0 also
-    /// when there is none.
+    /// The engine is the one that `container-engine` in config names, else
+    /// Docker or, if that cannot be used, Podman. Exits 0 also when there is
+    /// none.
     Status,
     /// Remove apvm's images, and its leftover containers and volumes
     ///
@@ -55,25 +60,37 @@ impl ContainerArgs {
 
     /// The command's `--json` answer ([`json`]).
     ///
+    /// # Arguments
+    ///
+    /// * `wanted` - The only engine to use, if the user chose one
+    ///
     /// # Errors
     ///
     /// Those of [`clean`], and of [`Reply::document`].
-    pub async fn reply(&self) -> Result<Reply, Failure> {
+    pub async fn reply(&self, wanted: Option<Kind>) -> Result<Reply, Failure> {
         match self.action() {
-            ContainerAction::Status => json::status(&container_status(None).await),
-            ContainerAction::Clean { dry_run } => json::cleaned(&clean(dry_run).await?, dry_run),
+            ContainerAction::Status => json::status(&container_status(wanted).await),
+            ContainerAction::Clean { dry_run } => {
+                json::cleaned(&clean(wanted, dry_run).await?, dry_run)
+            }
         }
     }
 
     /// Execute the command, its text printed on stdout.
     ///
+    /// # Arguments
+    ///
+    /// * `wanted` - As for [`Self::reply`]
+    ///
     /// # Errors
     ///
     /// Those of [`clean`].
-    pub async fn execute(&self) -> Result<(), Failure> {
+    pub async fn execute(&self, wanted: Option<Kind>) -> Result<(), Failure> {
         let text = match self.action() {
-            ContainerAction::Status => status_text(&container_status(None).await),
-            ContainerAction::Clean { dry_run } => cleaned_text(&clean(dry_run).await?, dry_run),
+            ContainerAction::Status => status_text(&container_status(wanted).await, wanted),
+            ContainerAction::Clean { dry_run } => {
+                cleaned_text(&clean(wanted, dry_run).await?, wanted, dry_run)
+            }
         };
         Console::with_terminal(|console| console.print(&text));
         Ok(())
@@ -84,13 +101,14 @@ impl ContainerArgs {
 ///
 /// # Arguments
 ///
+/// * `wanted` - The only engine to use, if the user chose one
 /// * `dry_run` - Remove nothing
 ///
 /// # Errors
 ///
 /// [`refused`].
-async fn clean(dry_run: bool) -> Result<Cleaned, Failure> {
-    clean_containers(None, dry_run).await.map_err(refused)
+async fn clean(wanted: Option<Kind>, dry_run: bool) -> Result<Cleaned, Failure> {
+    clean_containers(wanted, dry_run).await.map_err(refused)
 }
 
 /// The failure of a clean-up without an engine to clean. The errors of a build
@@ -104,10 +122,16 @@ fn refused(error: Error) -> Failure {
         Error::InsideContainer => "nothing was removed: apvm runs inside a container, where it \
              uses no engine. Run this on the machine that has one"
             .to_string(),
-        Error::NoEngine { .. } => "nothing was removed: neither Docker nor Podman is installed \
-             (looked for 'docker' and 'podman' on PATH)"
+        Error::NoEngine { wanted: None } => "nothing was removed: neither Docker nor Podman is \
+             installed (looked for 'docker' and 'podman' on PATH)"
             .to_string(),
-        _ => error.to_string(),
+        Error::NoEngine {
+            wanted: Some(engine),
+        } => format!(
+            "nothing was removed: the chosen container engine {engine} is not installed \
+             ('{engine}' is not on PATH; 'apvm config unset container-engine' chooses none)"
+        ),
+        _ => with_advice(&error),
     };
     Failure::Container {
         message,
@@ -120,13 +144,14 @@ fn refused(error: Error) -> Failure {
 /// # Arguments
 ///
 /// * `status` - What was found
-fn status_text(status: &Status) -> String {
+/// * `wanted` - The engine the user chose, if any
+fn status_text(status: &Status, wanted: Option<Kind>) -> String {
     let used = match &status.engine {
         Ok(used) => used,
         Err(error) => return problem_text(error),
     };
     let mut text = format!("Container engine: {} (ready)\n", used.kind);
-    text.push_str(&engine_lines(used));
+    text.push_str(&engine_lines(used, wanted));
     if status.images.is_empty() {
         text.push_str("  Images: none\n");
     } else {
@@ -158,7 +183,7 @@ fn problem_text(error: &Error) -> String {
             format!("{engine} (not usable)")
         }),
     };
-    let why = error.to_string().replace('\n', "\n  ");
+    let why = with_advice(error).replace('\n', "\n  ");
     format!("Container engine: {engine}\n  {why}\n")
 }
 
@@ -168,7 +193,8 @@ fn problem_text(error: &Error) -> String {
 /// # Arguments
 ///
 /// * `used` - The engine
-fn engine_lines(used: &Used) -> String {
+/// * `wanted` - The engine the user chose, if any
+fn engine_lines(used: &Used, wanted: Option<Kind>) -> String {
     let mut text = String::new();
     if let Some(context) = &used.context {
         let _ = writeln!(text, "  Context: {context}");
@@ -177,8 +203,9 @@ fn engine_lines(used: &Used) -> String {
         let _ = writeln!(text, "  Address: {address}");
     }
     if let Some(other) = used.other {
-        // Docker is asked first: it is the other one only if it failed
-        let silent = if other == Kind::Docker {
+        // Docker is asked first: it is the other one only if it failed, or if
+        // the user chose Podman, when nobody asked it
+        let silent = if other == Kind::Docker && wanted.is_none() {
             ", but cannot be used"
         } else {
             ""
@@ -249,8 +276,9 @@ fn remark(image: &Image) -> String {
 /// # Arguments
 ///
 /// * `cleaned` - What went, or would go
+/// * `wanted` - The engine the user chose, if any
 /// * `dry_run` - Whether nothing was removed
-fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
+fn cleaned_text(cleaned: &Cleaned, wanted: Option<Kind>, dry_run: bool) -> String {
     let (verb, nothing) = if dry_run {
         ("Would remove", "Nothing would be")
     } else {
@@ -285,7 +313,7 @@ fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
     if dry_run {
         text.push_str("  (dry run — nothing was deleted)\n");
     }
-    text.push_str(&engine_lines(used));
+    text.push_str(&engine_lines(used, wanted));
     text.push_str(&kept_text(&cleaned.kept));
     text
 }

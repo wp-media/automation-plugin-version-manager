@@ -32,6 +32,9 @@ pub struct ContainerRequest {
     /// The only engine to use; `None` (the default): the first that can be
     /// used, Docker before Podman.
     pub engine: Option<Kind>,
+    /// Whether the user chose an engine that this apvm does not know
+    /// ([`unknown_engine`](Self::unknown_engine)).
+    pub is_engine_unknown: bool,
 }
 
 impl ContainerRequest {
@@ -45,6 +48,16 @@ impl ContainerRequest {
     #[must_use]
     pub fn engine(mut self, engine: Option<Kind>) -> Self {
         self.engine = engine;
+        self
+    }
+
+    /// The user chose an engine that this apvm does not know, maybe for a newer
+    /// one. The build is refused once it needs an engine
+    /// ([`UnknownEngine`](Failure::UnknownEngine)); a release that is
+    /// downloaded and a build from the cache need none.
+    #[must_use]
+    pub fn unknown_engine(mut self) -> Self {
+        self.is_engine_unknown = true;
         self
     }
 }

@@ -20,6 +20,18 @@
       "value": "false",
       "source": "file",
       "masked": false
+    },
+    {
+      "key": "container",
+      "value": "true",
+      "source": "file",
+      "masked": false
+    },
+    {
+      "key": "container-engine",
+      "value": "docker",
+      "source": "file",
+      "masked": false
     }
   ]
 }

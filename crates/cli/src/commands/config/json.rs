@@ -25,7 +25,8 @@ use crate::sanitize::{SanitizeResult, sanitize_value};
 const CONFIG_FAILED: &str = "config_failed";
 
 /// What the document says of a key apvm does not know.
-const UNKNOWN_KEY: &str = "unknown config key: use token, cache-dir or cache";
+const UNKNOWN_KEY: &str =
+    "unknown config key: use token, cache-dir, cache, container or container-engine";
 
 /// Where the config file is: the document of `config path`.
 #[derive(Serialize)]
@@ -215,6 +216,11 @@ fn valid_values(key: ConfigKey) -> &'static str {
              ('apvm config unset cache-dir' goes back to the default one)"
         }
         ConfigKey::Cache => "refused value for cache: use true or false",
+        ConfigKey::Container => "refused value for container: use true or false",
+        ConfigKey::ContainerEngine => {
+            "refused value for container-engine: use docker or podman \
+             ('apvm config unset container-engine' goes back to whichever answers)"
+        }
     }
 }
 
@@ -336,6 +342,8 @@ mod tests {
                 setting("token", "ghp_***...MNOP", "file", true),
                 setting("cache-dir", &cache_dir, "default", false),
                 setting("cache", "true", "default", false),
+                setting("container", "false", "default", false),
+                {"key": "container-engine", "value": null, "source": "default", "masked": false},
             ]})
         );
     }
@@ -413,6 +421,14 @@ mod tests {
             ),
             (set_to("token", "  "), valid_values(ConfigKey::Token)),
             (set_to("cache-dir", ""), valid_values(ConfigKey::CacheDir)),
+            (
+                set_to("container", TYPED),
+                valid_values(ConfigKey::Container),
+            ),
+            (
+                set_to("container-engine", TYPED),
+                valid_values(ConfigKey::ContainerEngine),
+            ),
         ] {
             let ran = home.run(action);
             let error = json!({"code": "invalid_input", "message": message, "problems": []});

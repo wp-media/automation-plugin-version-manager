@@ -137,7 +137,9 @@ apvm wp install -s <site> <plugin> HEAD --repo ~/src/plugin-fork      # or build
   step that reads one of them (e.g. registry auth set through these variables,
   a git dependency over the SSH agent) fails. Only these variables are
   removed; it is not a sandbox: the scripts still run as you, with your files
-  (`~/.npmrc`, Composer's `auth.json`, SSH keys) reachable.
+  (`~/.npmrc`, Composer's `auth.json`, SSH keys) reachable. `--container` keeps
+  them away from those, not from your network
+  ([SKILL.md](../SKILL.md#in-a-container---container)).
 - The clone must hold the same plugin (`… is not a <plugin> repository: <file>
   missing at the built commit` otherwise).
 - `wp install --repo` asks once the plan is confirmed, before any site is

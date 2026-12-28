@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "container_unavailable",
+    "message": "docker is installed but does not answer: Cannot connect to the daemon\nStart it (Docker Desktop, OrbStack or Colima: open or start it; Linux: sudo systemctl start docker; Podman on macOS or Windows: podman machine start) and try again",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ d644828"
+    },
+    {
+      "kind": "hint",
+      "message": "Or use --no-container: it builds on this machine, with your permissions"
+    }
+  ]
+}

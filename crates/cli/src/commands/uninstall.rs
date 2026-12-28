@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
+use apvm_core::container::Kind;
 use apvm_core::container::upkeep::Stored;
 use apvm_core::engine_with_images;
 use apvm_core::error::{Error, Result};
@@ -225,11 +226,15 @@ struct Plan {
 
 /// What there is to remove, and what stays. Changes nothing.
 ///
+/// # Arguments
+///
+/// * `engine` - The container engine the user chose, if any
+///
 /// # Errors
 ///
 /// [`Error::Uninstall`] when the running binary or its directory cannot be
 /// told.
-async fn plan() -> Result<Plan> {
+async fn plan(engine: Option<Kind>) -> Result<Plan> {
     let exe_path = resolve_exe_path()?;
     let bin_dir = resolve_bin_dir(&exe_path)?;
     let skills = group_by_identity(super::skill::detect_global_installations(), entry_identity);
@@ -237,7 +242,7 @@ async fn plan() -> Result<Plan> {
         exe_path,
         bin_dir,
         skills,
-        images: timeout(ENGINE_PATIENCE, engine_with_images(None))
+        images: timeout(ENGINE_PATIENCE, engine_with_images(engine))
             .await
             .unwrap_or_default(),
     })
@@ -577,6 +582,7 @@ fn show_cancelled() {
 /// # Arguments
 ///
 /// * `skip_confirm` - `--yes`: do not ask
+/// * `engine` - The container engine the user chose, if any
 /// * `console` - The run's console (`main`'s): the question, and notices for
 ///   the document
 ///
@@ -585,9 +591,10 @@ fn show_cancelled() {
 /// Those of [`json::reply`].
 pub async fn reply(
     skip_confirm: bool,
+    engine: Option<Kind>,
     console: &mut Console<'_>,
 ) -> std::result::Result<Reply, Failure> {
-    json::reply(skip_confirm, console).await
+    json::reply(skip_confirm, engine, console).await
 }
 
 /// Execute the uninstall command.
@@ -596,6 +603,7 @@ pub async fn reply(
 ///
 /// * `skip_confirm` - If `true`, skip the interactive confirmation prompt
 ///   (equivalent to the `-y` / `--yes` flag).
+/// * `engine` - The container engine the user chose, if any
 ///
 /// # Steps
 ///
@@ -611,8 +619,8 @@ pub async fn reply(
 /// # Errors
 ///
 /// Returns `Error::Uninstall` for all uninstall-specific failures.
-pub async fn execute(skip_confirm: bool) -> Result<()> {
-    let plan = plan().await?;
+pub async fn execute(skip_confirm: bool, engine: Option<Kind>) -> Result<()> {
+    let plan = plan(engine).await?;
     show_plan(&plan);
     if !skip_confirm && !confirmed()? {
         show_cancelled();

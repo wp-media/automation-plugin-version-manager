@@ -83,6 +83,7 @@ fn enough(engine: Kind, cost: Cost, free: u64, folder: &Path) -> Result<()> {
     let before = Space {
         free,
         needed,
+        reserve: RESERVE,
         path: Shown::line(&folder.to_string_lossy()),
     };
     Err(Error::DiskFull {

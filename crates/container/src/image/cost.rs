@@ -3,7 +3,7 @@
 use std::fmt;
 
 use super::recipe::Part;
-use crate::Php;
+use crate::{Kind, Php};
 
 /// 10⁶ bytes.
 const MB: u64 = 1_000_000;
@@ -11,11 +11,13 @@ const MB: u64 = 1_000_000;
 /// The step of the shown numbers.
 const STEP: u64 = 10;
 
-/// What making the missing images costs, in bytes. Shown, it is the middle of
-/// a sentence, rounded up to 10 MB: `about 90 MB to download, 370 MB of disk
-/// while it is made, 210 MB kept`.
+/// What making the missing images costs, in bytes, and which engine keeps them.
+/// Shown, it is the middle of a sentence, rounded up to 10 MB: `about 90 MB to
+/// download, 370 MB of disk while it is made, 210 MB kept`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cost {
+    /// The engine that makes and keeps them.
+    pub engine: Kind,
     /// What is downloaded.
     pub download: u64,
     /// The most disk it takes while it is made, with what is kept.
@@ -29,9 +31,11 @@ impl Cost {
     ///
     /// # Arguments
     ///
+    /// * `engine` - The engine
     /// * `download`, `peak`, `kept` - In MB
-    const fn mb(download: u64, peak: u64, kept: u64) -> Self {
+    const fn mb(engine: Kind, download: u64, peak: u64, kept: u64) -> Self {
         Self {
+            engine,
             download: download * MB,
             peak: peak * MB,
             kept: kept * MB,
@@ -42,38 +46,42 @@ impl Cost {
     /// amd64 and arm64 with Docker 29, which keeps each layer twice,
     /// compressed and unpacked; the larger numbers, and some room, as packages
     /// grow. The peak has the PHP on its way in it, a file of this machine.
-    /// Podman needs less disk.
+    /// Podman needs less disk, and has no table of its own.
     ///
     /// # Arguments
     ///
+    /// * `engine` - The engine
     /// * `part` - The image
-    const fn of(part: Part) -> Self {
-        match part {
-            Part::Base => Self::mb(56, 190, 168),
-            Part::Php(Php::V7_4) => Self::mb(34, 195, 37),
-            Part::Php(Php::V8_0) => Self::mb(37, 205, 38),
-            Part::Php(Php::V8_1) => Self::mb(41, 235, 48),
-            Part::Php(Php::V8_2) => Self::mb(43, 240, 50),
-            Part::Php(Php::V8_3) => Self::mb(45, 250, 52),
-            Part::Php(Php::V8_4) => Self::mb(49, 265, 54),
-            Part::Php(Php::V8_5) => Self::mb(52, 315, 63),
-        }
+    const fn of(engine: Kind, part: Part) -> Self {
+        let (download, peak, kept) = match part {
+            Part::Base => (56, 190, 168),
+            Part::Php(Php::V7_4) => (34, 195, 37),
+            Part::Php(Php::V8_0) => (37, 205, 38),
+            Part::Php(Php::V8_1) => (41, 235, 48),
+            Part::Php(Php::V8_2) => (43, 240, 50),
+            Part::Php(Php::V8_3) => (45, 250, 52),
+            Part::Php(Php::V8_4) => (49, 265, 54),
+            Part::Php(Php::V8_5) => (52, 315, 63),
+        };
+        Self::mb(engine, download, peak, kept)
     }
 
     /// The cost of several images, made one after the other.
     ///
     /// # Arguments
     ///
+    /// * `engine` - The engine
     /// * `parts` - The images in that order
     ///
     /// # Returns
     ///
     /// `None` for no image.
-    pub(super) fn of_all(parts: &[Part]) -> Option<Self> {
+    pub(super) fn of_all(engine: Kind, parts: &[Part]) -> Option<Self> {
         parts
             .iter()
-            .map(|&part| Self::of(part))
+            .map(|&part| Self::of(engine, part))
             .reduce(|before, next| Self {
+                engine,
                 download: before.download + next.download,
                 // What was made before stays while the next one is made
                 peak: before.peak.max(before.kept + next.peak),
@@ -99,15 +107,19 @@ impl fmt::Display for Cost {
 mod tests {
     use super::*;
 
+    const DOCKER: Kind = Kind::Docker;
     const PHP: Part = Part::Php(Php::V7_4);
 
     #[test]
     fn only_what_is_missing_is_counted() {
-        assert_eq!(Cost::of_all(&[]), None);
-        assert_eq!(Cost::of_all(&[PHP]), Some(Cost::mb(34, 195, 37)));
+        assert_eq!(Cost::of_all(DOCKER, &[]), None);
         assert_eq!(
-            Cost::of_all(&[Part::Base, PHP]),
-            Some(Cost::mb(56 + 34, 168 + 195, 168 + 37))
+            Cost::of_all(DOCKER, &[PHP]),
+            Some(Cost::mb(DOCKER, 34, 195, 37))
+        );
+        assert_eq!(
+            Cost::of_all(DOCKER, &[Part::Base, PHP]),
+            Some(Cost::mb(DOCKER, 56 + 34, 168 + 195, 168 + 37))
         );
     }
 
@@ -115,19 +127,20 @@ mod tests {
     fn the_peak_may_be_that_of_the_first_image() {
         // As the base's is, should a PHP ever take little
         let (big, small) = (Part::Php(Php::V8_5), Part::Php(Php::V7_4));
-        let cost = Cost::of_all(&[big, small]).expect("a cost");
+        let cost = Cost::of_all(DOCKER, &[big, small]).expect("a cost");
         assert_eq!(cost.peak, 315 * MB);
     }
 
     #[test]
     fn the_cost_is_told_rounded_up() {
-        let both = Cost::of_all(&[Part::Base, PHP]).expect("a cost");
+        let both = Cost::of_all(DOCKER, &[Part::Base, PHP]).expect("a cost");
         assert_eq!(
             both.to_string(),
             "about 90 MB to download, 370 MB of disk while it is made, 210 MB kept"
         );
         for (bytes, shown) in [(1, 10), (10 * MB, 10), (10 * MB + 1, 20)] {
             let cost = Cost {
+                engine: DOCKER,
                 download: bytes,
                 peak: bytes,
                 kept: bytes,
@@ -146,7 +159,8 @@ mod tests {
                 download,
                 peak,
                 kept,
-            } = Cost::of(part);
+                ..
+            } = Cost::of(DOCKER, part);
             assert!(0 < download && download < kept && kept < peak, "{part:?}");
         }
     }

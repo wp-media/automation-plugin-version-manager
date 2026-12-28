@@ -27,6 +27,7 @@
   "local": null,
   "from_repo": null,
   "license": "reseller",
+  "container": null,
   "output_dir": "<SCRATCH>/out",
   "notices": [
     {

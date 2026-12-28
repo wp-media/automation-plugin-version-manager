@@ -85,6 +85,24 @@ impl FakeEngine {
         }
     }
 
+    /// Makes it an engine that builds: the steps of a build run on this machine,
+    /// in a folder that stands for `/work`. It has no image at first, and makes
+    /// what is asked for without a download.
+    pub fn builds(&self) {
+        fs::write(self.state.join("mounts"), PODMAN_MOUNTS).expect("its mounts");
+        for (call, script) in BUILDS {
+            self.answer(call, script);
+        }
+    }
+
+    /// The process of each container that an engine of [`Self::builds`]
+    /// started so far: as long as it is there, so is the container.
+    pub fn containers_processes(&self) -> Vec<String> {
+        let pid = |n| fs::read_to_string(self.of_call(n, "pid")).ok();
+        let pids = (1..=self.calls().len()).filter_map(pid);
+        pids.map(|pid| pid.trim().to_string()).collect()
+    }
+
     /// Adds a volume with apvm's label to a store, which lost its container
     /// long ago.
     pub fn lose_volume(&self, name: &str) {
@@ -147,6 +165,56 @@ impl FakeEngine {
         self.state.join("calls").join(n.to_string()).join(file)
     }
 }
+
+/// The answers of an engine that builds: [`FakeEngine::builds`]. Its images are
+/// those that were committed. In a container that becomes an image nothing
+/// happens.
+const BUILDS: [(&str, &str); 6] = [
+    (
+        "image-ls",
+        r#"case "$*" in *dangling*|*until=*) exit 0 ;; esac
+        cat "$state/images" 2>/dev/null || :"#,
+    ),
+    ("image-inspect", "exit 1"),
+    ("pull", ":"),
+    (
+        "commit",
+        r#"for name; do :; done; echo "$name" >>"$state/images""#,
+    ),
+    (
+        "run",
+        r#"echo $$ >"$CALL/pid"
+        case "$*" in *keeper*) hold ready ;; *) hold up ;; esac"#,
+    ),
+    (
+        "exec",
+        r##"for last; do :; done
+        case "$*" in
+            *" apvm-image-"*)
+                if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; fi
+                exit 0 ;;
+            *mountinfo*) cat "$state/mounts"; exit 0 ;;
+        esac
+        work=$state/work
+        here() { printf '%s' "$1" | sed "s#/work#$work#g"; }
+        until [ "$1" = sh ] || [ "$1" = find ] || [ "$1" = cat ]; do
+            if [ "$1" = -e ]; then export "$(here "$2")"; shift; fi
+            shift
+        done
+        left=$#
+        while [ "$left" -gt 0 ]; do
+            set -- "$@" "$(here "$1")"
+            shift
+            left=$((left - 1))
+        done
+        cd /
+        if [ "$1" = find ]; then
+            "$@" | tr '\000' '\n' | sed "s#$work#/work#" | tr '\n' '\000'
+        else
+            exec "$@"
+        fi"##,
+    ),
+];
 
 /// The answers of an engine with a store: [`FakeEngine::store`].
 const STORE: [(&str, &str); 6] = [

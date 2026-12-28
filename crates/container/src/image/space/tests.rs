@@ -11,6 +11,7 @@ const LOCAL: Option<&str> = Some("unix:///var/run/docker.sock");
 
 /// What the image of a test costs.
 const COST: Cost = Cost {
+    engine: Kind::Docker,
     download: 1,
     peak: 2,
     kept: 1,
@@ -142,6 +143,7 @@ fn an_image_needs_its_peak_and_a_reserve() {
         let before = Some(Space {
             free,
             needed,
+            reserve: 1024 * 1024 * 1024,
             path: Shown::line("/var/lib/docker"),
         });
         let error = Error::DiskFull {

@@ -31,6 +31,14 @@ pub enum Error {
         wanted: Option<Kind>,
     },
 
+    /// The user chose an engine that this apvm does not know. For the caller,
+    /// who read the choice; the text does not repeat it.
+    #[error(
+        "the chosen container engine is neither docker nor podman: \
+         choose one of them, or no engine"
+    )]
+    UnknownEngine,
+
     /// An engine is installed, but fails or does not answer in time.
     #[error(
         "{engine} is installed but does not answer: {detail}\n\
@@ -186,6 +194,7 @@ impl Error {
         match self {
             Self::InsideContainer => "insideContainer",
             Self::NoEngine { .. } => "noEngine",
+            Self::UnknownEngine => "unknownEngine",
             Self::NotRunning { .. } => "notRunning",
             Self::NoPermission { .. } => "noPermission",
             Self::NotDocker { .. } => "notDocker",
@@ -208,6 +217,7 @@ impl Error {
         match self {
             Self::InsideContainer
             | Self::NoEngine { .. }
+            | Self::UnknownEngine
             | Self::NotRunning { .. }
             | Self::NoPermission { .. }
             | Self::NotDocker { .. }
@@ -231,7 +241,10 @@ impl Error {
             | Self::DiskFull { engine, .. }
             | Self::Died { engine, .. }
             | Self::BadResult { engine, .. } => Some(*engine),
-            Self::InsideContainer | Self::PhpUnknown { .. } | Self::NotSupported { .. } => None,
+            Self::InsideContainer
+            | Self::UnknownEngine
+            | Self::PhpUnknown { .. }
+            | Self::NotSupported { .. } => None,
         }
     }
 }
@@ -281,8 +294,10 @@ impl ImageCause {
 pub struct Space {
     /// The free bytes.
     pub free: u64,
-    /// The bytes needed.
+    /// The bytes needed, with the reserve.
     pub needed: u64,
+    /// The part of them that has to stay free for the build.
+    pub reserve: u64,
     /// The engine's data folder.
     pub path: Shown,
 }
@@ -379,13 +394,24 @@ fn listed(paths: &[Shown]) -> String {
 /// * `before` - What was found before the build
 fn disk_full(engine: Kind, before: Option<&Space>) -> String {
     match before {
-        Some(Space { free, needed, path }) => format!(
-            "the engine's disk has {} free ({path}), and the build needs {}: \
-             free some space ({engine} system df shows what uses it)",
-            size(*free),
+        Some(Space {
+            free,
+            needed,
+            reserve,
+            path,
+        }) => {
             // Rounded up, so it is never the number that is free
-            size(needed.saturating_add(step_of(*needed) - 1)),
-        ),
+            let up = |bytes: u64| size(bytes.saturating_add(step_of(bytes) - 1));
+            format!(
+                "the engine's disk has {} free ({path}), and making the build image needs {}: \
+                 {} for the image, and {} that stay free for the build. \
+                 Free some space ({engine} system df shows what uses it)",
+                size(*free),
+                up(*needed),
+                up(needed.saturating_sub(*reserve)),
+                up(*reserve),
+            )
+        }
         None => "the build was stopped: less than 1 GiB is free on the engine's disk".to_string(),
     }
 }
@@ -492,9 +518,16 @@ mod tests {
         let space = |free, needed| Space {
             free,
             needed,
+            reserve: 1_073_741_824,
             path: Shown::line("/var/lib/docker\n"),
         };
         vec![
+            (
+                Error::UnknownEngine,
+                "unknownEngine",
+                None,
+                "the chosen container engine is neither docker nor podman: choose one of them, or no engine".into(),
+            ),
             (
                 Error::InsideContainer,
                 "insideContainer",
@@ -613,7 +646,7 @@ mod tests {
                 Error::DiskFull { engine: podman, before: Some(space(987_654_321, 1_450_000_001)) },
                 "diskFull",
                 Some(podman),
-                "the engine's disk has 987 MB free (/var/lib/docker), and the build needs 1.5 GB: free some space (podman system df shows what uses it)".into(),
+                "the engine's disk has 987 MB free (/var/lib/docker), and making the build image needs 1.5 GB: 377 MB for the image, and 1.1 GB that stay free for the build. Free some space (podman system df shows what uses it)".into(),
             ),
             (
                 Error::DiskFull { engine: docker, before: None },
@@ -701,6 +734,7 @@ mod tests {
                 "noPermission",
                 "notDocker",
                 "tooOld",
+                "unknownEngine",
             ]
             .contains(&reason);
             let code = if unavailable {
@@ -722,7 +756,15 @@ mod tests {
             (12_000_000_000, u64::MAX, ("12.0 GB", "18446744073.7 GB")),
         ] {
             let path = Shown::line("/d");
-            let text = disk_full(Kind::Docker, Some(&Space { free, needed, path }));
+            let text = disk_full(
+                Kind::Docker,
+                Some(&Space {
+                    free,
+                    needed,
+                    reserve: 0,
+                    path,
+                }),
+            );
             assert!(text.contains(&format!("has {} free", shown.0)), "{text}");
             assert!(text.contains(&format!("needs {}:", shown.1)), "{text}");
         }

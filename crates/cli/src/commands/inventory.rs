@@ -37,6 +37,7 @@ use apvm_sites::{Code, EntityKind, Error, INVENTORY_VERSION, Inventory, Problem,
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::commands::build::container::advice;
 use crate::commands::build::json::Built;
 use crate::prompt;
 use crate::status::{warn_line, yellow};
@@ -350,7 +351,9 @@ impl std::fmt::Display for Failure {
             Self::Core(error) | Self::Redacted { error, .. } => write!(f, "{error}"),
             Self::Command { error, .. } => {
                 write!(f, "{error}")?;
-                command_remedy(error).map_or(Ok(()), |remedy| write!(f, "\n  {remedy}"))
+                command_remedies(error)
+                    .iter()
+                    .try_for_each(|remedy| write!(f, "\n  {remedy}"))
             }
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedies } => {
@@ -440,9 +443,9 @@ impl Failure {
             Self::Remedied { error, remedies } => {
                 remedy(error).iter().chain(remedies).cloned().collect()
             }
-            Self::Command { error, .. } => command_remedy(error)
-                .map(String::from)
+            Self::Command { error, .. } => command_remedies(error)
                 .into_iter()
+                .map(String::from)
                 .collect(),
             _ => Vec::new(),
         }
@@ -708,13 +711,13 @@ fn remedy(error: &Error) -> Option<String> {
 }
 
 /// What the user can do about a [`Failure::Command`]'s `error`, when its
-/// message does not say it.
-fn command_remedy(error: &apvm_core::Error) -> Option<&'static str> {
+/// message does not say it, one line each.
+fn command_remedies(error: &apvm_core::Error) -> Vec<&'static str> {
     match error {
         apvm_core::Error::License(LicenseError::Exists { .. }) => {
-            Some("pass --replace to replace it")
+            vec!["pass --replace to replace it"]
         }
-        _ => None,
+        _ => advice(error),
     }
 }
 

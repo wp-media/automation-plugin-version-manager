@@ -11,8 +11,9 @@ use tempfile::TempDir;
 use apvm_core::Config;
 use apvm_core::build::plugins::{BackWPupBuilder, ImagifyBuilder};
 
-use super::super::OriginArgs;
+use super::super::{BuildContainerArgs, OriginArgs};
 use super::*;
+use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::Recorder;
 use crate::commands::json::finish;
 
@@ -36,6 +37,7 @@ fn args() -> BuildArgs {
         timeout: 3600,
         step_timeout: 1800,
         origin: OriginArgs::default(),
+        container: BuildContainerArgs::default(),
     }
 }
 
@@ -107,6 +109,7 @@ fn a_plain_build_has_every_field() {
             "local": null,
             "from_repo": null,
             "license": null,
+            "container": null,
         })
     );
 }
@@ -116,6 +119,24 @@ fn a_licensed_build_names_its_license() {
     let mut output = output();
     output.license = Some("reseller".into());
     assert_eq!(document_of(&args(), &output)["license"], "reseller");
+}
+
+#[test]
+fn a_build_in_a_container_tells_what_is_known_of_it() {
+    use apvm_core::container::{Kind, Php};
+    let mut output = output();
+    for (php, engine, shown) in [
+        (
+            Some(Php::V7_4),
+            Some(Kind::Podman),
+            json!({"php": "7.4", "engine": "podman"}),
+        ),
+        // From the cache
+        (None, None, json!({"php": null, "engine": null})),
+    ] {
+        output.container = Some(ContainerOrigin { php, engine });
+        assert_eq!(document_of(&args(), &output)["container"], shown);
+    }
 }
 
 #[test]
@@ -535,16 +556,11 @@ async fn run_untrusted(answer: Option<bool>, verbose: bool) -> (Recorder, Vec<St
         notices: Vec::new(),
     };
     let licenses = dir.path().join("no-licenses.json");
-    let answered = reply(
-        &args,
-        &apvm,
-        &licenses,
-        verbose,
-        false,
-        &mut ask,
-        &mut console,
-    )
-    .await;
+    let setup = BuildSetup {
+        licenses: &licenses,
+        containers: &ContainerSettings::default(),
+    };
+    let answered = reply(&args, &apvm, setup, verbose, false, &mut ask, &mut console).await;
     finish(answered, &mut console).expect_err("nothing is built");
     let notices = console.notices;
     let recorder = Recorder {
@@ -613,7 +629,11 @@ async fn the_text_output_has_the_reference_once() {
         };
         let licenses = dir.path().join("no-licenses.json");
         let mut yes = |_: &str| Ok(Some(true));
-        let ran = args.run(&apvm, &licenses, &view, &mut yes).await;
+        let setup = BuildSetup {
+            licenses: &licenses,
+            containers: &ContainerSettings::default(),
+        };
+        let ran = args.run(&apvm, setup, &view, &mut yes).await;
         assert!(matches!(ran, Err(BuildFailure::Core(_))), "refused");
         return;
     }
