@@ -833,7 +833,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `SourceRepoApprovalStale`        | `InvalidArg`      | Other GitHub repository approved for another commit; `err.code` is the variant's name, with `repo`, `approved`, `current` |
 | `ReleaseNotFound`                | `InvalidArg`      | No release for given tag          |
 | `NoMatchingReleaseAssets`        | `InvalidArg`      | No matching variant assets        |
-| `ReleasesNotAvailable`           | `InvalidArg`      | Plugin doesn't support releases   |
+| `ReleasesNotAvailable`           | `InvalidArg`      | apvm downloads no releases of this plugin |
 | `Config`                          | `InvalidArg`      | Invalid configuration             |
 | `License`                        | `InvalidArg`; `GenericFailure` for a file that cannot be read | A [license](#licenses) that is not stored or not for the project, a stored key in another option beside it, or a refused license file; what was given is never repeated |
 | `Storage`                        | `InvalidArg` for invalid input or a missing source file; `GenericFailure` otherwise | Artifact store errors |
@@ -841,7 +841,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
 | `BuildTimedOut`                  | `GenericFailure`  | The build reached a [time limit](#time-limits); `err.code` is the variant's name, with `timeoutMs` and `step` (`null`: the whole build) |
 | `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
-| `PlatformUnsupported`            | `GenericFailure`  | Host platform not supported       |
+| `PlatformUnsupported`            | `GenericFailure`  | The plugin cannot be built on this platform (`installBuild()`: before any site is contacted); a release is downloaded all the same |
 | `Cache`                          | `GenericFailure`  | `warmCache()` of an untrusted fork PR (such builds are never cached) |
 | `Update`, `Uninstall`, `Skill`   | `GenericFailure`  | CLI-only, mapped for completeness |
 

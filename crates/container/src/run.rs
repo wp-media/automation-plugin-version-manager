@@ -323,6 +323,12 @@ impl Listed {
 }
 
 impl Container {
+    /// The engine it runs in.
+    #[must_use]
+    pub const fn engine(&self) -> Kind {
+        self.engine
+    }
+
     /// Folders, files and devices of this machine that the engine's own
     /// settings put into the container, as paths in there: `volumes`, `mounts`
     /// and `devices` of Podman's `containers.conf`, and `mounts.conf`. Always
@@ -598,7 +604,8 @@ const CGROUPNS: &str = "--cgroupns=private";
 /// drops every limit), `env_host`, `env`. `--no-hosts` keeps the names in this
 /// machine's `/etc/hosts` out, and the empty `/run/secrets` what distributions
 /// mount there with `mounts.conf`, such as Red Hat's subscription. For what no
-/// option undoes: [`Container::added_mounts`]. Needs Podman 4.
+/// option undoes: [`Container::added_mounts`]. Needs Podman 4, and Podman's own
+/// program: [`Engine::find`] refuses everything else.
 ///
 /// # Arguments
 ///

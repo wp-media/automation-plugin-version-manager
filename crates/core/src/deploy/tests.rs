@@ -22,7 +22,7 @@ use apvm_sites::{Code, Inventory, PluginHint, SessionOptions, VariantDetection, 
 use zip::write::SimpleFileOptions;
 
 use super::*;
-use crate::build::plugins::{BuildArtifact, BuildVariant, Builder};
+use crate::build::plugins::{BuildArtifact, BuildVariant, Builder, VersionRequirement};
 use crate::build::progress::BuildStep;
 use crate::build::{ArtifactOrigin, BuildContext, BuildResult};
 use crate::git::{RefSource, ResolvedRef};
@@ -1000,6 +1000,7 @@ fn errors_have_the_stable_code_of_their_cause() {
             head_repo: None,
             head_label: None,
             commit: None,
+            in_container: false,
         },
         Error::ForkApprovalStale {
             pr: 7,
@@ -1020,6 +1021,7 @@ fn unapproved_local_code_is_not_approved_and_an_unusable_repo_is_invalid_input()
         origin: None,
         reason: Box::new(crate::git::UntrustedReason::NoOrigin),
         commit: "b".repeat(40),
+        in_container: false,
     };
     assert_eq!(error_code(&untrusted), NOT_APPROVED);
     let moved = Error::LocalApprovalStale {
@@ -1044,11 +1046,13 @@ fn source_repo_refusals_are_not_approved_and_bad_repos_invalid_input() {
             repo: "o/r".into(),
             reference: "pr:1".into(),
             commit: Some("b".repeat(40)),
+            in_container: false,
         },
         Error::SourceRepoNotTrusted {
             repo: "o/r".into(),
             reference: "develop".into(),
             commit: None,
+            in_container: false,
         },
         Error::SourceRepoApprovalStale {
             repo: "o/r".into(),
@@ -1928,20 +1932,96 @@ fn only_what_is_surely_built_is_checked_for_a_container() {
     };
     // Backwpup has releases, but no container build
     for git_ref in ["release:latest", "5.6.8", "v5.6.8"] {
-        let checked = request("backwpup", git_ref).check_container(&registry);
+        let checked = request("backwpup", git_ref).check_possible(&registry);
         assert!(checked.is_ok(), "{git_ref}: {checked:?}");
     }
     let local = request("backwpup", "5.6.8").local(Some(LocalSource::new("/src")));
     let other = GitHubRepo::parse("jay/backwpup").expect("a name");
     let other = request("backwpup", "5.6.8").from_repo(Some(other));
     for build in [request("backwpup", "tag:v5.6.8"), local, other] {
-        let refused = build.check_container(&registry).expect_err("a build");
+        let refused = build.check_possible(&registry).expect_err("a build");
         assert!(matches!(refused, Error::Container { .. }), "{refused:?}");
-        let on_system = build.container(None).check_container(&registry);
+        let on_system = build.container(None).check_possible(&registry);
         assert!(on_system.is_ok(), "{on_system:?}");
     }
-    let unknown = request("nope", "5.6.8").check_container(&registry);
+    let unknown = request("nope", "5.6.8").check_possible(&registry);
     assert!(matches!(unknown, Err(Error::ProjectNotFound(_))));
+}
+
+/// Cannot be built on this platform, as Imagify on Windows.
+struct Elsewhere;
+
+impl Builder for Elsewhere {
+    fn version_requirement(&self) -> VersionRequirement {
+        VersionRequirement::Embedded
+    }
+    fn ensure_platform_supported(&self) -> Result<()> {
+        Err(Error::PlatformUnsupported {
+            project: "elsewhere".into(),
+            platform: "here".into(),
+            reason: "Build it elsewhere.".into(),
+        })
+    }
+    fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+        Vec::new()
+    }
+    fn supports_container(&self) -> bool {
+        true
+    }
+    fn setup_commands(&self) -> Vec<BuildStep> {
+        Vec::new()
+    }
+    fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_build_this_platform_cannot_do_is_refused_before_any_site() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut apvm = apvm(dir.path());
+    let unused = Declaring {
+        variants: Vec::new(),
+        slug: None,
+    };
+    apvm.registry.register(Project {
+        has_releases: true,
+        builder: Box::new(Elsewhere),
+        ..project("elsewhere", unused)
+    });
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    let build = |git_ref: &str| BuildPackageRequest::new("elsewhere", git_ref);
+    for git_ref in ["develop", "tag:v1.0.0", "pr:7"] {
+        let refused = build(git_ref).check_possible(&apvm.registry);
+        let refused = refused.expect_err(git_ref);
+        assert!(
+            matches!(refused, Error::PlatformUnsupported { .. }),
+            "{refused:?}"
+        );
+        // Its site is unknown: `Error::Sites` would mean that the planner ran
+        let request = InstallBuildRequest::new(build(git_ref), Targets::new().with_sites(["shop"]));
+        let error = apvm
+            .install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+            .await
+            .expect_err(git_ref);
+        assert!(
+            matches!(error, Error::PlatformUnsupported { .. }),
+            "{error:?}"
+        );
+        // A container needs nothing of the platform
+        let inside = build(git_ref).container(Some(ContainerRequest::new()));
+        if !crate::container::inside_container() {
+            assert!(inside.check_possible(&apvm.registry).is_ok());
+        }
+    }
+    for git_ref in ["release:v1.0.0", "1.0.0", "v1.0.0"] {
+        let download = build(git_ref).check_possible(&apvm.registry);
+        assert!(download.is_ok(), "{git_ref}: {download:?}");
+    }
 }
 
 /// Compile-time check: napi runs `install_build` on its runtime.

@@ -8,6 +8,10 @@ use std::time::Duration;
 
 use crate::image::recipe;
 
+/// What a Podman without settings of its own tells of the mounts of apvm's
+/// containers. A line more is a mount or a device that its settings add.
+pub const PODMAN_MOUNTS: &str = include_str!("run/fixtures/podman-5.4-rootless.txt");
+
 /// What the names of this apvm's images have in common: the hash of their
 /// recipe.
 #[must_use]

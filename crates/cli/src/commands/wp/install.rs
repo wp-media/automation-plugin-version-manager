@@ -549,7 +549,8 @@ impl InstallArgs {
     /// # Errors
     ///
     /// The first refused zip; a release reference with `--from-repo`
-    /// (`invalid_input`); the build's declaration refused; a zip and the
+    /// (`invalid_input`); the build's declaration refused; a plugin that
+    /// cannot be built on this platform (`build_failed`); a zip and the
     /// build of one slug (`variant_conflict`).
     async fn prepare(
         &self,
@@ -563,7 +564,9 @@ impl InstallArgs {
         let build = match build {
             Some((source, request)) => {
                 build::refuse_release_from_repo(request)?;
-                Some((source, request, build::declared(registry, source)?))
+                let declared = build::declared(registry, source)?;
+                request.check_possible(registry)?;
+                Some((source, request, declared))
             }
             None => None,
         };

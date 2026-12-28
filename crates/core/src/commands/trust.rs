@@ -15,6 +15,10 @@
 //! without the credential variables in the build commands' environment
 //! ([`CREDENTIAL_ENV_VARS`]).
 //!
+//! A build in a container passes the same gates: its scripts do not reach this
+//! machine's files, but the network, and the sites that get the zip. Only the
+//! refusal is worded for it ([`Error::ForkNotApproved`]'s `in_container`).
+//!
 //! Approved untrusted builds are never stored in the artifact cache: the
 //! cache is keyed by project, commit and version only, so a stored fork
 //! build could later be served as `commit:<sha>` (no fork, no gate) or
@@ -38,9 +42,9 @@ use crate::projects::Project;
 /// (`SSH_AUTH_SOCK`), which also serves the site-deployment `ssh`
 /// connections.
 ///
-/// Not a sandbox: such code still runs as the user. Every other variable
-/// (cloud credentials included) and the user's files stay reachable: SSH
-/// keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s own login.
+/// Not a sandbox: on the system such code still runs as the user. Every other
+/// variable (cloud credentials included) and the user's files stay reachable:
+/// SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s own login.
 pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -170,7 +174,8 @@ pub enum ForkApproval {
 ///
 /// # Errors
 ///
-/// - [`Error::ForkNotApproved`] for a fork PR and [`ForkApproval::Deny`].
+/// - [`Error::ForkNotApproved`] for a fork PR and [`ForkApproval::Deny`],
+///   worded for a build on the system.
 /// - [`Error::ForkApprovalStale`] for a fork PR and a
 ///   [`ForkApproval::Commit`] that is not its full resolved SHA, or when
 ///   that SHA is unknown (the approval can't be bound to a commit).
@@ -221,7 +226,8 @@ pub fn ensure_fork_approved(resolved: &ResolvedRef, approval: &ForkApproval) -> 
 ///
 /// [`Error::LocalRepoNotTrusted`] for an untrusted repository and
 /// [`ForkApproval::Deny`] or a [`ForkApproval::Commit`] of another (or a
-/// partial) SHA; it names the commit to approve.
+/// partial) SHA; it names the commit to approve and is worded for a build on
+/// the system.
 pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkApproval) -> Result<()> {
     let LocalTrust::Untrusted(repo) = trust else {
         return Ok(());
@@ -234,6 +240,7 @@ pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkAppro
             origin: repo.origin.clone(),
             reason: Box::new(repo.reason.clone()),
             commit: sha.to_string(),
+            in_container: false,
         }),
     }
 }
@@ -282,6 +289,7 @@ pub(crate) fn ensure_source_repo_approved(
             repo: other.full_name.clone(),
             reference: resolved.input.clone(),
             commit: current.map(str::to_string),
+            in_container: false,
         }),
     }
 }
@@ -398,6 +406,7 @@ fn not_approved(pr: u64, fork: &ForkInfo, commit: Option<&str>) -> Error {
         head_repo: fork.head_repo.clone(),
         head_label: fork.head_label.clone(),
         commit: commit.map(str::to_string),
+        in_container: false,
     }
 }
 
@@ -546,7 +555,7 @@ mod tests {
         let err = ensure_fork_approved(&fork, &ForkApproval::Deny).unwrap_err();
         assert!(matches!(
             &err,
-            Error::ForkNotApproved { pr: 9172, head_repo: None, head_label: None, commit: Some(c) }
+            Error::ForkNotApproved { pr: 9172, head_repo: None, head_label: None, commit: Some(c), .. }
                 if c == SHA
         ));
         assert!(
@@ -563,6 +572,7 @@ mod tests {
             head_repo,
             head_label,
             commit,
+            ..
         } = &err
         else {
             panic!("expected ForkNotApproved, got {err:?}");
@@ -698,6 +708,7 @@ mod tests {
             origin,
             reason,
             commit,
+            ..
         } = &err
         else {
             panic!("expected LocalRepoNotTrusted, got {err:?}");
@@ -1023,6 +1034,7 @@ mod tests {
             repo,
             reference,
             commit,
+            ..
         } = &err
         else {
             panic!("expected SourceRepoNotTrusted, got {err:?}");

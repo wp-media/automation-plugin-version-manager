@@ -83,7 +83,7 @@ describe('fail-fast rejections carry a code and an actionable message', () => {
     ]) {
       const err = await rejection(call());
       expect(err.code).toBe('InvalidArg');
-      expect(err.message).toMatch(/^Project 'wp-rocket' does not have GitHub Releases/);
+      expect(err.message).toMatch(/^apvm does not download releases of 'wp-rocket'\./);
       expect(err.message).toContain('tag:v3.17.0');
     }
   });

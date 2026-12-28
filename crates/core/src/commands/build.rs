@@ -1372,7 +1372,7 @@ impl<'a> BuildCommand<'a> {
     ///
     /// Orchestrates the phases and delegates the work (all private helpers):
     /// 1. Registry lookup + platform-support check (for a build in a
-    ///    container: whether that is possible; after step 3 if it
+    ///    container: whether that is possible; either after step 3 if it
     ///    [may be a download](crate::may_download_release)) + private-repo auth check
     ///    (all fail-fast, before any network or git work). Every later step
     ///    reads the repository identity from one `BuildTarget` (the
@@ -1522,18 +1522,17 @@ impl<'a> BuildCommand<'a> {
         let project_info = self.registry.get(&request.project)?;
 
         // Fail fast if this project cannot be built on the current platform,
-        // BEFORE any network or git work. An unsupported host (e.g. Imagify on
-        // Windows, whose packaging script needs a Unix toolchain) gets an
-        // instant, actionable error instead of failing deep inside the build.
-        // What a container cannot do only counts for a build: what may be a
-        // download waits until that is known (3c).
-        let checks_later = request.container.is_some()
-            && container::may_download_release(
-                project_info,
-                &request.git_ref,
-                request.local.as_ref(),
-                request.from_repo.as_ref(),
-            );
+        // or in the container asked for, BEFORE any network or git work. An
+        // unsupported host (e.g. Imagify on Windows, whose packaging script needs
+        // a Unix toolchain) gets an instant, actionable error instead of failing
+        // deep inside the build. A download needs neither: what may be one waits
+        // until that is known (3c).
+        let checks_later = container::may_download_release(
+            project_info,
+            &request.git_ref,
+            request.local.as_ref(),
+            request.from_repo.as_ref(),
+        );
         if !checks_later {
             self.ensure_possible(&request, project_info)?;
         }
@@ -1633,7 +1632,8 @@ impl<'a> BuildCommand<'a> {
     }
 
     /// Check that `project` can be built where `request` wants it: on this
-    /// platform, or in a container, which needs nothing of the platform.
+    /// platform, or in a container, which needs nothing of the platform. Not
+    /// for a release that is downloaded: that needs neither.
     ///
     /// # Errors
     ///
@@ -1744,10 +1744,14 @@ impl<'a> BuildCommand<'a> {
         // is cached. Its code can't reach the cache by another path
         // (`commit:<sha>`, partial reuse) because untrusted fork builds are
         // never stored (cache keys hold no trust).
+        // The same in a container, only worded for it.
+        let in_container = request.container.is_some();
         if let Some(other) = &target.other_repo {
-            trust::ensure_source_repo_approved(other, &resolved, &request.fork_approval)?;
+            trust::ensure_source_repo_approved(other, &resolved, &request.fork_approval)
+                .map_err(|refusal| refusal.for_build_in(in_container))?;
         }
-        ensure_fork_approved(&resolved, &request.fork_approval)?;
+        ensure_fork_approved(&resolved, &request.fork_approval)
+            .map_err(|refusal| refusal.for_build_in(in_container))?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
         // artifacts are already delivered (or, when warming, already fully
@@ -2752,9 +2756,13 @@ impl<'a> BuildCommand<'a> {
 
         // Validate that the project supports releases
         if !target.has_releases {
+            // What it advises instead has to be possible
+            let on_system = request.container.is_none();
+            let unsupported = on_system.then(|| builder.ensure_platform_supported().err());
             return Err(Error::ReleasesNotAvailable {
                 project: project_info.name.clone(),
                 tag: tag.to_string(),
+                unsupported: unsupported.flatten().map(|error| error.to_string()),
             });
         }
 
@@ -3127,6 +3135,12 @@ mod turn_tests;
 
 #[cfg(all(test, unix))]
 mod container_tests;
+
+#[cfg(all(test, unix))]
+mod container_trust_tests;
+
+#[cfg(test)]
+mod platform_tests;
 
 #[cfg(test)]
 mod tests {

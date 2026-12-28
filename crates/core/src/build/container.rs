@@ -9,7 +9,8 @@
 //! machine. Into the container go the packed sources and the builder's commands,
 //! out of it come the zips. What runs there may be hostile, so all that comes
 //! back is a claim: messages are escaped, zips are checked before anybody uses
-//! them.
+//! them. Podman's own settings may put something of this machine beside it: then
+//! code of others does not get in ([`InContainer::copy_in`]).
 //!
 //! What can fail without an engine comes first, and so do the sources: the
 //! container ends when they do not come within 10 minutes, and making an image
@@ -68,7 +69,9 @@ pub(crate) struct InContainer<'a> {
     /// The time limit of the whole build, which the container outlives by a
     /// minute at most, whatever happens to apvm.
     pub(crate) limit: Option<Duration>,
-    /// Whether the code is not trusted, for [`Error::Container`].
+    /// Whether the code is not trusted, approved or not. It then gets into no
+    /// container that has something of this machine, and [`Error::Container`]
+    /// sends nobody to a build on the system.
     pub(crate) untrusted: bool,
 }
 
@@ -83,7 +86,8 @@ impl InContainer<'_> {
     /// # Errors
     ///
     /// - [`Error::Container`] when there is no container build of the plugin or
-    ///   for its PHP, no usable engine, or it ends without usable zips
+    ///   for its PHP, no usable engine, code of others beside something of this
+    ///   machine, or it ends without usable zips
     /// - [`Error::Build`] when a command fails, with its messages
     /// - [`Error::BuildTimedOut`] when a step reaches its limit
     /// - what packing the sources can end with ([`pack`])
@@ -227,7 +231,7 @@ impl InContainer<'_> {
         context: &BuildContext,
         expected: &[ContainerArtifact],
     ) -> Result<Vec<ProducedArtifact>> {
-        self.limited(step::COPY_IN, container.put(sources)).await?;
+        self.copy_in(container, sources).await?;
         self.end_phase(BuildPhase::PrepareContainer);
 
         self.start_phase(BuildPhase::Build, "Running build commands".into());
@@ -249,6 +253,31 @@ impl InContainer<'_> {
         );
         let fetched = self.fetch(container, expected);
         within(self.runner.step_limit, Some(step::COPY_OUT), fetched).await
+    }
+
+    /// Let the sources into the container: the one way they get there, so that
+    /// none of others get in beside something of this machine. No approval
+    /// changes that, as it was given to code that cannot read any of it.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container, still without any code
+    /// * `sources` - The tar of the checkout
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::HostMounts`] for code that is not trusted when the engine's
+    /// settings added something ([`Container::added_mounts`]);
+    /// [`Failure::Start`] when it cannot be copied in.
+    async fn copy_in(&self, container: &mut Container, sources: File) -> Result<()> {
+        let added = container.added_mounts();
+        if self.untrusted && !added.is_empty() {
+            return Err(self.refused(Failure::HostMounts {
+                engine: container.engine(),
+                paths: added.to_vec(),
+            }));
+        }
+        self.limited(step::COPY_IN, container.put(sources)).await
     }
 
     /// Run a command of the builder in the container, within the step limit.

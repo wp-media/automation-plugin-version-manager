@@ -31,6 +31,8 @@ fn an_engine_is_what_its_version_says_whatever_its_name() {
     ] {
         assert_eq!(Kind::of(name, version.as_bytes()), kind, "{version}");
     }
+    let told = Kind::told(b"wrapper version 9\n Podman-Remote version 5.4.2-dev \r\n");
+    assert_eq!(told, Some((podman, "5.4.2-dev".to_string())));
 }
 
 #[test]

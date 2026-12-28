@@ -127,7 +127,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
-| `container_unavailable` | `container clean`: no Docker or Podman, or it does not answer or refuses the user, or apvm runs in a container |
+| `container_unavailable` | `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -289,7 +289,8 @@ Image
 ```
 
 - `status` always exits 0. `problem` says why no engine can be used: `reason` is
-  `insideContainer` (then `inside: true`), `noEngine`, `notRunning` or `noPermission`;
+  `insideContainer` (then `inside: true`), `noEngine`, `notRunning`, `noPermission`,
+  `notDocker` (`docker` works with Podman or another engine) or `tooOld` (Podman before 4.0);
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
 - `other_engine` is installed too, and not looked at. `address` may be another machine's

@@ -526,7 +526,10 @@ pub trait Builder: Send + Sync {
     /// Called by the build pipeline **before** any network or git work (see
     /// [`BuildCommand::execute`](crate::commands::BuildCommand)), so a build on
     /// an unsupported host fails fast with a clear, actionable message instead
-    /// of failing deep inside a build step (or not at all).
+    /// of failing deep inside a build step (or not at all). Never for a release
+    /// that is downloaded; for a version that could be one
+    /// ([`may_download_release`](crate::may_download_release)), after the
+    /// lookup that found none.
     ///
     /// # Default
     ///

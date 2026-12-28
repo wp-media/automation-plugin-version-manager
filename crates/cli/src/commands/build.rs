@@ -2115,6 +2115,7 @@ mod tests {
                             head_repo: None,
                             head_label: None,
                             commit: Some("c".repeat(40)),
+                            in_container: false,
                         });
                     }
                     Ok(())

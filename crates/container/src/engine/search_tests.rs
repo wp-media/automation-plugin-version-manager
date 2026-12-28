@@ -20,7 +20,7 @@ const STOPPED: &str = "echo 'Cannot connect to the Docker daemon at tcp://127.0.
 const REFUSED: &str = "echo 'permission denied while trying to connect to the docker API at unix:///var/run/docker.sock' >&2; exit 1";
 
 /// The calls of a search that finds Docker.
-const DOCKERS_CALLS: [&[&str]; 3] = [&["--version"], &CONTEXT, &ANSWERS];
+const DOCKERS_CALLS: [&[&str]; 4] = [&["--version"], &CONTEXT, &ANSWERS, &SERVER];
 
 /// The calls of a search that finds Podman.
 const PODMANS_CALLS: [&[&str]; 2] = [&["--version"], &ANSWERS];
@@ -38,7 +38,7 @@ fn folder() -> TempDir {
 fn search(folder: &Path) -> Search<'static> {
     Search {
         path: Some(folder.into()),
-        podman: Named::default(),
+        podman_address: None,
         credentials: &["GITHUB_TOKEN"],
         presence_limit: PATIENT,
     }
@@ -90,7 +90,8 @@ fn podman_is_taken_when_docker_is_down_or_missing() {
     docker.answer("ps", STOPPED);
     let engine = find(&folder, None).expect("an engine");
     assert_eq!(engine.kind(), PODMAN);
-    assert_eq!(docker.calls(), DOCKERS_CALLS);
+    // One that does not answer is not asked who it is
+    assert_eq!(docker.calls(), DOCKERS_CALLS[..3]);
     assert_eq!(presence(&folder, None), Presence::Usable(PODMAN));
 }
 
@@ -238,61 +239,176 @@ fn podmans_address_comes_from_the_environment() {
     let folder = folder();
     FakeEngine::install(folder.path(), "podman");
     let search = Search {
-        podman: Named {
-            address: Some("ssh://qa@example.test/run/podman.sock".into()),
-            connection: None,
-        },
+        podman_address: Some("ssh://qa@example.test/run/podman.sock".into()),
         ..search(folder.path())
     };
     let engine = runtime().block_on(search.find(None)).expect("an engine");
     assert!(engine.is_reached_by_ssh());
 }
 
-/// It would use this machine's engine, and apvm name the other one.
+/// What Docker's program prints for [`SERVER`] at the service of a Podman (5.4,
+/// recorded): the last part is its own addition.
+const PODMAN_SERVICE: &str = "echo 'apvm-server Podman Engine;Conmon;OCI Runtime (crun);Engine;'";
+
+/// The error for Docker's program at the service of a Podman.
+fn at_podman() -> Error {
+    let server = Some(Shown::line("Podman Engine"));
+    Error::NotDocker { server }
+}
+
+/// Podman's settings would get into every container, and nobody look for them.
 #[test]
-fn a_podman_that_ignores_the_environment_is_not_used_instead() {
-    let found = |version: &str, address: Option<&str>, connection: Option<&str>| {
-        let folder = folder();
-        let podman = FakeEngine::install(folder.path(), "podman");
-        podman.answer("--version", &format!("echo a wrapper; echo '{version}'"));
-        let search = Search {
-            podman: Named {
-                address: address.map(String::from),
-                connection: connection.map(String::from),
-            },
-            ..search(folder.path())
-        };
-        let found = runtime().block_on(search.find(None));
-        (found.map(drop), podman.calls().len())
+fn dockers_program_at_a_podman_is_left_for_podmans_own() {
+    let folder = folder();
+    let docker = FakeEngine::install(folder.path(), "docker");
+    docker.answer("version", PODMAN_SERVICE);
+    for wanted in [None, Some(DOCKER)] {
+        assert_eq!(find(&folder, wanted).expect_err("a Podman"), at_podman());
+        assert_eq!(presence(&folder, wanted), Presence::Absent);
+    }
+    assert_eq!(docker.calls()[..4], DOCKERS_CALLS);
+
+    let podman = FakeEngine::install(folder.path(), "podman");
+    assert_eq!(find(&folder, None).expect("podman").kind(), PODMAN);
+    assert_eq!(presence(&folder, None), Presence::Usable(PODMAN));
+    assert_eq!(
+        find(&folder, Some(DOCKER)).expect_err("chosen"),
+        at_podman()
+    );
+
+    // Its own program is the way out, so what is wrong with that is told
+    podman.answer("ps", "echo 'Error: broken' >&2; exit 125");
+    let error = find(&folder, None).expect_err("it is broken");
+    assert_eq!(
+        (error.reason(), error.engine()),
+        ("notRunning", Some(PODMAN))
+    );
+    assert_eq!(presence(&folder, None), Presence::Silent(PODMAN));
+}
+
+#[test]
+fn a_docker_that_does_not_tell_its_engine_is_not_used() {
+    let other = |name| Error::NotDocker {
+        server: Some(Shown::line(name)),
     };
-    let old = "podman version 3.4.4";
-    let address = Some("ssh://example.test/podman.sock");
-    for (address, connection, name) in [
-        (address, None, PODMAN_ADDRESS),
-        (None, Some("far"), PODMAN_CONNECTION),
-        (address, Some("far"), PODMAN_CONNECTION),
+    let unknown = Error::NotDocker { server: None };
+    let failed = |detail| Error::NotRunning {
+        engine: DOCKER,
+        detail: Shown::text(detail),
+    };
+    for (answer, error) in [
+        // nerdctl under Docker's name
+        ("echo 'apvm-server containerd;runc;'", other("containerd")),
+        (
+            "printf 'apvm-server a\\033[2J;Engine;'",
+            other("a\u{1b}[2J"),
+        ),
+        // Only what Docker's program adds itself
+        ("echo 'apvm-server Engine;'", unknown.clone()),
+        ("echo 'apvm-server '", unknown.clone()),
+        ("echo 'Engine;containerd;'", unknown.clone()),
+        ("exit 0", unknown),
+        // Podman by a wrapper that hides it
+        (
+            "echo \"can't evaluate field Components\" >&2; exit 125",
+            failed("can't evaluate field Components"),
+        ),
     ] {
-        let told = "which names another one: that needs Podman 4";
-        let detail = Shown::line(&format!("Podman 3.4.4 ignores {name}, {told}"));
-        let engine = PODMAN;
-        let refused = Err(Error::NotRunning { engine, detail });
-        assert_eq!(found(old, address, connection), (refused, 1));
-        for new in [
-            "podman version 4.0.0",
-            "podman version 10.1",
-            "podman version x",
-        ] {
-            assert_eq!(found(new, address, connection).0, Ok(()), "{new}");
+        let folder = folder();
+        FakeEngine::install(folder.path(), "docker").answer("version", answer);
+        assert_eq!(find(&folder, None).expect_err(answer), error, "{answer}");
+    }
+}
+
+/// Also when the program is called `podman`.
+#[test]
+fn a_real_docker_is_used_whatever_wraps_it() {
+    for name in ["docker", "podman"] {
+        let folder = folder();
+        let docker = FakeEngine::install(folder.path(), name);
+        docker.answer("--version", "echo 'Docker version 29.10.2, build 57d3ebd'");
+        // Rootless, recorded
+        let parts = "Engine;containerd;runc;docker-init;rootlesskit;slirp4netns;";
+        docker.answer(
+            "version",
+            &format!("echo hello; echo '  apvm-server {parts}'"),
+        );
+        assert_eq!(find(&folder, None).expect(name).kind(), DOCKER);
+        assert_eq!(docker.calls(), DOCKERS_CALLS);
+    }
+}
+
+/// It has not all options that a build needs, and takes no notice of a Podman
+/// that the environment names.
+#[test]
+fn a_podman_before_4_is_never_used() {
+    let too_old = |version| Error::TooOld {
+        version: Shown::line(version),
+    };
+    for name in ["docker", "podman"] {
+        let folder = folder();
+        let podman = FakeEngine::install(folder.path(), name);
+        for version in ["3.4.4", "1.6.4", "3.0.0-dev"] {
+            // The number of the wrapper is not Podman's
+            let script = format!("echo 'wrapper version 9.1'; echo 'podman version {version}'");
+            podman.answer("--version", &script);
+            for address in [None, Some("ssh://example.test/podman.sock".to_string())] {
+                let search = Search {
+                    podman_address: address,
+                    ..search(folder.path())
+                };
+                let found = runtime().block_on(search.find(None));
+                assert_eq!(found.expect_err(version), too_old(version));
+            }
+            assert_eq!(presence(&folder, None), Presence::Absent);
+        }
+        assert!(podman.calls().iter().all(|call| call[0] == "--version"));
+        for version in ["4.0.0", "4.0.0-dev", "10.1"] {
+            podman.answer("--version", &format!("echo 'podman version {version}'"));
+            assert_eq!(find(&folder, None).expect(version).kind(), PODMAN);
         }
     }
-    // Nothing is named
-    assert_eq!(found(old, None, None).0, Ok(()));
-    assert_eq!(found(old, Some(""), Some("")).0, Ok(()));
+}
+
+#[test]
+fn a_podman_too_old_leaves_docker_and_docker_a_newer_podman() {
+    let folder = folder();
+    let docker = FakeEngine::install(folder.path(), "docker");
+    let podman = FakeEngine::install(folder.path(), "podman");
+    podman.answer("--version", "echo 'podman version 3.4.4'");
+    assert_eq!(find(&folder, None).expect("docker").kind(), DOCKER);
+    // Docker's own failure can be mended without another Podman
+    docker.answer("ps", STOPPED);
+    let error = find(&folder, None).expect_err("both fail");
+    assert_eq!(error.engine(), Some(DOCKER));
+    assert_eq!(presence(&folder, None), Presence::Silent(DOCKER));
+
+    // `podman-docker` of an old Podman, beside a new one
+    docker.answer("--version", "echo 'podman version 3.4.4'");
+    podman.answer("--version", "echo 'podman version 5.4.2'");
+    assert_eq!(find(&folder, None).expect("podman").kind(), PODMAN);
+    assert_eq!(presence(&folder, None), Presence::Usable(PODMAN));
+}
+
+#[test]
+fn a_podman_that_does_not_tell_its_version_is_not_used() {
+    for (script, said) in [
+        ("echo 'podman version x'", "podman version x"),
+        ("echo 'pod 5.4.2'", "pod 5.4.2"),
+        ("echo 'no libgpgme' >&2; exit 127", "no libgpgme"),
+    ] {
+        let folder = folder();
+        FakeEngine::install(folder.path(), "podman").answer("--version", script);
+        let detail = Shown::text(&format!("its version is not known: {said}"));
+        let engine = PODMAN;
+        let error = find(&folder, None).expect_err(script);
+        assert_eq!(error, Error::NotRunning { engine, detail });
+    }
 }
 
 #[test]
 fn an_engine_that_hangs_is_given_up_after_ten_seconds() {
-    for call in ["--version", "context-inspect", "ps"] {
+    for call in ["--version", "context-inspect", "ps", "version"] {
         must_end(move || {
             let folder = folder();
             let pids = folder.path().join("pids");
@@ -482,14 +598,14 @@ fn the_environment_of_an_engine_has_no_credentials() {
         assert!(child.status.success(), "{child:?}");
 
         let calls = docker.calls();
-        assert!(calls.len() >= 6, "{calls:?}");
+        assert!(calls.len() >= 8, "{calls:?}");
         for (n, call) in calls.iter().enumerate() {
             let env = docker.env(n + 1);
             assert!(!env.contains("faketoken1"), "{env}");
             assert!(!env.contains("DOCKER_DEFAULT_PLATFORM"), "{env}");
             assert!(env.contains(&format!("DOCKER_HOST={address}")), "{env}");
-            // Only the question the engine itself answers needs the agent
-            let answers = call[0] == "ps";
+            // Only the questions the engine itself answers need the agent
+            let answers = ["ps", "version"].contains(&call[0].as_str());
             assert_eq!(env.contains("SSH_AUTH_SOCK"), agent && answers, "{env}");
         }
     }

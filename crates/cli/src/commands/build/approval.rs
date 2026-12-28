@@ -405,6 +405,7 @@ fn next_step<T>(
             head_repo,
             head_label,
             commit,
+            ..
         }) if *approval == ForkApproval::Deny => {
             let Some(commit) = commit else {
                 return Err(BuildFailure::NotApproved(unknown_commit_message(pr)));
@@ -423,6 +424,7 @@ fn next_step<T>(
             repo,
             reference,
             commit,
+            ..
         }) if *approval == ForkApproval::Deny => {
             let Some(commit) = commit else {
                 return Err(BuildFailure::NotApproved(
@@ -665,6 +667,7 @@ mod tests {
             head_repo: Some("jay23606/wp-rocket".to_string()),
             head_label: Some("jay23606:fix".to_string()),
             commit: commit.map(str::to_string),
+            in_container: false,
         }
     }
 
@@ -980,6 +983,7 @@ mod tests {
                 url: "https://github.com/jay23606/wp-rocket".to_string(),
             }),
             commit: SHA.to_string(),
+            in_container: false,
         }
     }
 
@@ -1051,6 +1055,7 @@ mod tests {
                         origin: None,
                         reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
                         commit: "def5678".repeat(5) + "abcde",
+                        in_container: false,
                     }),
                 }
             }
@@ -1169,6 +1174,7 @@ mod tests {
             repo: OTHER.to_string(),
             reference: "pr:1".to_string(),
             commit: commit.map(str::to_string),
+            in_container: false,
         }
     }
 

@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::sync::Mutex;
 
-use apvm_container::test_support::FakeEngine;
+use apvm_container::test_support::{FakeEngine, PODMAN_MOUNTS};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
@@ -43,12 +43,14 @@ fi
 cat "$state/images" 2>/dev/null || :"#;
 
 /// `exec`: in a container that becomes an image nothing happens; in one of a
-/// build the command runs here, with `/work` a folder of the fake's.
+/// build the command runs here, with `/work` a folder of the fake's. The
+/// question for a container's mounts is answered from the file `mounts`.
 const EXEC: &str = r##"
 for last; do :; done
 case "$*" in *" apvm-image-"*)
 	if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; fi
 	exit 0 ;;
+*mountinfo*) cat "$state/mounts"; exit 0 ;;
 esac
 work=$state/work
 here() { printf '%s' "$1" | sed "s#/work#$work#g"; }
@@ -216,22 +218,29 @@ fn good_zip() -> Vec<u8> {
 /// A Docker that has all images and runs steps here, and its folder: there
 /// `work` stands for `/work`, and without `complete` it has no image.
 pub(crate) fn working_docker(tools: &StandIns) -> (FakeEngine, PathBuf) {
-    let docker = FakeEngine::install(tools.dir(), "docker");
-    let state = tools.dir().join("docker.d");
+    working_engine(tools, Kind::Docker)
+}
+
+/// The same for either engine. A Podman has no settings of its own, until lines
+/// are added to `mounts`.
+pub(crate) fn working_engine(tools: &StandIns, kind: Kind) -> (FakeEngine, PathBuf) {
+    let engine = FakeEngine::install(tools.dir(), kind.name());
+    let state = tools.dir().join(format!("{kind}.d"));
     std::fs::write(state.join("complete"), "").unwrap();
-    docker.answer("image-ls", IMAGES);
-    docker.answer("exec", EXEC);
-    docker.answer(
+    std::fs::write(state.join("mounts"), PODMAN_MOUNTS).unwrap();
+    engine.answer("image-ls", IMAGES);
+    engine.answer("exec", EXEC);
+    engine.answer(
         "run",
         r#"case "$*" in *keeper*) hold ready ;; *) hold up ;; esac"#,
     );
-    docker.answer("pull", ":");
-    docker.answer(
+    engine.answer("pull", ":");
+    engine.answer(
         "commit",
         r#"for n; do :; done; echo "$n" >>"$state/images""#,
     );
-    docker.answer("image-inspect", "exit 1");
-    (docker, state)
+    engine.answer("image-inspect", "exit 1");
+    (engine, state)
 }
 
 /// A checkout, an engine, and what a build reports.
@@ -442,6 +451,7 @@ fn a_whole_build_runs_in_order_and_delivers_the_zip() {
                     "--version",
                     "context",
                     "ps",
+                    "version",
                     "image ls",
                     "image ls",
                     // The old images

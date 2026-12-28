@@ -747,6 +747,7 @@ async fn an_untrusted_repository_is_refused_before_anything_is_cloned_or_run() {
         origin,
         reason,
         commit,
+        ..
     } = &err
     else {
         panic!("expected LocalRepoNotTrusted, got {err:?}");

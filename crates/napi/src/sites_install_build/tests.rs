@@ -9,6 +9,10 @@
 //! flow, `ConfirmationRequired` on a multisite included).
 
 use apvm_core::BindConfirmation;
+use apvm_core::build::BuildContext;
+use apvm_core::build::plugins::{BuildArtifact, Builder};
+use apvm_core::build::progress::BuildStep;
+use apvm_core::projects::Project;
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationKind, OperationRequest};
 use apvm_sites::wp::Slug;
 
@@ -196,6 +200,61 @@ fn the_operation_installs_the_declared_build_sources_with_the_flags() {
     );
 }
 
+/// Cannot be built on this platform, as Imagify on Windows.
+struct Elsewhere;
+
+impl Builder for Elsewhere {
+    fn plugin_slug(&self, _: Option<&str>) -> Option<&'static str> {
+        Some("elsewhere")
+    }
+    fn ensure_platform_supported(&self) -> apvm_core::Result<()> {
+        Err(apvm_core::Error::PlatformUnsupported {
+            project: "elsewhere".into(),
+            platform: "here".into(),
+            reason: "Build it elsewhere.".into(),
+        })
+    }
+    fn setup_commands(&self) -> Vec<BuildStep> {
+        Vec::new()
+    }
+    fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+        Vec::new()
+    }
+    fn artifacts(
+        &self,
+        _: &BuildContext,
+        _: &str,
+        _: &[&str],
+    ) -> apvm_core::Result<Vec<BuildArtifact>> {
+        Ok(Vec::new())
+    }
+}
+
+/// [`declared`] comes before the first contact with a site.
+#[test]
+fn a_build_this_platform_cannot_do_is_refused_with_the_declaration() {
+    let mut registry = ProjectRegistry::new();
+    registry.register(Project {
+        name: "elsewhere".into(),
+        repo_url: "https://example.test/o/elsewhere.git".into(),
+        owner: "o".into(),
+        repo: "elsewhere".into(),
+        default_branch: "main".into(),
+        is_private: false,
+        has_releases: true,
+        builder: Box::new(Elsewhere),
+    });
+    let build = |git_ref: &str| BuildPackageRequest::new("elsewhere", git_ref);
+    let (status, message) = coded(declared(&registry, &build("main")).expect_err("refused"));
+    assert_eq!(status, "GenericFailure");
+    assert_eq!(
+        message,
+        "Building 'elsewhere' is not supported on here.\nBuild it elsewhere."
+    );
+    let download = declared(&registry, &build("release:v1.0.0"));
+    assert_eq!(download.expect("a download").len(), 1);
+}
+
 #[test]
 fn the_variant_rules_reject_invalid_arg_but_a_conflict_variant_conflict() {
     let registry = ProjectRegistry::with_known_projects();
@@ -327,6 +386,7 @@ fn a_fork_pr_rejects_with_its_code_and_details() {
         head_repo: Some("someone/r".into()),
         head_label: None,
         commit: None,
+        in_container: false,
     };
     let error = fork();
     let rejection = noted(Failure::Core(fork()), note);
@@ -469,6 +529,7 @@ fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
         head_repo: Some("someone/r".into()),
         head_label: Some("someone:x".into()),
         commit: Some("c".repeat(40)),
+        in_container: false,
     };
     let rejection = core(&known);
     let Rejection::Coded {
@@ -634,6 +695,7 @@ fn a_source_repo_rejection_says_how_to_approve_it_with_this_call() {
         repo: "someone/wp-rocket".into(),
         reference: "pr:1".into(),
         commit,
+        in_container: false,
     };
     let stale = |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
         repo: "someone/wp-rocket".into(),
@@ -894,6 +956,7 @@ fn a_local_repository_rejection_keeps_its_code_and_says_how_to_approve() {
         origin: None,
         reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
         commit: sha.clone(),
+        in_container: false,
     };
     let stale = apvm_core::Error::LocalApprovalStale {
         path: std::path::PathBuf::from(ABS),
