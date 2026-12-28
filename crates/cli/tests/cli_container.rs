@@ -15,7 +15,7 @@ use apvm_container::test_support::{FakeEngine, recipe_hash};
 use common::engine::{
     VOLUME, engine, engine_at_work, engine_with_images, engine_with_users_copies, make_remote,
 };
-use common::{NO_ENGINE, Sandbox, assert_exit, stderr, stdout};
+use common::{NO_ENGINE, NO_SETTINGS, Sandbox, assert_exit, stderr, stdout};
 
 /// A `PATH` with the sandbox's fake engine first.
 fn path(sandbox: &Sandbox) -> String {
@@ -247,12 +247,39 @@ fn no_test_reaches_a_real_engine() {
     let status = sandbox.run_with_env(&["container", "--json"], &system);
     let document: serde_json::Value = serde_json::from_slice(&status.stdout).expect("a document");
     let problem = &document["container"]["problem"];
-    let reason = problem["reason"].as_str().expect("no engine answers");
+    let Some(reason) = problem["reason"].as_str() else {
+        panic!("a real engine answered: {document}");
+    };
     let message = problem["message"].as_str().expect("a message");
-    assert!(
-        reason == "noEngine" || message.contains(NO_ENGINE),
-        "{message}"
-    );
+    let is_stopped = [NO_ENGINE, NO_SETTINGS]
+        .iter()
+        .any(|it| message.contains(it));
+    assert!(reason == "noEngine" || is_stopped, "{message}");
+}
+
+/// The barrier itself, also where no engine is installed.
+#[test]
+fn every_call_of_an_engine_is_led_to_nowhere() {
+    let sandbox = Sandbox::new();
+    for name in ["docker", "podman"] {
+        let fake = engine(&sandbox, name);
+        // So that the other one is asked too
+        fake.answer("ps", "exit 1");
+        assert_exit(&run(&sandbox, &["container"]), 0);
+        let calls = fake.calls().len();
+        assert!(calls >= 2, "{name}: {calls}");
+        for n in 1..=calls {
+            let env = fake.env(n);
+            for barrier in [
+                format!("DOCKER_HOST={NO_ENGINE}"),
+                format!("CONTAINER_HOST={NO_ENGINE}"),
+                format!("CONTAINERS_CONF={NO_SETTINGS}"),
+            ] {
+                assert!(env.lines().any(|line| line == barrier), "{name}: {env}");
+            }
+        }
+    }
+    assert!(!Path::new("/nonexistent").exists());
 }
 
 /// Run `apvm uninstall -y` of a copy in the sandbox.

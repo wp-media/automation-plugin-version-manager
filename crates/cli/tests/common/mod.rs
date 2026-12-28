@@ -10,8 +10,10 @@
 //! - `PATH=/usr/bin:/bin` (no Homebrew `gh` handing out a real token), and
 //!   before them a `docker` and a `podman` that only fail
 //!   ([`Sandbox::no_engine_dir`]);
-//! - `DOCKER_HOST` and `CONTAINER_HOST` → a socket that does not exist, so
-//!   that a test with a `PATH` of its own reaches no real engine either;
+//! - `DOCKER_HOST` and `CONTAINER_HOST` → a socket that does not exist, and
+//!   `CONTAINERS_CONF` → settings that do not exist, so that a test with a
+//!   `PATH` of its own reaches no real engine either. Without its settings no
+//!   Podman does anything; before 4.0 it ignores `CONTAINER_HOST`;
 //! - `APVM_LICENSES` → a missing file in a temp dir, for every run, so none
 //!   can reach the real license file whatever its home;
 //! - `APVM_NO_UPDATE_CHECK=1` and `NO_COLOR=1`; no `GITHUB_TOKEN`/`GH_TOKEN`.
@@ -46,6 +48,9 @@ pub const APVM: &str = env!("CARGO_BIN_EXE_apvm");
 
 /// The address every engine's program gets: nothing is there.
 pub const NO_ENGINE: &str = "unix:///nonexistent/apvm-tests.sock";
+
+/// The settings every Podman gets: they are not there, and it refuses to work.
+pub const NO_SETTINGS: &str = "/nonexistent/apvm-tests.conf";
 
 /// Isolated home, working directory and cache location for one test.
 pub struct Sandbox {
@@ -196,6 +201,7 @@ impl Sandbox {
             .env("PATH", self.path())
             .env("DOCKER_HOST", NO_ENGINE)
             .env("CONTAINER_HOST", NO_ENGINE)
+            .env("CONTAINERS_CONF", NO_SETTINGS)
             .env("APVM_LICENSES", self.licenses_file())
             .env("APVM_NO_UPDATE_CHECK", "1")
             .env("NO_COLOR", "1");
