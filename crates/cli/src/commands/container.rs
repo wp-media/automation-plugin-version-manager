@@ -200,6 +200,8 @@ fn engine_lines(used: &Used) -> String {
     }
     if let Some(address) = &used.address {
         let _ = writeln!(text, "  Address: {address}");
+    } else if used.is_elsewhere {
+        text.push_str("  Address: unknown, it may be another machine's\n");
     }
     if let Some(other) = used.other {
         let silent = if used.other_problem.is_some() {

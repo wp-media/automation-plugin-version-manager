@@ -30,6 +30,9 @@ struct EngineView {
     context: Option<String>,
     /// Where it listens, if known, without a user.
     address: Option<String>,
+    /// Whether it is, or may be, on another machine, also when the address is
+    /// not known.
+    remote: Option<bool>,
     /// The other engine, if it is installed too: it is not looked at.
     other_engine: Option<&'static str>,
     /// Why that one cannot be used; `null` if it was not asked.
@@ -140,6 +143,7 @@ impl From<&Used> for EngineView {
             kind,
             context,
             address,
+            is_elsewhere,
             other,
             other_problem,
         } = used;
@@ -147,6 +151,7 @@ impl From<&Used> for EngineView {
             engine: Some(kind.name()),
             context: context.as_ref().map(ToString::to_string),
             address: address.as_ref().map(ToString::to_string),
+            remote: Some(*is_elsewhere),
             other_engine: other.map(|other| other.name()),
             // Without the advice for one that is needed: another one works
             other_problem: other_problem

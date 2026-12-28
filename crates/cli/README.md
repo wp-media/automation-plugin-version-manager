@@ -744,7 +744,9 @@ To clean the other one: `apvm config set container-engine podman`, then `apvm co
 Never used: a Podman before 4.0, which lacks options that keep a build apart from your machine; and a
 `docker` that works with another engine, such as Podman's service (`DOCKER_HOST`, Podman Desktop's
 "Docker compatibility"), as Podman takes those options from its own program only.
-For a remote engine both print its address, without the user: `clean` removes there, without asking.
+For a remote engine both print its address, without the user, or `Address: unknown, it may be another
+machine's` when Podman does not tell for sure: `clean` removes there, without asking. A build tells it
+with `--verbose` (`Preparing the container (podman at ssh://…, PHP 7.4)`): the sources go there.
 An engine that hangs is given up (10 s to answer at all). Inside a container no engine is asked.
 
 **`clean` removes,** and names, every image of apvm's (label `dev.apvm.image`, name

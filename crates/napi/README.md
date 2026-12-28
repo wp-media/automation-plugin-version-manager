@@ -261,8 +261,8 @@ for (const { name, message } of kept) console.log(`${name} stays: ${message}`);
 
 | Method | CLI | Resolves with |
 |---|---|---|
-| `apvm.containerStatus()` | `apvm container status` | `JsContainerStatus`: `{ inside, engine, context, address, otherEngine, otherProblem, problem, images, leftoverContainers, leftoverVolumes, bytes }`. Changes nothing |
-| `apvm.cleanContainers(options?)` | `apvm container clean [--dry-run]` | `JsContainerCleanReport`: `{ dryRun, engine, context, address, otherEngine, otherProblem, imagesRemoved, containersRemoved, volumesRemoved, bytesFreed, kept }`. Removes apvm's images, also those of other versions, and its leftover containers and volumes; the next build makes its image again. No prompt: the call is the consent |
+| `apvm.containerStatus()` | `apvm container status` | `JsContainerStatus`: `{ inside, engine, context, address, remote, otherEngine, otherProblem, problem, images, leftoverContainers, leftoverVolumes, bytes }`. Changes nothing |
+| `apvm.cleanContainers(options?)` | `apvm container clean [--dry-run]` | `JsContainerCleanReport`: `{ dryRun, engine, context, address, remote, otherEngine, otherProblem, imagesRemoved, containersRemoved, volumesRemoved, bytesFreed, kept }`. Removes apvm's images, also those of other versions, and its leftover containers and volumes; the next build makes its image again. No prompt: the call is the consent |
 
 Both look into the engine that the instance's builds would use, whatever its `container`; `otherEngine` is installed too, and left alone; `otherProblem: { reason, message }` says why it cannot be used, or is `null` if it was not asked (only Docker is, when Podman is used and there is no `containerEngine`). Sizes are in bytes.
 

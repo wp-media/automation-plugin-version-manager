@@ -152,6 +152,30 @@ fn a_podman_on_another_machine_is_named_without_its_user() {
     }
 }
 
+/// As a Podman 4 whose environment names an address and a connection.
+#[test]
+fn a_podman_at_an_unknown_address_is_told_to_be_remote() {
+    let sandbox = Sandbox::new();
+    let podman = engine_with_images(&sandbox, "podman");
+    make_remote(&podman);
+    podman.answer("--version", "echo 'podman version 4.9.3'");
+    let path = path(&sandbox);
+    let environment = [
+        ("PATH", OsStr::new(&path)),
+        ("CONTAINER_CONNECTION", OsStr::new("build")),
+    ];
+    let out = sandbox.run_with_env(&["container"], &environment);
+    let unknown = "\n  Address: unknown, it may be another machine's\n";
+    assert!(stdout(&out).contains(unknown), "{}", stdout(&out));
+    let out = sandbox.run_with_env(&["container", "--json"], &environment);
+    let document: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("a document");
+    let told = &document["container"];
+    assert_eq!(
+        (&told["address"], &told["remote"]),
+        (&serde_json::Value::Null, &true.into())
+    );
+}
+
 #[test]
 fn a_volume_that_the_engine_does_not_remove_is_told_with_its_words() {
     let sandbox = Sandbox::new();

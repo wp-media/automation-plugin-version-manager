@@ -233,6 +233,10 @@ plugin's lowest one, and when build tools are missing.
   also a remote one. Of `backwpup` the advice can fail when followed: a token that cannot read the
   private libraries, versions before 4.1.1. Never with `--no-container`, inside a container, or with an unknown
   `container-engine`. It stops nothing: follow it by running the command again with `--container`.
+- A remote engine gets the sources: with `--verbose` the phase names it (`Preparing the container (podman at
+  ssh://…, PHP 7.4)`; `podman, remote, address unknown` when it does not tell for sure).
+- Ctrl-C or a kill ends the container, but leaves the build's folder in the temporary directory
+  (`<plugin>-…`: the checkout, maybe the private libraries), as without a container: delete it.
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
@@ -706,7 +710,8 @@ The images apvm makes in Docker or Podman for builds
   Only that one is looked at (for the other: set `container-engine`, then run it again);
   `Note: podman is installed too; …` names the other; `Note: docker is installed too, but cannot be
   used; …` has the reason below it (`--json`: `other_problem`). Not used when apvm runs in a container.
-  `Address:` may be another machine (no user shown): `clean` removes there.
+  `Address:` may be another machine (no user shown): `clean` removes there. `Address: unknown, it may be
+  another machine's`: a remote Podman that does not tell for sure where it is.
   Never used: a Podman before 4.0, and a `docker` that works with another engine, such as Podman's
   service (`DOCKER_HOST`, Podman Desktop's Docker compatibility): then Podman's own program is, if installed.
 - `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
