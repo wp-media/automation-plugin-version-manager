@@ -203,7 +203,12 @@ plugin's lowest one, and when build tools are missing.
 - `backwpup` needs three private libraries: apvm fetches them with its GitHub token (also for
   `--repo`), which stays outside. No token, or one that cannot read them: `backwpup needs the private
   repository wp-media/…, which apvm's GitHub token cannot read: use a token that can`
-  (`build_failed`). Untrusted code gets them too: the question adds `It also gets the 3 private
+  (`build_failed`). Also `build_failed`: no usable `composer.lock` (`backwpup needs its composer.lock
+  for a build in a container, …`), or one that does not name GitHub's archive of a library
+  (`backwpup's composer.lock does not name GitHub's archive of inpsyde/…`): update that library with a
+  Composer that has a GitHub token. Not possible before version 4.1.1 (other private libraries). **On
+  the system** Composer needs a GitHub token of its own for them (`composer config --global
+  github-oauth.github.com <TOKEN>`); `--container` is the way without it. Untrusted code gets them too: the question adds `It also gets the 3 private
   libraries backwpup needs, with their history, and could send them out.`, and the build warns `⚠ This
   code gets the 3 private libraries …` (`--json`: a `build` notice).
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.

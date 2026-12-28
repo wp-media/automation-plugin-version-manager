@@ -158,8 +158,11 @@ engine, but a build ends when less than 1 GiB is free.
   cost before the first byte. [`apvm container`](#container-command) shows and removes it.
 - **BackWPup** needs three private libraries. apvm fetches them on your system with its GitHub token,
   also for a `--repo` build, and copies them in with their history; the token stays outside, and
-  Composer needs none of its own. Without a token that can read them the build fails and names the
-  repository. Untrusted code gets their default branches and tags only, and could send them out:
+  Composer needs none of its own (on the system it does: `composer config --global
+  github-oauth.github.com <TOKEN>`, as apvm does not hand its own to it). Without a token that can read
+  them the build fails and names the repository; it also fails without a `composer.lock` that names
+  GitHub's archive of each of them. Versions before 4.1.1 need other private libraries and cannot be
+  built in a container. Untrusted code gets their default branches and tags only, and could send them out:
   the question says so, and a `⚠` line when the build starts.
 - **Cache:** builds in a container and on the system are kept apart: neither is ever served for the
   other. A cached one asks no engine (`Container: yes`: the cache knows no more).
