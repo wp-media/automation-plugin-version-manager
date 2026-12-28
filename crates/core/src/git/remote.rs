@@ -33,6 +33,7 @@ use tokio::process::Command;
 
 use super::auth::TokenAuth;
 use super::scratch::ScratchDir;
+use crate::build::fs::private_temp_dir;
 use crate::error::{Error, Result};
 
 /// Snapshot of the refs advertised by a remote repository.
@@ -216,11 +217,7 @@ impl RemoteGit {
         }
 
         // Throwaway bare repo; auto-removed on drop (even on error).
-        let probe: ScratchDir = tempfile::Builder::new()
-            .prefix("apvm-ref-probe-")
-            .tempdir()
-            .map_err(Error::Io)?
-            .into();
+        let probe = ref_probe().map_err(Error::Io)?;
 
         self.run_git_in(
             probe.path(),
@@ -345,6 +342,16 @@ impl RemoteGit {
             None => clean,
         }
     }
+}
+
+/// The folder for [`RemoteGit::tags_by_creatordate`]'s throwaway repository;
+/// on Unix for its owner only, as the commits may be a private repository's.
+///
+/// # Errors
+///
+/// The system's error.
+fn ref_probe() -> std::io::Result<ScratchDir> {
+    private_temp_dir("apvm-ref-probe-").map(ScratchDir::from)
 }
 
 #[cfg(test)]
@@ -479,6 +486,13 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/pull/12/head
 
         let err = remote.ls_remote().await.unwrap_err();
         assert!(err.to_string().contains("ls-remote failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_enter_the_ref_probe() {
+        let probe = ref_probe().unwrap();
+        assert_eq!(crate::build::fs::testutil::mode_of(probe.path()), 0o700);
     }
 
     // =========================================================================

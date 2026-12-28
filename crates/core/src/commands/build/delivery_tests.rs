@@ -6,15 +6,16 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use apvm_config::Config;
 use apvm_storage::{ArtifactStore, ReleaseMetadata, SourceArtifact};
 use tempfile::TempDir;
 
 use super::{AssetDownloading, BuildCommand, BuildOutput, BuildRequest};
+use crate::build::fs::testutil::mode_of;
 use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
-use crate::build::progress::{BuildStep, NullReporter};
+use crate::build::progress::{BuildEvent, BuildStep, ClosureReporter, NullReporter};
 use crate::build::{ArtifactOrigin, BuildContext};
 use crate::commands::{ForkApproval, LocalSource};
 use crate::error::{Error, Result};
@@ -254,6 +255,52 @@ async fn a_cached_release_ends_with_its_delivery() {
 fn download(asset: &ReleaseAsset) -> AssetDownloading {
     let name = asset.name.clone();
     Box::pin(async { Ok((name, b"asset".to_vec())) })
+}
+
+/// What [`download_of_a_warm`] downloads: nothing else has it.
+const WARMED: &[u8] = b"warm!";
+
+/// Stands for the download of `asset` in the test of a warm's folder.
+fn download_of_a_warm(asset: &ReleaseAsset) -> AssetDownloading {
+    let name = asset.name.clone();
+    Box::pin(async { Ok((name, WARMED.to_vec())) })
+}
+
+/// The modes of the folders of warms in the system's temporary directory that
+/// hold `plugin.zip` as [`download_of_a_warm`] gives it.
+fn modes_of_warm_folders() -> Vec<u32> {
+    std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("apvm-warm-"))
+        .map(|e| e.path())
+        .filter(|dir| std::fs::read(dir.join("plugin.zip")).is_ok_and(|zip| zip == WARMED))
+        .map(|dir| mode_of(&dir))
+        .collect()
+}
+
+#[tokio::test]
+async fn only_the_owner_can_enter_the_folder_a_warm_downloads_to() {
+    let fixture = Fixture::new();
+    let route = "/repos/test/repo/releases/tags/v1.0.0";
+    let github = crate::github::fake::client_routes(&[(route, 200, RELEASE)]);
+    let config = Config::new(fixture.cache.path().to_path_buf());
+    let store = Some(Arc::clone(&fixture.store));
+    let command = BuildCommand::new(&github, &fixture.registry, &config, store)
+        .with_asset_download(download_of_a_warm);
+    let modes = Mutex::new(Vec::new());
+    let reporter = ClosureReporter::new(|event: &BuildEvent| {
+        // The asset was just written there
+        if matches!(event, BuildEvent::StepCompleted { .. }) {
+            modes.lock().unwrap().extend(modes_of_warm_folders());
+        }
+    });
+    let out = TempDir::new().unwrap();
+    let request = BuildRequest::new("test", "release:v1.0.0", out.path());
+
+    command.execute(request, &reporter, true).await.unwrap();
+
+    assert_eq!(*modes.lock().unwrap(), [0o700]);
 }
 
 /// The error of downloading release `v1.0.0` ([`RELEASE`]) into `out`.

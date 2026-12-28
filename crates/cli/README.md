@@ -180,7 +180,7 @@ engine, but a build ends when less than 1 GiB is free.
 - **Ctrl-C, a time limit or a killed apvm** end the container; the engine keeps nothing but images.
   After Ctrl-C or a kill the build's folder stays on your system, as that of a build without a container
   does: `<plugin>-…` in the temporary directory, with the checkout and, if it came while they were fetched
-  or packed, the private libraries, which only you can read. Delete it yourself.
+  or packed, the private libraries. Only you can read it (Linux, macOS). Delete it yourself.
 - **An apvm before 3.10** does not know the two keys: it builds on the system, and its
   `apvm config set` or `unset` removes them from the file. The `Container:` line shows how a zip was
   built.

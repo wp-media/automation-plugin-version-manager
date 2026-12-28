@@ -236,7 +236,8 @@ plugin's lowest one, and when build tools are missing.
 - A remote engine gets the sources: with `--verbose` the phase names it (`Preparing the container (podman at
   ssh://…, PHP 7.4)`; `podman, remote, address unknown` when it does not tell for sure).
 - Ctrl-C or a kill ends the container, but leaves the build's folder in the temporary directory
-  (`<plugin>-…`: the checkout, maybe the private libraries), as without a container: delete it.
+  (`<plugin>-…`: the checkout, maybe the private libraries; on Unix only its owner can read it), as
+  without a container: delete it.
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
