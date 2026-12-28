@@ -3,9 +3,12 @@
 
 use std::fs;
 
+use apvm_container::test_support::FakeEngine;
 use serde_json::{Value, json};
 
-use crate::build::{OTHER_PHP, add_licensed, add_repository, script_of, told, use_other_php};
+use crate::build::{
+    OTHER_PHP, add_licensed, add_repository, needs_php, script_of, told, use_other_php,
+};
 use crate::common::key;
 use crate::common::terminal::Terminal;
 use crate::common::{assert_exit, git, stderr, stdout};
@@ -49,6 +52,47 @@ fn for_older_php() -> Option<Scene> {
     Some(scene)
 }
 
+/// [`with_build`], of a plugin for PHP 7.4, and a Docker without images that
+/// builds.
+fn in_container() -> Option<Scene> {
+    let scene = with_build()?;
+    needs_php(&scene, "7.4");
+    engine(&scene).builds();
+    Some(scene)
+}
+
+/// [`in_container`], once the cache has a build of it. The Docker is gone.
+fn cached_in_container() -> Option<Scene> {
+    let scene = in_container()?;
+    let args = [&["build"], FROM_GITHUB, &["--container", "--warm-cache"]].concat();
+    assert_exit(&scene.run("build", &args, Stderr::Open), 0);
+    let docker = scene.sandbox().scratch().join("bin/docker");
+    fs::remove_file(docker).expect("the engine");
+    Some(scene)
+}
+
+/// [`with_build`], with a config file that is no JSON and may ask for a
+/// container.
+fn with_broken_config() -> Option<Scene> {
+    let scene = with_build()?;
+    let file = scene.sandbox().config_file();
+    fs::create_dir_all(file.parent().expect("a directory")).expect("its directory");
+    fs::write(file, r#"{"container": true,}"#).expect("the config file");
+    Some(scene)
+}
+
+/// [`with_build`], with a Docker that does not run.
+fn stopped_engine() -> Option<Scene> {
+    let scene = with_build()?;
+    engine(&scene).answer("ps", "echo 'Cannot connect to the daemon' >&2; exit 1");
+    Some(scene)
+}
+
+/// Put a Docker into `scene`.
+fn engine(scene: &Scene) -> FakeEngine {
+    FakeEngine::install(&scene.sandbox().scratch().join("bin"), "docker")
+}
+
 /// [`with_build`], whose packaging fails.
 fn with_broken_build() -> Option<Scene> {
     let scene = with_zip()?;
@@ -80,6 +124,17 @@ const INSTALL_LICENSED: &[&str] = &[
     "1.0",
     "--license",
     "reseller",
+];
+
+/// Installing [`FROM_GITHUB`] in a container.
+const INSTALL_IN_CONTAINER: &[&str] = &[
+    "-s",
+    "lab",
+    "imagify",
+    "branch:develop",
+    "--ver",
+    "1.0",
+    "--container",
 ];
 
 /// Installing that zip.
@@ -137,6 +192,42 @@ pub const ROWS: &[Row] = &[
                 ..sample(for_older_php, INSTALL_BOTH)
             },
             Sample {
+                case: "container",
+                ..sample(in_container, INSTALL_IN_CONTAINER)
+            },
+            Sample {
+                case: "container-from-cache",
+                ..sample(cached_in_container, INSTALL_IN_CONTAINER)
+            },
+            Sample {
+                case: "container-unavailable",
+                exit: 1,
+                ..sample(stopped_engine, INSTALL_IN_CONTAINER)
+            },
+            Sample {
+                case: "container-not-supported",
+                exit: 1,
+                ..sample(
+                    site,
+                    &[
+                        "-s",
+                        "lab",
+                        "backwpup",
+                        "branch:develop",
+                        "--variants",
+                        "free",
+                        "--container",
+                    ],
+                )
+            },
+            Sample {
+                case: "config-unreadable",
+                ..sample(
+                    with_broken_config,
+                    &["-s", "lab", "imagify", "branch:develop", "--dry-run"],
+                )
+            },
+            Sample {
                 case: "build-failed",
                 exit: 1,
                 ..sample(with_broken_build, INSTALL_BOTH)
@@ -178,7 +269,7 @@ fn an_install_shows_where_its_build_came_from() {
     assert_eq!(planned["build"], Value::Null);
     let source = json!({"plugin": "imagify", "variants": [], "input": "branch:develop",
                         "version": "1.0", "cache": "when_possible", "local": null,
-                        "from_repo": null, "license": null});
+                        "from_repo": null, "license": null, "container": "no"});
     assert_eq!(planned["source"], source);
     let package = json!({"plugin": "imagify", "variant": null, "variant_known": null,
                          "version": null, "file": null, "source": "build"});

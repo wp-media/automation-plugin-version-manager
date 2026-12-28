@@ -35,7 +35,6 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
-use apvm_core::container::inside_container;
 use apvm_core::git::GitHubRepo;
 use apvm_core::projects::ProjectRegistry;
 use apvm_core::{
@@ -250,6 +249,9 @@ pub struct BuildSetup<'a> {
     pub licenses: &'a Path,
     /// What the config file says about containers.
     pub containers: &'a ContainerSettings,
+    /// Tells whether apvm runs in a container itself, where that default is
+    /// not followed.
+    pub is_inside: fn() -> bool,
 }
 
 /// Read `--timeout` or `--step-timeout` (`apvm wp install`: `--build-timeout`
@@ -759,7 +761,7 @@ impl BuildArgs {
         let license = self.license(&apvm.registry, setup.licenses, view)?;
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
-        let placed = self.container.place(setup.containers, inside_container);
+        let placed = self.container.place(setup.containers, setup.is_inside);
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).

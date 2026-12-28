@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "container_failed",
+    "message": "backwpup cannot be built in a container yet. Leaving out the container builds it on this machine, with your permissions: only for code you trust",
+    "problems": []
+  }
+}

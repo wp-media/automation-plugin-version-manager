@@ -8,6 +8,7 @@
 //! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
 //!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
 //!                          [--license <NAME> | --no-license]
+//!                          [--container | --no-container]
 //!                          [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
 //!                         [--zip <FILE>]…
 //! ```
@@ -54,18 +55,21 @@
 use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildLimits, BuildPackageRequest, License, LicenseStore, LocalSource};
+use apvm_core::{BuildLimits, License, LicenseStore, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
 use clap::{Args, ValueEnum};
 
 use self::build::{ApvmPackager, BuildContext, BuildEngine};
+use self::json::InContainer;
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
+use crate::commands::build::container::{BuildContainerArgs, Placed};
 use crate::commands::build::default_license::NOT_USED;
 use crate::commands::build::{OriginArgs, SourceArgs, build_limits, limit_parser, local};
+use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 use crate::commands::license::Typed;
 
@@ -120,6 +124,8 @@ impl From<Policy> for IfInstalled {
     mut_arg("no_license", |arg| arg.requires("plugin").help(NO_LICENSE_HELP)),
     mut_arg("trust_fork", |arg| arg.requires("plugin").help(TRUST_FORK_HELP).long_help(TRUST_FORK_LONG_HELP)),
     mut_arg("repo", |arg| arg.requires("plugin").help(REPO_HELP).long_help(REPO_LONG_HELP)),
+    mut_arg("container", |arg| arg.requires("plugin").help(CONTAINER_HELP).long_help(CONTAINER_LONG_HELP)),
+    mut_arg("no_container", |arg| arg.requires("plugin").help(NO_CONTAINER_HELP)),
     mut_arg("from_repo", |arg| arg.requires("plugin").help(FROM_REPO_HELP).long_help(FROM_REPO_LONG_HELP)),
 )]
 pub struct InstallArgs {
@@ -135,6 +141,10 @@ pub struct InstallArgs {
     /// `--from-repo` (need `<PLUGIN>`)
     #[command(flatten)]
     origin: OriginArgs,
+    /// Where the build's commands run: `--container`, `--no-container` (need
+    /// `<PLUGIN>`)
+    #[command(flatten)]
+    container: BuildContainerArgs,
     /// `--build-timeout`: the longest the build may take in all, in seconds
     /// (needs `<PLUGIN>`)
     #[arg(
@@ -250,9 +260,31 @@ const TRUST_FORK_LONG_HELP: &str = "With <PLUGIN>: build code that doesn't come 
      changed, showing where the code comes from and its commit; a yes approves that commit \
      only, for this run. Unless stdin and stderr are terminals nothing is asked and the \
      install fails (not_approved); -y answers the plan's question, never this one. Building \
-     runs that code's own npm/composer scripts with your permissions: it runs without \
-     well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …), but it is not a \
-     sandbox.";
+     runs that code's own npm/composer scripts: on this system with your permissions, only \
+     without well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …); with \
+     --container away from your files, keys and token, but not from your network.";
+
+/// `--container`'s help in `wp install` (`apvm build`'s doesn't say that a
+/// site gets the zip, nor when the build runs).
+const CONTAINER_HELP: &str = "With <PLUGIN>: run the plugin's build commands in a throwaway \
+     container (Docker or Podman)";
+
+/// `--container`'s long help in `wp install`.
+const CONTAINER_LONG_HELP: &str = "With <PLUGIN>: run the plugin's build commands in a \
+     throwaway container (Docker or Podman)\n\n\
+     As `apvm build --container` (see its help): with the lowest PHP the plugin supports; its \
+     npm/composer scripts cannot read your files, keys or token, but they reach the internet, \
+     your network and services on this machine. The sites get the zip they made: untrusted code \
+     still asks first (see --trust-fork).\n\n\
+     Docker or Podman is asked once the plan is confirmed; without one nothing is built and no \
+     site is changed. A cached build needs neither, and a release is only downloaded. Not for \
+     backwpup yet, nor where apvm runs in a container itself: refused before any site is \
+     reached.\n\n\
+     Make it the default with `apvm config set container true`, for `apvm build` too.";
+
+/// `--no-container`'s help in `wp install`.
+const NO_CONTAINER_HELP: &str = "With <PLUGIN>: build on this system, though `container` is \
+     true in config";
 
 /// `--repo`'s help in `wp install` (`apvm build`'s names `--warm-cache`,
 /// which `wp install` does not take).
@@ -332,9 +364,10 @@ impl InstallArgs {
     /// # Errors
     ///
     /// An unusable `--license`, or a value that holds a stored key beside it
-    /// (`invalid_input`), a `--repo` that is no usable repository
-    /// (`invalid_input`), a
-    /// refused zip (`package_invalid`) or build declaration (the variant
+    /// (`invalid_input`), a container that is not possible here or
+    /// for the plugin (`container_unavailable`, `container_failed`), a `--repo`
+    /// that is no usable repository (`invalid_input`), a refused zip
+    /// (`package_invalid`) or build declaration (the variant
     /// rules), exit 1, nothing reached; a failed build (`build_failed`,
     /// nothing changed) or a refused one (`not_approved`: code not
     /// approved, such as a fork PR; nothing changed); or the run's
@@ -356,9 +389,9 @@ impl InstallArgs {
 
     /// Everything the run needs before any site is reached: the license
     /// ([`Self::license`]; first, as all errors after it may repeat what was
-    /// typed), `--repo` opened (once: its root goes to the build and to the
-    /// run log), the packager, then the job and its notes
-    /// ([`Self::prepare`]).
+    /// typed), where the build runs ([`Self::placed`]), `--repo` opened (once:
+    /// its root goes to the build and to the run log), the packager, then the
+    /// job and its notes ([`Self::prepare`]).
     ///
     /// # Arguments
     ///
@@ -378,9 +411,10 @@ impl InstallArgs {
     ) -> Result<(Job<'static>, RunNotes, Option<ApvmPackager>), Failure> {
         let license = self.license(registry, build.as_ref())?;
         let default_unused = self.leaves_default_out(registry, build.as_ref());
+        let placed = self.placed(build.as_ref());
         let local = self.local_source().await?;
-        let build = self.packager(build, local, license)?;
-        let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
+        let build = self.packager(build, local, license, placed)?;
+        let shown = (build.as_ref()).map(|(source, packager)| (*source, packager));
         let mut terminal = Terminal::new();
         let console = &mut terminal.console();
         let prepared = self.prepare(context, registry, shown, default_unused, console);
@@ -390,7 +424,7 @@ impl InstallArgs {
 
     /// The license to put into the build (`--license`), once it is known that
     /// nothing typed holds a stored key and that the build can take it
-    /// ([`BuildPackageRequest::check_license`]).
+    /// ([`check_license`](apvm_core::BuildPackageRequest::check_license)).
     ///
     /// # Arguments
     ///
@@ -420,6 +454,35 @@ impl InstallArgs {
         let request = build::build_request(source).license(Some(license.clone()));
         request.check_license(registry, &(build.cache_dir)()?)?;
         Ok(Some(license))
+    }
+
+    /// Where the build runs ([`BuildContainerArgs::place`]), fixed before the
+    /// plan, which shows it. Asks no engine.
+    ///
+    /// # Arguments
+    ///
+    /// * `build` - Reads the config file's settings, and tells whether apvm is
+    ///   in a container
+    ///
+    /// # Returns
+    ///
+    /// The place, and why the config file could not be read: a plan needs none,
+    /// so that only stops the build ([`ApvmPackager::placed`]), and is warned
+    /// about before the plan ([`ApvmPackager::config_warning`]). It is not read
+    /// without a build, nor with `--no-container`.
+    fn placed(&self, build: Option<&BuildContext>) -> (Placed, Option<Failure>) {
+        let (Some(_), Some(build)) = (&self.build, build) else {
+            return (Placed::default(), None);
+        };
+        let settings = match self.container.needs_settings() {
+            true => (build.containers)(),
+            false => Ok(ContainerSettings::default()),
+        };
+        let (settings, unreadable) = match settings {
+            Ok(settings) => (settings, None),
+            Err(failure) => (ContainerSettings::default(), Some(failure)),
+        };
+        (self.container.place(&settings, build.is_inside), unreadable)
     }
 
     /// Whether a default license is set that the build could take, and nothing
@@ -452,6 +515,7 @@ impl InstallArgs {
             targets,
             build,
             origin,
+            container: _,
             build_timeout: _,
             build_step_timeout: _,
             zips,
@@ -506,6 +570,7 @@ impl InstallArgs {
     /// * `build` - What the caller made for [`Self::builds`]
     /// * `local` - The opened `--repo` ([`Self::local_source`])
     /// * `license` - The license ([`Self::license`])
+    /// * `(placed, unreadable)` - Where it runs ([`Self::placed`])
     ///
     /// # Errors
     ///
@@ -515,6 +580,7 @@ impl InstallArgs {
         build: Option<BuildContext>,
         local: Option<LocalSource>,
         license: Option<License>,
+        (placed, unreadable): (Placed, Option<Failure>),
     ) -> Result<Option<(&SourceArgs, ApvmPackager)>, Failure> {
         let Some(source) = &self.build else {
             return Ok(None);
@@ -526,14 +592,16 @@ impl InstallArgs {
             }));
         };
         let packager = ApvmPackager::new(build, source, &self.origin, self.run.json);
-        let packager = packager.local(local).limits(self.limits()).license(license);
+        let packager = packager.local(local).limits(self.limits());
+        let packager = packager.license(license).placed(placed, unreadable);
         Ok(Some((source, packager)))
     }
 
     /// Inspect the zips and declare the build (both refused before any
     /// site is reached, as is a zip of a slug the build installs), show
     /// them (text only), and make the job and its run notes. `--ver` that
-    /// the builder ignores and a default license that is not used are warned
+    /// the builder ignores, a default license that is not used and a config
+    /// file that will stop the build are warned
     /// about here and join the notes (the run has a console of its own, so a
     /// notice told on this one is lost).
     ///
@@ -541,8 +609,8 @@ impl InstallArgs {
     ///
     /// * `context` - The plugin hints
     /// * `registry` - apvm's projects (the build's declaration)
-    /// * `build` - The build's arguments and the packager's request (shown
-    ///   as `Source` and logged), when the command has a build
+    /// * `build` - The build's arguments and its packager (whose request is
+    ///   shown as `Source` and logged), when the command has a build
     /// * `default_unused` - [`Self::leaves_default_out`]
     /// * `console` - Where the packages, the source and warnings go
     ///
@@ -550,23 +618,28 @@ impl InstallArgs {
     ///
     /// The first refused zip; a release reference with `--from-repo`
     /// (`invalid_input`); the build's declaration refused; a plugin that
-    /// cannot be built on this platform (`build_failed`); a zip and the
+    /// cannot be built on this platform (`build_failed`) or in the container
+    /// asked for; a zip and the
     /// build of one slug (`variant_conflict`).
     async fn prepare(
         &self,
         context: &Context<'_>,
         registry: &ProjectRegistry,
-        build: Option<(&SourceArgs, &BuildPackageRequest)>,
+        build: Option<(&SourceArgs, &ApvmPackager)>,
         default_unused: bool,
         console: &mut Console<'_>,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
         let build = match build {
-            Some((source, request)) => {
+            Some((source, packager)) => {
+                let request = packager.request();
                 build::refuse_release_from_repo(request)?;
                 let declared = build::declared(registry, source)?;
-                request.check_possible(registry)?;
-                Some((source, request, declared))
+                // What rules out one place says nothing of the other
+                if packager.in_container() != InContainer::Unknown {
+                    request.check_possible(registry)?;
+                }
+                Some((source, packager, declared))
             }
             None => None,
         };
@@ -578,7 +651,7 @@ impl InstallArgs {
         }
         let mut notes = run_notes(&packages);
         let mut builds = Vec::new();
-        if let Some((source, request, declared)) = build {
+        if let Some((source, packager, declared)) = build {
             let version = ignored_version(registry, source);
             for warning in version
                 .into_iter()
@@ -587,10 +660,15 @@ impl InstallArgs {
                 console.warn(&warning.message);
                 notes.warnings.push(warning);
             }
-            if !self.run.json {
-                console.print(&build::source_text(request));
+            if let Some((line, warning)) = packager.config_warning() {
+                console.warn(&line);
+                notes.warnings.push(warning);
             }
-            notes.log.push(request.log_line());
+            if !self.run.json {
+                let in_container = packager.in_container();
+                console.print(&build::source_text(packager.request(), in_container));
+            }
+            notes.log.push(packager.log_line());
             builds = declared;
         }
         Ok((self.job(packages, builds), notes))

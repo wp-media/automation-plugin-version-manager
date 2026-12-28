@@ -302,7 +302,7 @@ pub fn use_other_php(scene: &Scene) {
 }
 
 /// Make the plugin of `scene`'s repository support PHP `lowest` or later.
-fn needs_php(scene: &Scene, lowest: &str) {
+pub fn needs_php(scene: &Scene, lowest: &str) {
     let repo = scene.sandbox().scratch().join("repo");
     let plugin = repo.join("imagify.php");
     let source = fs::read_to_string(&plugin).expect("plugin");

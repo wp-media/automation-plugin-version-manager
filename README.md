@@ -320,7 +320,7 @@ apvm config set cache-dir /path/to/cache
 # Toggle the artifact cache (default: true)
 apvm config set cache false
 
-# Run every build's commands in a container, with this engine (default: false; Docker, else Podman)
+# Run every build's commands in a container (`apvm build`, `apvm wp install`), with this engine (default: false; Docker, else Podman)
 apvm config set container true
 apvm config set container-engine podman
 
@@ -376,6 +376,7 @@ apvm wp is-active -s shop backwpup-pro --quiet && echo active   # exit 0 yes, 1 
 
 # Change (plan → confirm if risky → apply → verify → report; --dry-run, -y, --json)
 apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # built once the plan is confirmed (or needs none) and a site acts; never with --dry-run
+apvm wp install -s shop wp-rocket pr:12 --container                  # its build commands run in a container
 apvm wp install -s shop --zip ./akismet.zip --force
 apvm wp deactivate -g qa backwpup-pro
 apvm wp uninstall -s blog backwpup-pro -y
@@ -489,7 +490,7 @@ Tracing is only enabled when `RUST_LOG` is set. See the [`tracing-subscriber` En
 crates/
 ├── cli/        CLI binary (clap-based), owns defaults and user interaction
 ├── config/     Pure configuration types (no I/O, no defaults)
-├── container/  Docker and Podman for container builds (`apvm build --container`; `apvm container` shows and removes its images)
+├── container/  Docker and Podman for container builds (`--container` of `apvm build` and `apvm wp install`; `apvm container` shows and removes its images)
 ├── core/       Core library: building, git, GitHub API, version detection
 ├── napi/       Node.js N-API bindings (napi-rs cdylib)
 ├── process/    Child processes that never outlive their work (shared)
