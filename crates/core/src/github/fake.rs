@@ -15,6 +15,23 @@ use super::GitHubClient;
 /// query, e.g. `/repos/o/r`), the HTTP status, and the JSON body.
 pub(crate) type Route<'a> = (&'a str, u16, &'a str);
 
+/// The JSON of release `v1.0.0` of `test/repo`, with the asset `plugin.zip`.
+pub(crate) const RELEASE: &str = r#"{
+    "url": "https://api.github.com/repos/test/repo/releases/1",
+    "html_url": "https://github.com/test/repo/releases/tag/v1.0.0",
+    "assets_url": "https://api.github.com/repos/test/repo/releases/1/assets",
+    "upload_url": "https://api.github.com/repos/test/repo/releases/1/assets",
+    "id": 1, "node_id": "R1", "tag_name": "v1.0.0", "target_commitish": "main",
+    "draft": false, "prerelease": false,
+    "assets": [{
+        "url": "https://api.github.com/repos/test/repo/releases/assets/77",
+        "browser_download_url": "https://github.com/test/repo/plugin.zip",
+        "id": 77, "node_id": "A77", "name": "plugin.zip", "state": "uploaded",
+        "content_type": "application/zip", "size": 5, "download_count": 0,
+        "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z"
+    }]
+}"#;
+
 /// An HTTP answer with a JSON body.
 pub(crate) struct Answer {
     /// The status.

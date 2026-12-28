@@ -83,8 +83,9 @@ pub enum Error {
     /// A project cannot be built on the current platform.
     ///
     /// Returned *before* any network or git work when a builder requires a
-    /// toolchain that is unavailable on the host OS. Imagify is the current
-    /// case: its official packaging script (`bin/build-zip.sh`) needs a
+    /// toolchain that is unavailable on the host OS (for a version that could
+    /// be a release, once GitHub has none: a release is only downloaded, so it
+    /// needs no toolchain). Imagify is the current case: its official packaging script (`bin/build-zip.sh`) needs a
     /// Unix-like environment (`bash`, `rsync`, `zip`), so a Windows build is
     /// rejected up front with this actionable error instead of failing deep
     /// inside the script with a cryptic "missing rsync/zip".

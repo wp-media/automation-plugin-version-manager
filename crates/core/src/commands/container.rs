@@ -97,8 +97,10 @@ impl Placement {
 }
 
 /// Whether a reference may turn out to be a release whose files are downloaded:
-/// then nothing is built, and whatever is asked or refused for a container
-/// does not count. Known without the network, so `true` is a maybe:
+/// then nothing is built, and neither what is asked or refused for a container
+/// nor the platform counts
+/// ([`ensure_platform_supported`]). Known without the network, so `true` is a
+/// maybe:
 ///
 /// | Reference | Then |
 /// |---|---|
@@ -114,6 +116,8 @@ impl Placement {
 /// * `git_ref` - The reference as typed
 /// * `local` - The request's local repository; it has no releases
 /// * `from_repo` - The request's other repository; its releases are never used
+///
+/// [`ensure_platform_supported`]: crate::build::plugins::Builder::ensure_platform_supported
 #[must_use]
 pub fn may_download_release(
     project: &Project,
