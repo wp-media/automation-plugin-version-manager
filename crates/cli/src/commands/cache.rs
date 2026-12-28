@@ -620,7 +620,7 @@ fn confirm(question: &str) -> apvm_core::Result<bool> {
 }
 
 /// Format a byte count with a binary (KiB/MiB/GiB) unit and one decimal.
-fn human_bytes(bytes: u64) -> String {
+pub(super) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");

@@ -8,7 +8,8 @@
 # Usage: APVM_E2E_CONTAINER=docker|podman ci.sh COMMAND
 #   prepare      Make the engine ready: a session of the user's own for Podman, and a
 #                mirror of Docker Hub on this machine that has the images already.
-#   test NAME    Run crates/container/tests/NAME.rs (engine_e2e, image_e2e, run_e2e).
+#   test NAME    Run crates/container/tests/NAME.rs (engine_e2e, image_e2e, run_e2e,
+#                upkeep_e2e).
 #   logs         Print what helps after a failure.
 #
 # Why a mirror: image_e2e makes its images again and again, about 25 downloads, and
@@ -213,7 +214,7 @@ use_secret() {
 # the engine has.
 run_test() {
 	case "$1" in
-	engine_e2e) ;;
+	engine_e2e | upkeep_e2e) ;;
 	image_e2e) use_secret ;;
 	run_e2e) [ "$ENGINE" = podman ] || export APVM_E2E_RESTART="sudo systemctl restart docker" ;;
 	*) fail "No such test" "$1" ;;

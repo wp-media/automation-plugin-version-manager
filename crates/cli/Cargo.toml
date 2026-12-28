@@ -87,6 +87,8 @@ console = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
+# The fake Docker and Podman: no test may reach a real one
+apvm-container = { workspace = true, features = ["test-support"] }
 # Whether a stopped command left a process behind
 apvm-process = { workspace = true, features = ["test-support"] }
 # "pty": the pseudo-terminal tests answer questions on

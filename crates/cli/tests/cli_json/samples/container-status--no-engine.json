@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "container": {
+    "inside": false,
+    "engine": null,
+    "context": null,
+    "address": null,
+    "other_engine": null,
+    "problem": {
+      "reason": "noEngine",
+      "message": "a container build needs Docker or Podman, and neither is installed (looked for 'docker' and 'podman' on PATH). Install one (Docker Desktop, OrbStack, Docker Engine, Podman) and try again"
+    },
+    "images": [],
+    "leftover_containers": 0,
+    "leftover_volumes": 0,
+    "bytes": "<BYTES>"
+  }
+}

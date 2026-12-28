@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::{
     CURRENT_VERSION, GlobalSkill, PATH_ADVICE, Plan, QUESTION, SkillRemoval, Uninstalled,
-    delete_running_binary, plan, remove, show_cancelled, show_plan,
+    delete_running_binary, images_note, plan, remove, show_cancelled, show_plan,
 };
 use crate::commands::inventory::{
     Console, Failure, HINT, JsonError, aborted_document, confirm_change, json_document,
@@ -83,8 +83,8 @@ impl Skill {
 /// - [`Failure::Command`] (`uninstall_failed`) when the running binary cannot
 ///   be found; nothing was removed
 /// - Those of [`confirm_change`]
-pub fn reply(yes: bool, console: &mut Console<'_>) -> Result<Reply, Failure> {
-    let plan = plan().map_err(failed)?;
+pub async fn reply(yes: bool, console: &mut Console<'_>) -> Result<Reply, Failure> {
+    let plan = plan().await.map_err(failed)?;
     let config_dir = defaults::default_apvm_dir();
     answer(&plan, config_dir, yes, console, delete_running_binary)
 }
@@ -109,6 +109,9 @@ fn answer(
     delete_binary: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Reply, Failure> {
     show_plan(plan);
+    if let Some(stored) = &plan.images {
+        console.note(HINT, &images_note(stored));
+    }
     if !yes {
         print_line("");
     }
@@ -227,6 +230,7 @@ mod tests {
                 skills: [Claude, Agents]
                     .map(|target| GlobalSkill::new(target, self.skill(target)))
                     .into(),
+                images: None,
             }
         }
 

@@ -14,6 +14,7 @@ of the inventory's reads.
 | `list`, `info` | [list and info](#list-and-info) |
 | `cache …` | [cache](#cache) |
 | `config …` | [config](#config) |
+| `container …` | [container](#container) |
 | `license …` | [license](#license) |
 | `server …`, `site …`, `group …` | [server, site and group](#server-site-and-group) |
 | `wp …` | [wp](#wp) |
@@ -126,6 +127,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
+| `container_unavailable` | `container clean`: no Docker or Podman, or it does not answer or refuses the user, or apvm runs in a container |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -268,6 +270,41 @@ Setting = {key, value: str|null, source: "file"|"default", masked: bool}
 `masked` is `true` only when `value` is a masked token. As
 in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 
+## container
+
+```text
+container, container status
+  {container: {inside: bool, engine: "docker"|"podman"|null, context: str|null,
+               address: str|null, other_engine: "docker"|"podman"|null,
+               problem: {reason, message}|null,
+               images: [Image], leftover_containers, leftover_volumes, bytes}}
+container clean
+  {container: {dry_run: bool, engine, context, address, other_engine,
+               images_removed: [Image], containers_removed: [name], volumes_removed: [name],
+               bytes_freed,
+               kept: [{kind: "image"|"container", name, reason, message}]}}
+Image
+  {tag, kind: "base"|"php"|"nameless"|"download", php: "7.4"|null, bytes,
+   created: time|null, current: bool, shared: bool}
+```
+
+- `status` always exits 0. `problem` says why no engine can be used: `reason` is
+  `insideContainer` (then `inside: true`), `noEngine`, `notRunning` or `noPermission`;
+  `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
+  fails instead (`container_unavailable`).
+- `other_engine` is installed too, and not looked at. `address` may be another machine's
+  (`ssh://[REDACTED]@…`); `null` for a Podman on this one.
+- `tag` is the full name with its tag; with its digest for a `download` left by an
+  interrupted making; the id of a `nameless` image. `current: false`: of another
+  apvm version, or `nameless`. `php` is also `null` for a version this apvm does not know.
+- `bytes` of an image is without the image it stands on, so they add up. `shared: true`: an image
+  of the user's has all of it too (their own tag, or built on it), so removing it frees nothing;
+  `bytes_freed` leaves it out.
+- `kept[].reason`: `running`, `starting` (containers), `in_use`, `needed` (an image on it
+  stays), `making`, `young` (under 10 minutes, may just be being made), `refused` (by the
+  engine). Things that stay do not fail the command. The user's own are not listed.
+- With `dry_run: true` nothing was removed, and the rest is what would be.
+
 ## license
 
 ```text
@@ -400,7 +437,8 @@ uninstall        {ok, version, binary, bin_dir_removed: bool, config_dir_kept: p
   removed listed. `skills` has the global copies found, `[]` when there are none
   (one in a directory that cannot be accessed is not found); `not_installed` is
   one that went away meanwhile. `config_dir_kept` is always `~/.apvm`, whether or
-  not it exists.
+  not it exists. Images of apvm's that stay in Docker or Podman are a `hint`, also in the
+  document of a refused or declined one.
 
 ## Help and version
 

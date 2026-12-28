@@ -38,7 +38,8 @@ use tokio::time::timeout;
 
 use crate::engine::{Engine, Kind, message};
 use crate::error::{Error, Result};
-use crate::held::{Exit, Held, LABEL};
+use crate::held::{self, Exit, Held, LABEL};
+use crate::image::calls::answer;
 use crate::shown::Shown;
 
 /// Process 1: holds the container until apvm lets go, time is up or the disk
@@ -219,7 +220,7 @@ impl Engine {
         const TOO_OLD: &str = "\"--cgroupns\" requires API version";
         let args = run_args(self.kind(), image, limits, volumes::now());
         let start =
-            async |args: &[String]| Held::start(self, "build", args, READY, READY_LIMIT).await;
+            async |args: &[String]| Held::start(self, held::BUILD, args, READY, READY_LIMIT).await;
         match start(&args).await {
             Err(Error::Start { detail, .. }) if detail.as_str().contains(TOO_OLD) => {
                 // Without it the container sees the names of the engine's groups
@@ -234,29 +235,90 @@ impl Engine {
     /// volumes that lost their container. Never fails: what cannot be removed
     /// stays.
     pub(crate) async fn remove_leftovers(&self) {
-        let ids = self.leftovers().await;
-        if !ids.is_empty() {
+        let mut listed = self.containers().await.unwrap_or_default();
+        listed.retain(|it| it.state == State::LeftOver);
+        if !listed.is_empty() {
             let mut rm = self.command();
-            rm.args(["rm", "-f", "-v"]).args(ids);
+            rm.args(["rm", "-f", "-v"])
+                .args(listed.into_iter().map(|it| it.id));
             let _ = apvm_process::output_tail(&mut rm, LIST_KEPT).await;
         }
         volumes::remove_lost(self).await;
     }
 
-    /// The ids of apvm's containers that nobody uses any more
-    /// ([`is_left_over`]); none if the engine does not tell.
-    async fn leftovers(&self) -> Vec<String> {
-        let mut ps = self.command();
-        ps.args(["ps", "-a", "--filter"])
-            .arg(format!("label={LABEL}"))
-            .args(["--format", "{{.ID}} {{.State}} {{.RunningFor}}"]);
-        match apvm_process::output_tail(&mut ps, LIST_KEPT).await {
-            Ok(listed) if listed.output.status.success() => {
-                let lines = String::from_utf8_lossy(&listed.output.stdout);
-                lines.lines().filter_map(is_left_over).collect()
-            }
-            _ => Vec::new(),
+    /// The names of apvm's volumes that lost their container; none if the
+    /// engine does not tell.
+    pub(crate) async fn lost_volumes(&self) -> Vec<String> {
+        volumes::lost(self).await
+    }
+
+    /// apvm's containers: those with its label and a name that only apvm
+    /// gives ([`held::purpose_of`]).
+    ///
+    /// # Errors
+    ///
+    /// What the engine said instead.
+    pub(crate) async fn containers(&self) -> std::result::Result<Vec<Listed>, Shown> {
+        let label = format!("label={LABEL}");
+        let format = "{{.ID}} {{.Names}} {{.State}} {{.RunningFor}}";
+        let lines = answer(self, &["ps", "-a", "--filter", &label, "--format", format]).await?;
+        Ok(lines.lines().filter_map(Listed::of).collect())
+    }
+}
+
+/// One of apvm's containers, as the engine lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    /// Its id.
+    pub(crate) id: String,
+    /// Its name.
+    pub(crate) name: String,
+    /// What it does.
+    pub(crate) state: State,
+}
+
+/// What a container does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Nobody uses it any more: it has ended, or was made more than an hour
+    /// ago and never started, as its engine's program was killed in between.
+    LeftOver,
+    /// It did not start yet, and may be about to.
+    Starting,
+    /// It runs, or is on its way out.
+    Running,
+}
+
+impl Listed {
+    /// The container in a line `<id> <name> <state> <age>` of `ps`, if it is
+    /// apvm's.
+    ///
+    /// Both engines word the age alike, `5 minutes ago`, `About an hour ago`.
+    /// It is the engine's own clock, which may be another machine's.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line; a wrapper around the engine may print others
+    fn of(line: &str) -> Option<Self> {
+        const LONG: [&str; 5] = ["hour", "day", "week", "month", "year"];
+        let mut words = line.split_whitespace();
+        let (id, name, state) = (words.next()?, words.next()?, words.next()?);
+        let is_id = id.len() >= 12 && id.bytes().all(held::is_hex);
+        if !is_id || held::purpose_of(name).is_none() {
+            return None;
         }
+        let is_old = words.any(|word| LONG.contains(&word.trim_end_matches('s')));
+        let state = match state {
+            "exited" | "stopped" | "dead" => State::LeftOver,
+            "created" | "initialized" if is_old => State::LeftOver,
+            "created" | "initialized" => State::Starting,
+            _ => State::Running,
+        };
+        Some(Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            state,
+        })
     }
 }
 
@@ -521,30 +583,6 @@ impl Container {
             why: Shown::line(why),
         }
     }
-}
-
-/// The id in a line `<id> <state> <age>` of `ps` if that container is left over:
-/// it has ended, or was made more than an hour ago and never started, as its
-/// engine's program was killed in between. A younger one may be about to start.
-///
-/// Both engines word the age alike, `5 minutes ago`, `About an hour ago`. It is
-/// the engine's own clock, which may be another machine's.
-///
-/// # Arguments
-///
-/// * `line` - The line; a wrapper around the engine may print others
-fn is_left_over(line: &str) -> Option<String> {
-    const LONG: [&str; 5] = ["hour", "day", "week", "month", "year"];
-    let mut words = line.split_whitespace();
-    let (id, state) = (words.next()?, words.next()?);
-    let is_old = words.any(|word| LONG.contains(&word.trim_end_matches('s')));
-    let left = match state {
-        "exited" | "stopped" | "dead" => true,
-        "created" | "initialized" => is_old,
-        _ => false,
-    };
-    let is_id = id.len() >= 12 && id.bytes().all(|b| b.is_ascii_hexdigit());
-    (left && is_id).then(|| id.to_string())
 }
 
 /// The option for a view of its own of the control groups. Else the container

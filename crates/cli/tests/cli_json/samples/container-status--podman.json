@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "container": {
+    "inside": false,
+    "engine": "podman",
+    "context": null,
+    "address": "unix:///nonexistent/apvm-tests.sock",
+    "other_engine": "docker",
+    "problem": null,
+    "images": [],
+    "leftover_containers": 0,
+    "leftover_volumes": 0,
+    "bytes": "<BYTES>"
+  }
+}

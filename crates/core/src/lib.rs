@@ -57,6 +57,7 @@ pub mod build;
 mod cache_status;
 pub mod commands;
 pub mod config_io;
+mod container_upkeep;
 pub mod deploy;
 pub mod error;
 pub mod git;
@@ -76,6 +77,7 @@ pub use error::{Error, Result};
 // What builds in a container need, so consumers have no direct dependency on
 // apvm-container.
 pub use apvm_container as container;
+pub use container_upkeep::{clean_containers, container_status, engine_with_images};
 
 // Re-export key types for convenience
 pub use apvm_process::ProcessScope;

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "container": {
+    "inside": false,
+    "engine": "docker",
+    "context": null,
+    "address": null,
+    "other_engine": null,
+    "problem": {
+      "reason": "notRunning",
+      "message": "docker is installed but does not answer: Cannot connect to the Docker daemon\nStart it (Docker Desktop, OrbStack or Colima: open or start it; Linux: sudo systemctl start docker; Podman on macOS or Windows: podman machine start) and try again"
+    },
+    "images": [],
+    "leftover_containers": 0,
+    "leftover_volumes": 0,
+    "bytes": "<BYTES>"
+  }
+}
