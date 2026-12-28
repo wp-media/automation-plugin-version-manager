@@ -38,7 +38,7 @@ fn folder() -> TempDir {
 fn search(folder: &Path) -> Search<'static> {
     Search {
         path: Some(folder.into()),
-        podman_address: None,
+        podman: Named::default(),
         credentials: &["GITHUB_TOKEN"],
         presence_limit: PATIENT,
     }
@@ -238,11 +238,56 @@ fn podmans_address_comes_from_the_environment() {
     let folder = folder();
     FakeEngine::install(folder.path(), "podman");
     let search = Search {
-        podman_address: Some("ssh://qa@example.test/run/podman.sock".into()),
+        podman: Named {
+            address: Some("ssh://qa@example.test/run/podman.sock".into()),
+            connection: None,
+        },
         ..search(folder.path())
     };
     let engine = runtime().block_on(search.find(None)).expect("an engine");
     assert!(engine.is_reached_by_ssh());
+}
+
+/// It would use this machine's engine, and apvm name the other one.
+#[test]
+fn a_podman_that_ignores_the_environment_is_not_used_instead() {
+    let found = |version: &str, address: Option<&str>, connection: Option<&str>| {
+        let folder = folder();
+        let podman = FakeEngine::install(folder.path(), "podman");
+        podman.answer("--version", &format!("echo a wrapper; echo '{version}'"));
+        let search = Search {
+            podman: Named {
+                address: address.map(String::from),
+                connection: connection.map(String::from),
+            },
+            ..search(folder.path())
+        };
+        let found = runtime().block_on(search.find(None));
+        (found.map(drop), podman.calls().len())
+    };
+    let old = "podman version 3.4.4";
+    let address = Some("ssh://example.test/podman.sock");
+    for (address, connection, name) in [
+        (address, None, PODMAN_ADDRESS),
+        (None, Some("far"), PODMAN_CONNECTION),
+        (address, Some("far"), PODMAN_CONNECTION),
+    ] {
+        let told = "which names another one: that needs Podman 4";
+        let detail = Shown::line(&format!("Podman 3.4.4 ignores {name}, {told}"));
+        let engine = PODMAN;
+        let refused = Err(Error::NotRunning { engine, detail });
+        assert_eq!(found(old, address, connection), (refused, 1));
+        for new in [
+            "podman version 4.0.0",
+            "podman version 10.1",
+            "podman version x",
+        ] {
+            assert_eq!(found(new, address, connection).0, Ok(()), "{new}");
+        }
+    }
+    // Nothing is named
+    assert_eq!(found(old, None, None).0, Ok(()));
+    assert_eq!(found(old, Some(""), Some("")).0, Ok(()));
 }
 
 #[test]

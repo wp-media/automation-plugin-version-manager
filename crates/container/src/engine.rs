@@ -297,13 +297,13 @@ impl Engine {
     ///
     /// # Arguments
     ///
-    /// * `podman_address` - The address the environment gives Podman
+    /// * `named` - Which Podman the environment names, if any
     /// * `deadline` - When it is given up
     ///
     /// # Errors
     ///
     /// [`Error::NoPermission`], [`Error::NotRunning`].
-    async fn probe(mut self, podman_address: Option<&str>, deadline: Instant) -> Result<Self> {
+    async fn probe(mut self, named: &Named, deadline: Instant) -> Result<Self> {
         let version = self.ask(&["--version"], deadline).await?;
         self.kind = Kind::of(self.kind, &version.stdout);
         match self.kind {
@@ -315,7 +315,14 @@ impl Engine {
                     (self.context, self.address) = parse_context(&answer);
                 }
             }
-            Kind::Podman => self.address = podman_address.map(Shown::line),
+            Kind::Podman => {
+                // It would work with another engine than the user named
+                if let Some(detail) = named.is_ignored_by(&version.stdout) {
+                    let engine = self.kind;
+                    return Err(Error::NotRunning { engine, detail });
+                }
+                self.address = named.address.as_deref().map(Shown::line);
+            }
         }
         let answer = self.ask(&ANSWERS, deadline).await?;
         if answer.status.success() {
@@ -351,13 +358,55 @@ impl Engine {
     }
 }
 
+/// The Podman that the environment names: as a rule on another machine.
+#[derive(Debug, Default)]
+struct Named {
+    /// Its address ([`PODMAN_ADDRESS`]).
+    address: Option<String>,
+    /// The name of its connection ([`PODMAN_CONNECTION`]).
+    connection: Option<String>,
+}
+
+impl Named {
+    /// Whether the installed Podman takes no notice of this: before 4.0 it
+    /// works with this machine all the same.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - The stdout of its `--version`
+    ///
+    /// # Returns
+    ///
+    /// What to tell the user then.
+    fn is_ignored_by(&self, version: &[u8]) -> Option<Shown> {
+        let names = [
+            (PODMAN_CONNECTION, &self.connection),
+            (PODMAN_ADDRESS, &self.address),
+        ];
+        let is_set = |value: &str| !value.is_empty();
+        let mut set = names
+            .iter()
+            .filter(|(_, value)| value.as_deref().is_some_and(is_set));
+        let (name, _) = set.next()?;
+        let version = String::from_utf8_lossy(version);
+        let number = |line: &str| Some(line.split_once(" version ")?.1.trim().to_string());
+        let number = version.lines().find_map(number)?;
+        let major: u32 = number.split('.').next()?.parse().ok()?;
+        (major < 4).then(|| {
+            Shown::line(&format!(
+                "Podman {number} ignores {name}, which names another one: that needs Podman 4"
+            ))
+        })
+    }
+}
+
 /// Where engines are looked for, and what of the environment matters to them.
 /// Read in one place, so that tests need not change their own environment.
 struct Search<'a> {
     /// The folders with programs (`PATH`).
     path: Option<OsString>,
-    /// Podman's address ([`PODMAN_ADDRESS`]).
-    podman_address: Option<String>,
+    /// Which Podman the environment names.
+    podman: Named,
     /// Names of variables no engine gets.
     credentials: &'a [&'a str],
     /// How long [`Self::presence`] may take: [`PRESENCE_LIMIT`] but in tests.
@@ -373,7 +422,10 @@ impl<'a> Search<'a> {
     fn from_env(credentials: &'a [&'a str]) -> Self {
         Self {
             path: std::env::var_os("PATH"),
-            podman_address: std::env::var(PODMAN_ADDRESS).ok(),
+            podman: Named {
+                address: std::env::var(PODMAN_ADDRESS).ok(),
+                connection: std::env::var(PODMAN_CONNECTION).ok(),
+            },
             credentials,
             presence_limit: PRESENCE_LIMIT,
         }
@@ -413,7 +465,7 @@ impl<'a> Search<'a> {
         let mut first_error = None;
         for engine in self.candidates(wanted) {
             let deadline = Instant::now() + FIND_LIMIT;
-            match engine.probe(self.podman_address.as_deref(), deadline).await {
+            match engine.probe(&self.podman, deadline).await {
                 Ok(engine) => return Ok(engine),
                 Err(error) => _ = first_error.get_or_insert(error),
             }
@@ -428,7 +480,7 @@ impl<'a> Search<'a> {
         let deadline = Instant::now() + self.presence_limit;
         let ask = async |engine: Engine| {
             let named = engine.kind;
-            match engine.probe(self.podman_address.as_deref(), deadline).await {
+            match engine.probe(&self.podman, deadline).await {
                 Ok(engine) => Presence::Usable(engine.kind),
                 Err(error) => Presence::Silent(error.engine().unwrap_or(named)),
             }
