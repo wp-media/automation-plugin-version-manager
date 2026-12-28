@@ -166,6 +166,30 @@ fn a_container_starts_with_exactly_these_options() {
     }
 }
 
+/// The fake one refuses what a real one does not know.
+#[test]
+fn a_remote_podman_gets_all_options_but_the_one_it_does_not_know() {
+    test(|| async {
+        let mut setup = Setup::new(Kind::Podman, "");
+        let options = |setup: &Setup| {
+            let mut calls = setup.fake.calls().into_iter().rev();
+            let mut run = calls.find(|call| call[0] == "run").expect("a run");
+            run.retain(|arg| !arg.starts_with("apvm-build-"));
+            run
+        };
+        setup.container().await.finish().await;
+        let mut local = options(&setup);
+        setup.fake.work_remotely();
+        assert!(setup.engine.start("img", Limits::of(None)).await.is_err());
+
+        setup.engine = setup.engine.into_remote();
+        setup.container().await.finish().await;
+        let at = local.iter().position(|arg| arg == "--env-host=false");
+        local.remove(at.expect("the option"));
+        assert_eq!(options(&setup), local);
+    });
+}
+
 #[test]
 fn what_is_left_over_is_removed_first() {
     test(|| async {

@@ -89,6 +89,27 @@ const SERVER: [&str; 3] = [
 /// Starts the one line of the answer to [`SERVER`] that counts.
 const SERVER_MARK: &str = "apvm-server ";
 
+/// Asks Podman's program whether it only passes its work on to a Podman
+/// elsewhere: always on macOS and Windows, and on Linux with an address or a
+/// connection. Then, and only then, it tells a server.
+const CLIENT: [&str; 3] = [
+    "version",
+    "--format",
+    "apvm-client {{if .Server}}remote{{else}}local{{end}}",
+];
+
+/// Starts the one line of the answer to [`CLIENT`] that counts.
+const CLIENT_MARK: &str = "apvm-client ";
+
+/// The options apvm uses that a remote Podman's program does not have, and
+/// refuses with `unknown flag`; compared for 4.0, 4.9, 5.4 and 5.8.
+///
+/// `--env-host=false` undoes `env_host = true` in `containers.conf`: with that a
+/// container gets the environment of Podman's process, tokens included. A
+/// remote one needs no such option: its program ignores the line, and so does
+/// the service, which does it only for a program that asks.
+const LOCAL_ONLY: [&str; 1] = ["--env-host=false"];
+
 /// The first Podman with all options of `isolation` in [`crate::run`].
 const OLDEST_PODMAN: u32 = 4;
 
@@ -219,6 +240,9 @@ pub struct Engine {
     context: Option<Shown>,
     /// Where it listens, if known.
     address: Option<Shown>,
+    /// Whether it is a Podman whose program only passes its work on
+    /// ([`CLIENT`]).
+    is_remote: bool,
     /// Environment variables its program does not get.
     credentials: Vec<String>,
 }
@@ -260,8 +284,16 @@ impl Engine {
             kind,
             context: None,
             address: None,
+            is_remote: false,
             credentials,
         }
+    }
+
+    /// The same as a remote Podman, for tests that do not look for it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn into_remote(mut self) -> Self {
+        self.is_remote = true;
+        self
     }
 
     /// Which engine it is.
@@ -333,6 +365,17 @@ impl Engine {
         command
     }
 
+    /// Takes out what this engine's program does not know: [`LOCAL_ONLY`] for a
+    /// remote Podman. For everything that starts a container.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The arguments of its `run`
+    pub(crate) fn known(&self, mut args: Vec<String>) -> Vec<String> {
+        args.retain(|arg| !(self.is_remote && LOCAL_ONLY.contains(&arg.as_str())));
+        args
+    }
+
     /// Whether its program connects with SSH, and may need the agent.
     fn is_reached_by_ssh(&self) -> bool {
         const SCHEME: &str = "ssh://";
@@ -342,7 +385,8 @@ impl Engine {
     }
 
     /// Finds out which engine the program is, where it listens, whether it can
-    /// be used, and for Docker's which engine answers it.
+    /// be used, for Docker's which engine answers it, and for Podman's whether
+    /// it is a remote one.
     ///
     /// # Arguments
     ///
@@ -361,9 +405,9 @@ impl Engine {
             Kind::Podman => self.set_podman(&version, podman_address)?,
         }
         self.answer(&ANSWERS, deadline).await?;
-        if self.kind == Kind::Docker {
-            let server = self.answer(&SERVER, deadline).await?;
-            refuse_other_server(&server)?;
+        match self.kind {
+            Kind::Docker => refuse_other_server(&self.answer(&SERVER, deadline).await?)?,
+            Kind::Podman => self.is_remote = is_remote(&self.answer(&CLIENT, deadline).await?)?,
         }
         Ok(self)
     }
@@ -393,7 +437,11 @@ impl Engine {
         self.kind = Kind::of(self.kind, &version.stdout);
         if self.kind == Kind::Podman {
             self.set_podman(&version, podman_address)?;
-            self.answer(&ANSWERS, deadline).await?;
+            let (_, client) = tokio::try_join!(
+                self.answer(&ANSWERS, deadline),
+                self.answer(&CLIENT, deadline)
+            )?;
+            self.is_remote = is_remote(&client)?;
             return Ok(self);
         }
         let context = match context {
@@ -661,6 +709,29 @@ fn refuse_old_podman(version: &Output) -> Result<()> {
         _ => Err(Error::NotRunning {
             engine: Kind::Podman,
             detail: Shown::text(&format!("its version is not known: {}", message(version))),
+        }),
+    }
+}
+
+/// Whether Podman's program is a remote one.
+///
+/// # Arguments
+///
+/// * `answer` - What it printed for [`CLIENT`]
+///
+/// # Errors
+///
+/// [`Error::NotRunning`] when it does not tell: taken for a local one, no
+/// container might start; for a remote one, this machine's environment might
+/// get into every container.
+fn is_remote(answer: &str) -> Result<bool> {
+    let mut lines = answer.lines();
+    match lines.find_map(|line| line.trim().strip_prefix(CLIENT_MARK)) {
+        Some("remote") => Ok(true),
+        Some("local") => Ok(false),
+        _ => Err(Error::NotRunning {
+            engine: Kind::Podman,
+            detail: Shown::text("it does not tell whether it works with another machine"),
         }),
     }
 }

@@ -15,6 +15,9 @@
 #                    `context`, `container`, `image` and `system`: `ps`,
 #                    `--version`, `image-inspect`
 #   answers/<call>.<k>  the same, for the k-th such call only
+#   remote           if there, a `podman` is a remote client, as every one on
+#                    macOS and Windows: an option that this does not have fails
+#                    before any answer, with its own words
 #   forbidden        if there, or with FORBIDDEN=1 in the environment, every
 #                    call fails (status 97). It is still recorded: a test
 #                    that wants no call checks that `calls` is empty.
@@ -52,6 +55,24 @@ hold() {
 	: >"$CALL/ended"
 }
 
+# What Podman hides from a remote client (`registry.IsRemote()` in 4.0 to 5.8)
+# of the commands apvm uses, and before them.
+refuse_local_options() {
+	for arg; do
+		case $arg in
+		--env-host | --env-host=* | --latest | --no-session | --signature-policy* | --cert-dir* | \
+			--module | --module=* | --root | --root=* | --runroot* | --runtime* | --imagestore* | \
+			--storage-driver* | --transient-store* | --cgroup-manager* | --conmon* | --tmpdir* | \
+			--hooks-dir* | --cdi-spec-dir* | --default-mounts-file* | --registries-conf* | \
+			--network-config-dir* | --network-cmd-path* | --volumepath* | --events-backend*)
+			echo "Error: unknown flag: ${arg%%=*}" >&2
+			echo "See 'podman $name --help'" >&2
+			exit 125
+			;;
+		esac
+	done
+}
+
 state=$0.d
 CALL=$state/calls/$(numbered "$state/calls")
 env >"$CALL/env"
@@ -68,6 +89,12 @@ case $name in
 context | container | image | system) name=$name-${2:-} ;;
 esac
 number=$(numbered "$state/count/$name")
+
+client=local
+if [ -e "$state/remote" ]; then
+	client=remote
+	refuse_local_options "$@"
+fi
 
 for answer in "$state/answers/$name.$number" "$state/answers/$name"; do
 	if [ -e "$answer" ]; then
@@ -86,7 +113,12 @@ case $name in
 	;;
 context-inspect) echo 'apvm-context default unix:///var/run/docker.sock' ;;
 ps) ;;
-version) echo 'apvm-server Engine;containerd;runc;docker-init;' ;;
+version)
+	case "$*" in
+	*apvm-client*) echo "apvm-client $client" ;;
+	*) echo 'apvm-server Engine;containerd;runc;docker-init;' ;;
+	esac
+	;;
 run) hold ready ;;
 *) fail "no answer for: $*" 125 ;;
 esac

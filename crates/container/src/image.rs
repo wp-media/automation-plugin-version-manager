@@ -448,6 +448,7 @@ impl<'a> Making<'a> {
     /// * `proxies` - Whether it gets the engine's proxies ([`recipe::run`])
     async fn start(&self, image: &str, proxies: bool) -> Result<Held> {
         let args = recipe::run(self.engine.kind(), image, proxies);
+        let args = self.engine.known(args);
         let started = Held::start(self.engine, held::IMAGE, &args, READY, START_LIMIT).await;
         started.map_err(|error| match error {
             Error::Start { detail, .. } => self.failed(detail.as_str()),

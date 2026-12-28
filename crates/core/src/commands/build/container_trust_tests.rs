@@ -336,3 +336,19 @@ fn its_owners_other_repositories_are_built_beside_it_too() {
         }
     });
 }
+
+/// As every Podman on macOS and Windows: the fake one refuses what such a
+/// program does not know, also while the images are made.
+#[test]
+fn a_podman_on_another_machine_builds_and_keeps_code_of_others_out_too() {
+    let name = "a_podman_on_another_machine_builds_and_keeps_code_of_others_out_too";
+    test(name, async |stage: &mut Stage| {
+        stage.docker.work_remotely();
+        assert_kept_out(stage, From::Fork).await;
+        std::fs::remove_file(stage.docker_dir.join("complete")).unwrap();
+        let built = stage.build(in_podman(on_system())).await;
+        assert_eq!(origins(&built), both(Built));
+        let commits = stage.docker.calls().into_iter();
+        assert_eq!(commits.filter(|call| call[0] == "commit").count(), 2);
+    });
+}

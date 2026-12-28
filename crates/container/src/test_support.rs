@@ -67,6 +67,12 @@ impl FakeEngine {
         fs::write(self.state.join("forbidden"), "").expect("a mark");
     }
 
+    /// Makes a `podman` a remote client, as every one on macOS and Windows: it
+    /// refuses the options which that does not have.
+    pub fn work_remotely(&self) {
+        fs::write(self.state.join("remote"), "").expect("a mark");
+    }
+
     /// Gives it images and containers, which it lists, inspects and removes as
     /// a real engine does: none that a container uses.
     ///

@@ -262,6 +262,25 @@ fn an_image_that_is_there_costs_nothing_and_is_not_touched() {
     });
 }
 
+/// The fake one refuses what a real one does not know.
+#[test]
+fn a_remote_podman_makes_the_images_too() {
+    test(|| async {
+        let mut setup = Setup::of(Kind::Podman);
+        setup.fake.work_remotely();
+        let (.., detail, _) = parts(setup.image().await.expect_err("a local one"));
+        assert!(detail.contains("unknown flag: --env-host"), "{detail}");
+
+        setup.engine = setup.engine.into_remote();
+        setup.image().await.expect("an image");
+        assert_eq!(setup.lines("images"), [Part::Base.name(), PHP.name()]);
+        // Its settings still give the images nothing
+        let mut calls = setup.fake.calls().into_iter().rev();
+        let run = calls.find(|call| call[0] == "run").expect("a run");
+        assert!(run.contains(&"--unsetenv-all".to_string()));
+    });
+}
+
 #[test]
 fn only_what_is_missing_is_told_and_made() {
     test(|| async {
