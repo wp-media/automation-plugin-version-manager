@@ -14,6 +14,7 @@ use apvm_container::test_support::{FakeEngine, recipe_hash};
 
 use common::engine::{
     VOLUME, engine, engine_at_work, engine_with_images, engine_with_users_copies, make_remote,
+    the_only_engine,
 };
 use common::{NO_ENGINE, NO_SETTINGS, Sandbox, assert_exit, stderr, stdout};
 
@@ -172,7 +173,7 @@ fn podman_is_used_when_docker_does_not_answer_and_both_are_named() {
     let podman = engine_with_images(&sandbox, "podman");
     let docker = engine_with_images(&sandbox, "docker");
     docker.answer("ps", "echo stopped >&2; exit 1");
-    let note = "  Note: docker is installed too, but does not answer; \
+    let note = "  Note: docker is installed too, but cannot be used; \
                 apvm uses podman, and does not look into docker\n";
     let status = told(&sandbox, &["container"]);
     assert!(
@@ -228,6 +229,40 @@ fn without_a_usable_engine_status_tells_why_and_clean_fails() {
     );
 }
 
+#[test]
+fn an_engine_that_a_build_would_not_use_is_told_with_the_way_out() {
+    for (name, call, answer, problem) in [
+        (
+            "docker",
+            "version",
+            "echo 'apvm-server Podman Engine;Conmon;Engine;'",
+            "docker works with Podman here, not with Docker, and ",
+        ),
+        (
+            "podman",
+            "--version",
+            "echo 'podman version 3.4.4'",
+            "podman 3.4.4 is too old: container builds need Podman 4.0 or newer, or Docker",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let fake = the_only_engine(&sandbox, name);
+        fake.answer(call, answer);
+        let path = sandbox.scratch().join("bin");
+        let environment = [("PATH", path.as_os_str())];
+        let status = sandbox.run_with_env(&["container"], &environment);
+        assert_exit(&status, 0);
+        let first = format!("Container engine: {name} (not usable)\n  {problem}");
+        assert!(stdout(&status).starts_with(&first), "{}", stdout(&status));
+        let clean = sandbox.run_with_env(&["container", "clean"], &environment);
+        assert_exit(&clean, 1);
+        let told = stderr(&clean);
+        assert!(told.starts_with(&format!("Error: {problem}")), "{told}");
+        let changing = |call: &Vec<String>| call.iter().any(|arg| arg == "rm");
+        assert!(!fake.calls().iter().any(changing));
+    }
+}
+
 /// Whatever `PATH` a test sets, a real engine of this machine is out of reach.
 #[test]
 fn no_test_reaches_a_real_engine() {
@@ -254,7 +289,9 @@ fn no_test_reaches_a_real_engine() {
     let is_stopped = [NO_ENGINE, NO_SETTINGS]
         .iter()
         .any(|it| message.contains(it));
-    assert!(reason == "noEngine" || is_stopped, "{message}");
+    // A Podman before 4.0 is asked for its version only
+    let is_unasked = ["noEngine", "tooOld"].contains(&reason);
+    assert!(is_unasked || is_stopped, "{message}");
 }
 
 /// The barrier itself, also where no engine is installed.

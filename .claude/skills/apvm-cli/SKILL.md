@@ -630,10 +630,11 @@ The images apvm makes in Docker or Podman for builds in a container, and leftove
 | `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers and volumes. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
 | `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too), leftover containers and volumes, without asking, and names each. No usable engine: exit 1, `container_unavailable` |
 
-- Engine: Docker; Podman if Docker is missing or does not answer. Only that one is looked at;
+- Engine: Docker; Podman if Docker is missing or cannot be used. Only that one is looked at;
   `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
   `Address:` may be another machine (no user shown): `clean` removes there.
-  Podman before 4.0 is refused when `CONTAINER_HOST` or `CONTAINER_CONNECTION` is set: it ignores them.
+  Never used: a Podman before 4.0, and a `docker` that works with another engine, such as Podman's
+  service (`DOCKER_HOST`, Podman Desktop's Docker compatibility): then Podman's own program is, if installed.
 - `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
   image in use (by any container) and its base, what may just be being made (under 10 minutes
   old). Run `clean` again later. This is no failure (exit 0).

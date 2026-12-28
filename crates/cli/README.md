@@ -599,11 +599,12 @@ apvm container clean --dry-run    # preview what would be removed
 apvm container clean              # remove apvm's images, leftover containers and volumes
 ```
 
-**Engine:** Docker; Podman if Docker is not installed or does not answer. One engine is
+**Engine:** Docker; Podman if Docker is not installed or cannot be used. One engine is
 looked at, the output names it, and the other one if that is installed too. `status` makes
 nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit 1).
-A Podman before 4.0 ignores `CONTAINER_HOST` and `CONTAINER_CONNECTION`: with one of them set it is
-not used, as it would work with another engine than you named.
+Never used: a Podman before 4.0, which lacks options that keep a build apart from your machine; and a
+`docker` that works with another engine, such as Podman's service (`DOCKER_HOST`, Podman Desktop's
+"Docker compatibility"), as Podman takes those options from its own program only.
 For a remote engine both print its address, without the user: `clean` removes there, without asking.
 An engine that hangs is given up (10 s to answer at all). Inside a container no engine is asked.
 

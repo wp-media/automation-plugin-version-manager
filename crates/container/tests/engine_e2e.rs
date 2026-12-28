@@ -8,7 +8,8 @@
 //! - `APVM_E2E_CONTAINER`: `docker` or `podman`; without it nothing runs.
 //! - `APVM_E2E_IMAGE`: an image with a shell, downloaded if it is missing.
 //! - `APVM_E2E_REASON`: for an engine that cannot be used, the expected
-//!   `err.reason` (`notRunning`, `noPermission`); then only that is checked.
+//!   `err.reason` (`notRunning`, `noPermission`, `tooOld`, or `notDocker` with
+//!   `DOCKER_HOST` at `podman system service`); then only that is checked.
 
 use std::time::{Duration, Instant};
 
@@ -112,7 +113,15 @@ async fn the_state_of_the_engine_is_told() {
             let error = found.expect_err("it is not usable");
             println!("{error}");
             assert_eq!(error.reason(), reason);
-            assert_eq!(error.engine().map(Presence::Silent), Some(present));
+            // Starting one that no build would use helps nobody
+            let is_useless = ["notDocker", "tooOld"].contains(&error.reason());
+            let silent = error.engine().map(Presence::Silent);
+            let expected = if is_useless {
+                Some(Presence::Absent)
+            } else {
+                silent
+            };
+            assert_eq!(expected, Some(present));
         }
         Err(_) => {
             let engine = found.expect("a usable engine");
