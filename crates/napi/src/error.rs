@@ -305,6 +305,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `GitHub`, `Git`, `RefNotFound`, `Build`, `Project` → `GenericFailure`
 /// - `BuildTimedOut` → `GenericFailure`; its `err.code` is its own name where
 ///   [`core_error_code`] applies
+/// - `Container` → `GenericFailure`; its `err.code` is `ContainerUnavailable`
+///   or `ContainerFailed` where [`core_error_code`] applies
 /// - `PlatformUnsupported` → `GenericFailure`
 /// - `Io`, `Json`, `Cache`, `Update`, `Uninstall`, `Skill` → `GenericFailure`
 /// - `Storage` → `InvalidArg` for `InvalidInput`/`SourceFileMissing`,
@@ -416,7 +418,9 @@ fn deploy_status(err: &apvm_core::DeployError) -> Status {
 /// approval (`ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`,
 /// `LocalApprovalStale`, `SourceRepoNotTrusted`, `SourceRepoApprovalStale`:
 /// their details are [`core_error_props`]) and for a build stopped at its
-/// time limit (`BuildTimedOut`), else the [`core_error_status`] name.
+/// time limit (`BuildTimedOut`), the core's own code for a build that cannot
+/// run in a container (`ContainerUnavailable`, `ContainerFailed`), else the
+/// [`core_error_status`] name.
 ///
 /// # Arguments
 ///
@@ -441,6 +445,7 @@ pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
         apvm_core::Error::SourceRepoNotTrusted { .. } => SOURCE_REPO_NOT_TRUSTED.to_string(),
         apvm_core::Error::SourceRepoApprovalStale { .. } => SOURCE_REPO_APPROVAL_STALE.to_string(),
         apvm_core::Error::BuildTimedOut { .. } => BUILD_TIMED_OUT.to_string(),
+        apvm_core::Error::Container { error, .. } => pascal_case(error.code()),
         _ => status.as_ref().to_string(),
     }
 }
@@ -522,6 +527,9 @@ pub(crate) fn untrusted_reason_code(reason: &apvm_core::git::UntrustedReason) ->
 ///   now).
 /// - `BuildTimedOut`: `timeoutMs` (the limit it reached), `step` (the name of
 ///   the step that reached it; `null` for the limit of the whole build).
+/// - `ContainerUnavailable`, `ContainerFailed`: `reason` (the core's word for
+///   it), `engine` (`docker` or `podman`; `null` when none was asked). Declared
+///   in [`JsContainerError`](crate::container::JsContainerError).
 ///
 /// # Arguments
 ///
@@ -601,6 +609,13 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
                 ErrorProp::Number(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)),
             ),
             ("step", ErrorProp::text_or_null(step.as_deref())),
+        ],
+        apvm_core::Error::Container { error, .. } => vec![
+            ("reason", ErrorProp::Text(error.reason().to_string())),
+            (
+                "engine",
+                ErrorProp::text_or_null(error.engine().map(|engine| engine.name())),
+            ),
         ],
         _ => Vec::new(),
     }
@@ -1226,10 +1241,6 @@ mod tests {
             apvm_core::Error::Git("clone failed".to_string()),
             apvm_core::Error::RefNotFound("Branch 'x' not found".to_string()),
             apvm_core::Error::Build("step failed".to_string()),
-            apvm_core::Error::Container {
-                error: Box::new(apvm_core::container::Error::InsideContainer),
-                untrusted: false,
-            },
             apvm_core::Error::Project("x".to_string()),
             apvm_core::Error::PlatformUnsupported {
                 project: "imagify".to_string(),
@@ -1280,6 +1291,146 @@ mod tests {
         for err in environment_errors() {
             assert_eq!(core_error_status(&err), Status::GenericFailure, "{err}");
         }
+    }
+
+    /// Every reason there is no container build, with the engine it is about.
+    fn container_errors() -> Vec<(apvm_core::container::Error, Option<&'static str>)> {
+        use apvm_core::container::shown::Shown;
+        use apvm_core::container::{Error, Kind, Php};
+        let detail = || Shown::text("said");
+        let docker = Kind::Docker;
+        vec![
+            (Error::InsideContainer, None),
+            (Error::NoEngine { wanted: None }, None),
+            (
+                Error::NoEngine {
+                    wanted: Some(Kind::Podman),
+                },
+                Some("podman"),
+            ),
+            (
+                Error::NotRunning {
+                    engine: Kind::Podman,
+                    detail: detail(),
+                },
+                Some("podman"),
+            ),
+            (Error::NoPermission { detail: detail() }, Some("docker")),
+            (Error::NotDocker { server: None }, Some("docker")),
+            (Error::TooOld { version: detail() }, Some("podman")),
+            (
+                Error::Image {
+                    engine: docker,
+                    php: Php::V7_4,
+                    detail: detail(),
+                    cause: apvm_core::container::error::ImageCause::Other,
+                },
+                Some("docker"),
+            ),
+            (
+                Error::Start {
+                    engine: docker,
+                    detail: detail(),
+                },
+                Some("docker"),
+            ),
+            (
+                Error::HostMounts {
+                    engine: docker,
+                    paths: vec![detail()],
+                },
+                Some("docker"),
+            ),
+            (
+                Error::DiskFull {
+                    engine: docker,
+                    before: None,
+                },
+                Some("docker"),
+            ),
+            (
+                Error::Died {
+                    engine: docker,
+                    step: detail(),
+                    killed: true,
+                },
+                Some("docker"),
+            ),
+            (
+                Error::PhpUnknown {
+                    plugin: detail(),
+                    needs: (9, 0),
+                },
+                None,
+            ),
+            (
+                Error::BadResult {
+                    engine: docker,
+                    why: detail(),
+                },
+                Some("docker"),
+            ),
+            (Error::NotSupported { plugin: detail() }, None),
+        ]
+    }
+
+    #[test]
+    fn a_container_error_has_a_code_a_reason_and_its_engine() {
+        // The reasons a caller sees are a contract: written out, by code.
+        const UNAVAILABLE: [&str; 6] = [
+            "insideContainer",
+            "noEngine",
+            "notRunning",
+            "noPermission",
+            "notDocker",
+            "tooOld",
+        ];
+        const FAILED: [&str; 8] = [
+            "image",
+            "start",
+            "hostMounts",
+            "diskFull",
+            "died",
+            "phpUnknown",
+            "badResult",
+            "notSupported",
+        ];
+        let declared: Vec<_> = UNAVAILABLE
+            .iter()
+            .chain(&FAILED)
+            .map(|reason| format!("'{reason}'"))
+            .collect();
+        let source = include_str!("container.rs");
+        assert!(
+            source.contains(&format!("ts_type = \"{}\"", declared.join(" | "))),
+            "JsContainerError declares other reasons"
+        );
+
+        let mut seen = Vec::new();
+        for (error, engine) in container_errors() {
+            for untrusted in [false, true] {
+                let err = apvm_core::Error::Container {
+                    error: Box::new(error.clone()),
+                    untrusted,
+                };
+                let reason = error.reason();
+                let code = match UNAVAILABLE.contains(&reason) {
+                    true => "ContainerUnavailable",
+                    false => "ContainerFailed",
+                };
+                assert_eq!(core_error_code(&err), code, "{reason}");
+                assert_eq!(core_error_status(&err), Status::GenericFailure);
+                let engine = ErrorProp::text_or_null(engine);
+                let reason = ErrorProp::Text(reason.to_string());
+                let props = vec![("reason", reason), ("engine", engine)];
+                assert_eq!(core_error_props(&err), props);
+                // Its text is the core's: no option, no advice
+                assert_eq!(core_message(&err), error.to_string());
+            }
+            seen.push(error.reason());
+        }
+        seen.dedup();
+        assert_eq!(seen, [&UNAVAILABLE[..], &FAILED].concat());
     }
 
     /// A sites error of each kind the mapping tells apart: bad input, an

@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P6.1a and P7.1 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P5.4, P6.1a and P7.1 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -136,7 +136,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 
 ### 2.3 Node.js (parity)
 
-- `Apvm.create({ container?: boolean, containerEngine?: 'docker' | 'podman' })`: that instance's defaults (it never reads `config.json`, as today). `container?: boolean` in the options of `build`, `warmCache`, `buildFromPr`, `buildFromBranch`, `buildFromTag`, `buildFromCommit`, `installBuild` (not `downloadRelease*`).
+- `Apvm.create({ container?: boolean, containerEngine?: 'docker' | 'podman' })`: that instance's defaults (it never reads `config.json`, as today). `container?: boolean | null` in the options of `build`, `warmCache`, `installBuild`, and in the last argument of `buildFromPr`, `buildFromBranch`, `buildFromTag`, `buildFromCommit` (not `downloadRelease*`).
 - **Inside a container** the instance default behaves like the CLI's config: it builds there (`output.container` is `null`). Only the option of one call is refused (E1).
 - `output.container: { php: string | null, engine: string | null } | null`. `BuildPhase.PrepareContainer`. Event `container_image` with `image: { download, peak, kept }` in bytes. `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun })`.
 - `err.code`: `ContainerUnavailable` (E1–E4, E14, E15), `ContainerFailed` (the rest), with `err.reason` and `err.engine`. `AbortSignal`, `process.exit()` and a worker's end stop the container (F13).
@@ -508,7 +508,7 @@ Order, at most three workers:
 ### P3.3 — Running a build in it · done · ∥ P2.4
 - `core/src/build/container.rs` (`InContainer::run`). Order: PHP → sources packed → engine → cost, image → old images removed → container → sources in → steps → zips out → container ends → zips checked. What fails before the engine asks none. When the image is gone at the start (`No such image`, `image not known`: another apvm's `container clean`), image, with its cost, and start are done once more, once only.
 - A builder without a container build is E12 here too; E1 is not asked here.
-- For P5.1: `BuildEvent::ContainerImage(Cost)` comes before the first download, then a step `Making the container image`. napi drops the event until P5.4.
+- For P5.1: `BuildEvent::ContainerImage(Cost)` comes before the first download, then a step `Making the container image`.
 - **Time limits:** packing, making the image, copying in, copying out and checking are steps of their own for the step limit; everything counts for the build limit, also the removal of old images (a minute at most, before the container starts) and the container's end (10 s at most, before the build is told as done).
 - A machine known only by its address is named: `(docker at tcp://…, PHP 7.4)`. Not for `unix:`, `npipe:`, `fd:`.
 - Real engine: `core/src/build/container/real_tests.rs` builds both plugins, with `APVM_E2E_SYSTEM=1` also on the system, and prints what differs; for P6.1 too. In the lab with PHP 8.4 on both sides (Docker rootless, Podman): all 1 983 files of WP Rocket equal; Imagify's 887 equal but for the autoloader's class name in three of them (F2, F4). Times with the image there / on the system: Imagify 40 to 86 s / 38 to 44 s; WP Rocket with the image made first 30 to 35 s / 5 to 15 s. With PHP 7.4 both ask for 7.4 (`platform_check.php`), also with the filter and image that came with P2.3's audit: WP Rocket 25 to 32 s, Imagify 116 s on a busy machine. One of three Imagify builds failed there with `No space left on device` from the step while the disk had 17 GB free: the lab's own limit (F61), nothing of apvm's.
@@ -540,10 +540,12 @@ Order, at most three workers:
 - T3, T4, T14, T15, §3.10. T14's error text is in `core/src/build/plugins/imagify.rs` (documentation there and in the READMEs too). `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/{advice,approval}.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.
 - Tests: the function as a table: Windows or not (a parameter, so that every system tests it) × untrusted × PHP (newer, older, equal) × container's PHP (the system's, another, none) × presence (3) × each reason for no advice × already told; one probe per command over question, retry and build; hanging engine: question after at most 1 s, with the "does not answer" text; `--trust-fork`, none when served from the cache; `--no-container` typed: PHP warning without advice, no engine call; `-y` of `wp install` changes nothing; JSON samples; napi: no event, no engine call.
 
-### P5.4 — Node.js: builds · M · medium · Depends: P4.2 · ∥ P5.1, P7.1
-- `napi/src/{config.rs,apvm.rs,types.rs,progress.rs,error.rs,sites_install_build.rs}`, `napi/README.md`, `__tests__/container.test.ts` (fake engine; never commit generated files). §2.3 without `containerStatus` and `cleanContainers`. README and type comments: what it protects, and when to use it (untrusted code; a system PHP that is not the plugin's lowest).
-- `downloadRelease*` does not pass the instance's default on. Core ignores a container for a release anyway (P4.1); `installBuild` calls `check_possible`, not a check of its own.
-- Tests: each method takes the option; instance default and override by `container: false`; inside a container (facts injected): default builds there, the call's option is E1; error codes and `reason`; cached build without an engine; the `container_image` event; abort closes the container (fake engine records the end of stdin); types.
+### P5.4 — Node.js: builds · done · ∥ P5.1, P7.1
+- `napi/src/container.rs`: `ContainerDefaults::{of, request}` (the instance's defaults, `Placement::choose`), the types `BuildFromOptions`, `JsContainerOrigin`, `JsImageCost`, `JsContainerError`. The last only declares the reasons for TypeScript: a new one in `apvm_container::Error` is added there, in the README and in `container.test.ts` (`is typed`).
+- `buildFromPr()` and its siblings have positional arguments, so `container` is in a new last one: `options?: { container? }`.
+- `downloadRelease*` asks for the system; `installBuild` relies on `check_possible`.
+- `installBuild`'s run log says nothing of a container until P5.2 changes `BuildPackageRequest::log_line`.
+- **Tests:** `__tests__/container.test.ts`; its stage, `container-lab.ts`, has the fake engine's answers of `core/src/build/container/tests.rs` once more, as JavaScript cannot use them. `backwpup` shows on every system, without an engine, what a call asks for: P7.2 needs another plugin or way there. **Never give a test `createWithTokenResolution()` without a token:** it takes the user's `gh` login, and `backwpup` is then cloned and built. Inside a container: Rust tests with the fact injected.
 
 ### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · XS · easy · Depends: P2.4, P5.4 · ∥ P5.2, P5.3
 - `napi/src/{apvm.rs,types.rs}`, `napi/README.md`, `__tests__/container.test.ts`: `upkeep.rs` as P2.4's JSON has it, in camel case. Tests: images, no engine, dry run.

@@ -38,7 +38,13 @@ pub const CLEAN_KEYS: &[&str] = &["olderThan", "project", "dryRun", "target"];
 /// Keys `gc()` and `verify()` accept.
 pub const CHECKSUM_KEYS: &[&str] = &["checksum"];
 /// Keys of an `ApvmConfig` (`open()` reads only `cacheDir`).
-pub const CONFIG_KEYS: &[&str] = &["cacheDir", "cacheEnabled", "githubToken"];
+pub const CONFIG_KEYS: &[&str] = &[
+    "cacheDir",
+    "cacheEnabled",
+    "githubToken",
+    "container",
+    "containerEngine",
+];
 
 /// One option as read from JS.
 #[derive(Debug, Clone, PartialEq, Eq)]
