@@ -1,0 +1,6 @@
+{
+	"name": "apvm-e2e/hostile",
+	"scripts": {
+		"post-autoload-dump": "sh try.sh composer"
+	}
+}

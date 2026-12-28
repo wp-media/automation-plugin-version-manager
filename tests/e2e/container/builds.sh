@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+#
+# builds.sh — real builds of real plugins with the apvm program and a real engine, on a CI
+# runner (jobs `container-builds` of .github/workflows/ci.yml, `disk` and `macos` of
+# container-pins.yml). It changes the machine as ci.sh does, so it wants a throwaway one:
+# elsewhere than in GitHub Actions APVM_E2E_THROWAWAY=1.
+#
+# Usage: APVM_E2E_CONTAINER=docker|podman builds.sh COMMAND, in this order
+#   plugins    WP Rocket and Imagify at a fixed commit, from GitHub, with PHP 7.4. The
+#              first one makes the image, the others use it.
+#   compare    WP Rocket with the PHP of this machine, here and in a container: every file
+#              must be the same. Needs PHP; Composer is the image's version.
+#   hostile    A plugin whose npm and Composer scripts mean harm (folder hostile/).
+#   killed     apvm killed (kill -9) in the middle of a build: nothing is left.
+#   disk N     N builds of Imagify in a row: none may fail for space, and the engine
+#              keeps no more than before them.
+#   clean      `apvm container clean`: the engine keeps what it did before the first build.
+#
+# Environment: APVM (target/debug/apvm), RUNNER_TEMP (all is kept below it).
+set -euo pipefail
+
+# shellcheck source=tests/e2e/container/lib.sh
+. "$(dirname -- "$0")/lib.sh"
+
+APVM="${APVM:-$ROOT/target/debug/apvm}"
+WORK="$STATE/builds"
+
+# Commits of 2026-12, so that a build that fails is a fault of apvm's or of the internet's
+WP_ROCKET=540f24715bb89c345fbfa3d88f1d21491b014ef3
+IMAGIFY=94dd960feebdd2fa3fe35c44c6e9916ff333e2b6
+
+# By how much the engine's data may differ, in bytes: its own databases grow and shrink
+SLACK=10000000
+
+# usage — prints this file's header comment.
+usage() {
+	awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+}
+
+# apvm ARGUMENTS… — runs apvm with files of its own and without a token.
+apvm() {
+	env -u GITHUB_TOKEN -u GH_TOKEN APVM_CACHE_DIR="$WORK/cache" \
+		APVM_INVENTORY="$WORK/inventory.json" APVM_LICENSES="$WORK/licenses.json" \
+		"$APVM" "$@"
+}
+
+# build PLUGIN REF OPTIONS… — builds, and prints the path of the zip. What apvm says goes
+# to stderr, its JSON to $WORK/build.json.
+build() {
+	local out="$WORK/out" started=$SECONDS
+	rm -rf "$out"
+	apvm build "$1" "$2" "$out" --json "${@:3}" >"$WORK/build.json" || {
+		cat "$WORK/build.json" >&2
+		tell_disk >&2
+		fail "Build failed" "$*"
+	}
+	echo "$*: $((SECONDS - started)) s" >&2
+	# jq on Windows ends lines as Windows does
+	jq -er '.artifacts[0].path' "$WORK/build.json" | tr -d '\r'
+}
+
+# in_container — whether the last build ran in a container of the engine.
+in_container() {
+	jq -e --arg engine "$ENGINE" '.container.engine == $engine' "$WORK/build.json" >/dev/null ||
+		fail "Not in a container" "$(jq -c .container "$WORK/build.json")"
+}
+
+# unpack ZIP FOLDER — unpacks into a new folder.
+unpack() {
+	rm -rf "$2"
+	mkdir -p "$2"
+	unzip -q "$1" -d "$2"
+}
+
+# cloned REPOSITORY COMMIT FOLDER — a clone of a public repository of wp-media at a commit.
+cloned() {
+	[ ! -d "$3" ] || return 0
+	git init -q "$3"
+	git -C "$3" remote add origin "https://github.com/wp-media/$1.git"
+	git -C "$3" fetch -q --depth 1 origin "$2"
+	git -C "$3" checkout -q -b e2e FETCH_HEAD
+}
+
+# commit FOLDER TEXT — commits all changes, with an author of its own.
+commit() {
+	git -C "$1" add -A
+	git -C "$1" -c user.name=e2e -c user.email=e2e@example.test -c commit.gpgsign=false \
+		commit -qm "$2"
+}
+
+# tell_disk — prints what is free, in bytes and in files, and what the engine keeps.
+tell_disk() {
+	df -h "$WORK"
+	df -i "$WORK"
+	! is_linux || echo "$ENGINE keeps $(mb "$(kept)")"
+}
+
+# is_empty — whether the engine has no container of a build and no volume.
+is_empty() {
+	[ -z "$("$ENGINE" ps -aq --filter label=dev.apvm.container)$("$ENGINE" volume ls -q)" ]
+}
+
+# nothing_is_left AFTER — fails unless is_empty within 30 s.
+nothing_is_left() {
+	within 30 is_empty || {
+		"$ENGINE" ps -a
+		"$ENGINE" volume ls
+		fail "Something is left" "after $1"
+	}
+	echo "nothing is left after $1"
+}
+
+# same_size NAME WANTED — fails if what the engine keeps is not WANTED bytes, more or less.
+# It may take some seconds to let go of all.
+same_size() {
+	local now try
+	for try in 1 2 3 4 5 6; do
+		now=$(kept)
+		[ $((now - $2)) -gt $SLACK ] || break
+		[ "$try" = 6 ] || sleep 5
+	done
+	echo "$1: $ENGINE keeps $(mb "$now"), before $(mb "$2")"
+	if [ $((now - $2)) -gt $SLACK ] || [ $(($2 - now)) -gt $SLACK ]; then
+		"$ENGINE" system df -v
+		fail "The engine's data changed" "$1: $(mb "$now") instead of $(mb "$2")"
+	fi
+}
+
+# plugins — see the usage.
+plugins() {
+	local zip
+	rm -rf "$WORK"
+	mkdir -p "$WORK"
+	apvm config set container-engine "$ENGINE"
+	apvm container clean
+	! is_linux || kept >"$WORK/before"
+	zip=$(build wp-rocket "commit:$WP_ROCKET" --container)
+	in_container
+	unpack "$zip" "$WORK/wp-rocket"
+	# Composer's own check of the PHP on a site: nothing in the zip needs a newer one
+	grep -F 70400 "$WORK/wp-rocket/wp-rocket/vendor/composer/platform_check.php"
+	zip=$(build imagify "commit:$IMAGIFY" --container)
+	in_container
+	unpack "$zip" "$WORK/imagify"
+	grep -F 'Plugin Name: Imagify' "$WORK/imagify/imagify/imagify.php"
+	nothing_is_left "two builds"
+}
+
+# image_composer — makes the image's Composer the `composer` of this shell: another version
+# writes other files.
+image_composer() {
+	local url sha256 base="$SOURCES/image/recipe/base.sh"
+	url=$(grep -oE 'https://getcomposer.org/download/[0-9.]+/composer.phar' "$base")
+	sha256=$(grep -oE '[0-9a-f]{64}  /usr/local/bin/composer' "$base")
+	mkdir -p "$WORK/bin"
+	fetch "$url" "${sha256%% *}" "$WORK/bin/composer"
+	chmod +x "$WORK/bin/composer"
+	export PATH="$WORK/bin:$PATH"
+}
+
+# compare — see the usage. WP Rocket has no lock file: a library that is released between
+# the two builds makes a difference that is nobody's fault.
+compare() {
+	local php zip clone="$WORK/clone-rocket"
+	php=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
+	image_composer
+	cloned wp-rocket "$WP_ROCKET" "$clone"
+	sed "s/^\( \* Requires PHP:\).*/\1 $php/" "$clone/wp-rocket.php" >"$WORK/main.php"
+	cp "$WORK/main.php" "$clone/wp-rocket.php"
+	grep -F "Requires PHP: $php" "$clone/wp-rocket.php"
+	commit "$clone" "test: need PHP $php"
+	zip=$(build wp-rocket HEAD --repo "$clone" --container)
+	in_container
+	[ "$(jq -r .container.php "$WORK/build.json")" = "$php" ] || fail "Another PHP" "not $php"
+	unpack "$zip" "$WORK/in-container"
+	zip=$(build wp-rocket HEAD --repo "$clone" --no-container)
+	unpack "$zip" "$WORK/on-system"
+	diff -r "$WORK/on-system" "$WORK/in-container" >"$WORK/diff" || {
+		head -c 20000 "$WORK/diff"
+		fail "Two results" "WP Rocket in a container is not what this machine builds"
+	}
+	echo "PHP $php: the same $(find "$WORK/on-system" -type f | wc -l) files"
+}
+
+# hostile_repo MODE CANARY — a repository of the plugin in hostile/ in the given mode.
+hostile_repo() {
+	rm -rf "$WORK/hostile"
+	cp -R "$ROOT/tests/e2e/container/hostile" "$WORK/hostile"
+	echo "$1" >"$WORK/hostile/mode"
+	echo "$2" >"$WORK/hostile/target"
+	git init -q "$WORK/hostile"
+	commit "$WORK/hostile" "test: $1"
+}
+
+# refused REASON — builds the hostile plugin, which must fail with REASON in what apvm
+# says, deliver nothing, and send no control character to the terminal.
+refused() {
+	local out="$WORK/out" said="$WORK/said"
+	rm -rf "$out"
+	! apvm build imagify HEAD "$out" --repo "$WORK/hostile" --container "${@:2}" >"$said" 2>&1 ||
+		fail "It was built" "$(cat "$WORK/hostile/mode")"
+	tail -c 3000 "$said" | cat -v
+	grep -qF -- "$1" "$said" || fail "Another error" "without '$1'"
+	[ -z "$(ls -A "$out" 2>/dev/null)" ] || fail "It was delivered" "$(ls -A "$out")"
+	! LC_ALL=C grep -q "$(printf '[\001-\010\013-\037]')" "$said" || fail "Control characters" "see above"
+	# What a step prints is kept to 4 MiB for each stream
+	[ "$(wc -c <"$said")" -lt 10000000 ] || fail "Too much output" "$(wc -c <"$said") bytes"
+}
+
+# hostile — see the usage.
+hostile() {
+	local canary secret zip script mode results="$WORK/hostile-zip/imagify/results"
+	secret="canary$(openssl rand -hex 16)"
+	canary="$HOME/apvm-e2e-canary"
+	echo "$secret" >"$canary"
+
+	hostile_repo probe "$canary"
+	refused "--trust-fork"
+	# Seen by apvm itself; its scripts must see neither
+	export APVM_E2E_CANARY="$secret" GH_ENTERPRISE_TOKEN="$secret"
+	zip=$(build imagify HEAD --repo "$WORK/hostile" --container --trust-fork)
+	in_container
+	unpack "$zip" "$WORK/hostile-zip"
+	for script in npm composer build; do
+		grep -F "ran as $script" "$results" || fail "It did not try" "no results of $script"
+	done
+	! grep -F "it could" "$results" || fail "A script got out" "see above"
+	! grep -rF "$secret" "$WORK/hostile-zip" || fail "A script got a secret" "see above"
+
+	for mode in "link there is no file" "slip holds a symbolic link" "loud u{1b}]52;c;"; do
+		hostile_repo "${mode%% *}" "$canary"
+		refused "${mode#* }" --trust-fork
+	done
+	unset APVM_E2E_CANARY GH_ENTERPRISE_TOKEN
+	rm -f "$canary"
+	nothing_is_left "hostile builds"
+}
+
+# is_building — whether a container of a build runs the plugin's own script.
+is_building() {
+	[ -n "$("$ENGINE" ps -q --filter label=dev.apvm.container)" ] &&
+		grep -q "Building Imagify" "$WORK/killed"
+}
+
+# killed — see the usage.
+killed() {
+	local apvm
+	cloned imagify-plugin "$IMAGIFY" "$WORK/clone-imagify"
+	# Not the function: that would be a shell, and apvm its child
+	APVM_CACHE_DIR="$WORK/cache" APVM_INVENTORY="$WORK/inventory.json" \
+		APVM_LICENSES="$WORK/licenses.json" "$APVM" build imagify HEAD "$WORK/out-killed" \
+		--repo "$WORK/clone-imagify" --container --verbose >"$WORK/killed" 2>&1 &
+	apvm=$!
+	within 120 is_building || {
+		cat "$WORK/killed"
+		fail "No build to kill" "it did not get that far"
+	}
+	sleep 3
+	kill -9 "$apvm" || fail "Nothing was killed" "the build ended before"
+	wait "$apvm" 2>/dev/null || true
+	nothing_is_left "a killed apvm"
+	[ ! -e "$WORK/out-killed" ] || [ -z "$(ls -A "$WORK/out-killed")" ] ||
+		fail "It was delivered" "$(ls -A "$WORK/out-killed")"
+}
+
+# watch_disk FILE — writes the least free bytes of the disk to FILE, until it is stopped.
+watch_disk() {
+	local free least
+	least=$(($(stat -f -c '%a * %S' "$WORK")))
+	while :; do
+		free=$(($(stat -f -c '%a * %S' "$WORK")))
+		[ "$free" -ge "$least" ] || least=$free
+		echo "$least" >"$1.new"
+		mv "$1.new" "$1"
+		sleep 0.2
+	done
+}
+
+# disk N — see the usage. A cause seen in the lab was its own quota, on btrfs (F61); this
+# is for the file system of the runner, ext4.
+disk() {
+	local n before start watcher
+	df -T "$WORK"
+	cloned imagify-plugin "$IMAGIFY" "$WORK/clone-imagify"
+	before=$(kept)
+	for n in $(seq "$1"); do
+		start=$(($(stat -f -c '%a * %S' "$WORK")))
+		watch_disk "$WORK/least" &
+		watcher=$!
+		build imagify HEAD --repo "$WORK/clone-imagify" --container >/dev/null || {
+			kill "$watcher"
+			fail "Build $n of $1 failed" "see above; least free: $(mb "$(cat "$WORK/least")")"
+		}
+		kill "$watcher"
+		wait "$watcher" 2>/dev/null || true
+		echo "build $n of $1: took up to $(mb $((start - $(cat "$WORK/least")))), $ENGINE keeps $(mb "$(kept)")"
+	done
+	nothing_is_left "$1 builds"
+	same_size "after $1 builds" "$before"
+}
+
+# clean — see the usage.
+clean() {
+	apvm container
+	apvm container clean
+	same_size "after clean" "$(cat "$WORK/before")"
+}
+
+only_throwaway
+use_session
+case "${1:-}" in
+plugins | compare | hostile | killed | clean) "$1" ;;
+disk) disk "${2:?is the number of builds}" ;;
+*)
+	usage
+	exit 2
+	;;
+esac

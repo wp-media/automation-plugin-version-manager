@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # ci.sh — run apvm-container's tests with a real engine on a CI runner (job `container` of
-# .github/workflows/ci.yml). It changes
+# .github/workflows/ci.yml; `container-builds` uses `prepare` and `logs` too). It changes
 # the machine for good: Docker's and Podman's settings, all of apvm's images, a mirror that
 # goes on running. Nothing puts that back. So never run it on a development machine:
 # elsewhere than in GitHub Actions it wants APVM_E2E_THROWAWAY=1.
@@ -11,6 +11,8 @@
 #                 mirror of Docker Hub on this machine that has the images already: Alpine
 #                 and these versions of PHP, such as 7.4.
 #   test NAME     Run crates/container/tests/NAME.rs.
+#   core          Run apvm-core's tests with a real engine: real_tests.rs and
+#                 tests/private_libraries.rs of crates/core/src/build/container.
 #   check         Fail if a test of that folder is not run by the workflow.
 #   logs          Print what helps after a failure.
 #
@@ -206,6 +208,12 @@ run_test() {
 	run_tests -p apvm-container --test "$1"
 }
 
+# run_core — see `core` in the usage.
+run_core() {
+	run_tests -p apvm-core --lib -- container::real_tests:: \
+		composer_finds_them_in_a_real_container
+}
+
 # check — see the usage.
 check() {
 	local file name
@@ -246,6 +254,10 @@ prepare)
 test)
 	only_throwaway
 	run_test "${2:?is the name of a test}"
+	;;
+core)
+	only_throwaway
+	run_core
 	;;
 logs)
 	only_throwaway

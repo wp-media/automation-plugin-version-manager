@@ -68,6 +68,20 @@ set_docker() {
 	sudo systemctl restart docker
 }
 
+# kept — prints how many bytes the engine keeps on the disk, with all its images,
+# containers and volumes.
+kept() {
+	local folders="/var/lib/docker /var/lib/containerd"
+	[ "$ENGINE" = docker ] || folders="$HOME/.local/share/containers"
+	# shellcheck disable=SC2086 # two folders. One that vanishes meanwhile is no error
+	{ sudo du -scxB1 $folders 2>/dev/null || true; } | awk 'END { print $1 }'
+}
+
+# mb BYTES — prints them as MB (10⁶).
+mb() {
+	echo "$(($1 / 1000000)) MB"
+}
+
 # run_tests SELECTION… [-- NAME…] — runs tests with `cargo test SELECTION`, one after the
 # other: they look at all that the engine has. All those of the selection or, of these,
 # those with a NAME in theirs. A test that did not run is a failure: `cargo test` is

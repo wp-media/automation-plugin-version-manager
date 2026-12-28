@@ -1,0 +1,204 @@
+name: Container pins
+
+# What is too slow for every push, about builds in a container (docs/plans/
+# container-builds.md, P6.1b), and what changes without one: whether the pinned downloads
+# are still there, what an image costs against what apvm tells, many builds in a row, and
+# macOS. Weekly, and by hand before a release. Two issues are kept in step with it: one
+# for a failure, one for newer pins. Never pins anything anew.
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Every PHP on both architectures; download, peak and lasting use against
+  # crates/container/src/image/cost.rs.
+  measure:
+    name: Measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      APVM_E2E_CONTAINER: docker
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Make every image
+        run: tests/e2e/container/pins.sh measure
+      - name: Engine logs
+        if: failure()
+        run: tests/e2e/container/ci.sh logs
+
+  # Imagify, whose build makes the most files, again and again on the runner's ext4: F61.
+  disk:
+    name: Many builds (${{ matrix.engine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      APVM_E2E_CONTAINER: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build -p apvm --locked
+      - name: Prepare the engine
+        run: tests/e2e/container/ci.sh prepare 7.4
+      - name: Build WP Rocket and Imagify
+        run: tests/e2e/container/builds.sh plugins
+      - name: Builds in a row
+        run: tests/e2e/container/builds.sh disk 12
+      - name: Clean up
+        run: tests/e2e/container/builds.sh clean
+      - name: Engine logs
+        if: failure()
+        run: tests/e2e/container/ci.sh logs
+
+  # On Intel: GitHub's arm64 Macs cannot run a virtual machine of their own.
+  macos:
+    name: macOS (${{ matrix.machine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: colima
+            engine: docker
+          - machine: podman-machine
+            engine: podman
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    env:
+      APVM_E2E_CONTAINER: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build apvm and the container tests
+        run: |
+          cargo build -p apvm --locked
+          cargo test -p apvm-container --test run_e2e --locked --no-run
+      - name: Start the engine
+        run: tests/e2e/container/macos.sh start
+      - name: Build WP Rocket and Imagify
+        run: tests/e2e/container/builds.sh plugins
+      - name: Build a hostile repository
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/builds.sh hostile
+      - name: Kill apvm in the middle of a build
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/builds.sh killed
+      - name: Container E2E
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/macos.sh test
+      - name: Engine logs
+        if: failure()
+        run: tests/e2e/container/macos.sh logs
+
+  # A try: whether GitHub's Windows runs a Linux machine (WSL2) for Podman.
+  windows:
+    name: Windows (WSL2, Podman)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      APVM_E2E_CONTAINER: podman
+      PODMAN: 5.8.11
+      PODMAN_SHA256: a88a71df9a02fd1502cac4a251e08a248f8e7a8797b0a0e309e790589aa83422
+      PODMAN_MACHINE: quay.io/podman/machine-os@sha256:2a3824f94f588b6724c3ef5320aca7dcac41876cfee80fc16c9c9621868fcf02
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: What this machine is
+        run: |
+          systeminfo | head -40
+          wsl --version || true
+          wsl --status || true
+          wsl --list --verbose || true
+        env:
+          WSL_UTF8: 1
+      - run: cargo build -p apvm --locked
+      - name: Install Podman
+        run: |
+          folder=$(cygpath -u "$RUNNER_TEMP")/podman
+          mkdir -p "$folder"
+          curl -fsSL --retry 3 --max-time 600 -o "$folder/podman.zip" "https://github.com/containers/podman/releases/download/v$PODMAN/podman-remote-release-windows_amd64.zip"
+          echo "$PODMAN_SHA256  $folder/podman.zip" | sha256sum -c -
+          unzip -q "$folder/podman.zip" -d "$folder"
+          program=$(find "$folder" -name podman.exe | head -1)
+          ls -la "$(dirname "$program")"
+          cygpath -w "$(dirname "$program")" >>"$GITHUB_PATH"
+      - name: Start its machine
+        timeout-minutes: 15
+        run: |
+          podman machine init --image "docker://$PODMAN_MACHINE" --log-level debug
+          podman machine start --log-level debug
+          podman info
+      - name: Build WP Rocket and Imagify
+        timeout-minutes: 20
+        run: tests/e2e/container/builds.sh plugins
+      - name: Build a hostile repository
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: tests/e2e/container/builds.sh hostile
+      - name: Logs
+        if: failure()
+        run: |
+          podman machine list || true
+          podman machine inspect || true
+          podman ps -a || true
+          wsl --list --verbose || true
+          wsl dmesg | tail -50 || true
+          df -h || true
+        env:
+          WSL_UTF8: 1
+
+  # The only job that may write anything, and only issues. It runs nothing of the others.
+  tell:
+    name: Tell
+    needs: [measure, disk, macos]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    env:
+      APVM_E2E_CONTAINER: docker
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: The jobs that failed
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | .key' <<<"$NEEDS")
+          # shellcheck disable=SC2086 # names of jobs
+          tests/e2e/container/pins.sh tell-failed $failed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      - name: Newer pins
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/pins.sh tell-newer
