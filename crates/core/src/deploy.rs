@@ -46,7 +46,10 @@ use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
 use crate::commands::licensed::refuse_install_in_cache;
-use crate::commands::{BuildLimits, BuildOutput, BuildRequest, ForkApproval, LocalSource};
+use crate::commands::{
+    BuildLimits, BuildOutput, BuildRequest, ContainerRequest, ForkApproval, LocalSource,
+    container_possible,
+};
 use crate::error::{Error, Result, limit_text};
 use crate::git::GitHubRepo;
 use crate::license::License;
@@ -509,6 +512,10 @@ pub struct BuildPackageRequest {
     /// (as [`BuildRequest::check_php`]). Not in [`Self::log_line`]: it changes
     /// nothing that is built. Default `false`.
     pub check_php: bool,
+    /// Build in a container (as [`BuildRequest::container`]). Default `None`.
+    /// A front end that runs the steps itself calls [`container_possible`]
+    /// before it contacts any site.
+    pub container: Option<ContainerRequest>,
 }
 
 impl BuildPackageRequest {
@@ -533,6 +540,7 @@ impl BuildPackageRequest {
             limits: BuildLimits::default(),
             license: None,
             check_php: false,
+            container: None,
         }
     }
 
@@ -604,6 +612,14 @@ impl BuildPackageRequest {
     #[must_use]
     pub fn check_php(mut self, check_php: bool) -> Self {
         self.check_php = check_php;
+        self
+    }
+
+    /// Build in a container (`None`, the default: on this system). See
+    /// [`container`](Self::container).
+    #[must_use]
+    pub fn container(mut self, container: Option<ContainerRequest>) -> Self {
+        self.container = container;
         self
     }
 
@@ -1319,7 +1335,7 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 /// The build request of `request` into `dir`: the variants only for a
 /// project with several (a builder with fewer ignores them); the
 /// approval, the local source, the other repository, the time limits, the
-/// license and the question for the PHP passed on as given.
+/// license, the question for the PHP and the container passed on as given.
 ///
 /// # Arguments
 ///
@@ -1337,6 +1353,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .limits(request.limits)
         .license(request.license.clone())
         .check_php(request.check_php)
+        .container(request.container.clone())
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4
@@ -1685,8 +1702,9 @@ impl Apvm {
     ///
     /// [`Error::Config`] for a time limit of zero
     /// ([`BuildPackageRequest::limits`]),
-    /// [`BuildPackageRequest::check_license`]'s and the variant rules, all
-    /// before any site is contacted; the planner's refusal; the build's errors; `bind`'s refusal;
+    /// [`BuildPackageRequest::check_license`]'s, [`container_possible`]'s for
+    /// a build in a container and the variant rules, all before any site is
+    /// contacted; the planner's refusal; the build's errors; `bind`'s refusal;
     /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
     ///
     /// # Panics
@@ -1699,10 +1717,13 @@ impl Apvm {
         build_reporter: &dyn ProgressReporter,
         site_reporter: &dyn SiteReporter,
     ) -> Result<InstallBuildOutcome> {
-        // The build checks both too, but only after every site was planned.
+        // The build checks all of it too, but only after every site was planned.
         let build = &request.build;
         build.limits.check()?;
         build.check_license(&self.registry, self.cache_dir())?;
+        if build.container.is_some() {
+            container_possible(self.registry.get(&build.project)?)?;
+        }
         let hints = self.plugin_hints()?;
         let selection = self.selection(&build.project, &build.variants, &hints)?;
         let packager = ApvmPackager {

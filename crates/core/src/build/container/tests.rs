@@ -194,7 +194,7 @@ impl Builder for Scripted {
 }
 
 /// A zip with these files.
-fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, content) in files {
         zip.start_file(*name, SimpleFileOptions::default()).unwrap();
@@ -204,13 +204,34 @@ fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// The main file of a plugin, with a line among its headers.
-fn main_file(header: &str) -> String {
+pub(crate) fn main_file(header: &str) -> String {
     format!("<?php\n/*\nPlugin Name: P\n{header}\n*/\n")
 }
 
 /// The zip a build of the plugin makes.
 fn good_zip() -> Vec<u8> {
     zip_of(&[("p/p.php", &main_file("Version: 1.2"))])
+}
+
+/// A Docker that has all images and runs steps here, and its folder: there
+/// `work` stands for `/work`, and without `complete` it has no image.
+pub(crate) fn working_docker(tools: &StandIns) -> (FakeEngine, PathBuf) {
+    let docker = FakeEngine::install(tools.dir(), "docker");
+    let state = tools.dir().join("docker.d");
+    std::fs::write(state.join("complete"), "").unwrap();
+    docker.answer("image-ls", IMAGES);
+    docker.answer("exec", EXEC);
+    docker.answer(
+        "run",
+        r#"case "$*" in *keeper*) hold ready ;; *) hold up ;; esac"#,
+    );
+    docker.answer("pull", ":");
+    docker.answer(
+        "commit",
+        r#"for n; do :; done; echo "$n" >>"$state/images""#,
+    );
+    docker.answer("image-inspect", "exit 1");
+    (docker, state)
 }
 
 /// A checkout, an engine, and what a build reports.
@@ -230,21 +251,7 @@ struct Setup {
 impl Setup {
     /// A healthy one.
     fn new(tools: &StandIns) -> Self {
-        let docker = FakeEngine::install(tools.dir(), "docker");
-        let state = tools.dir().join("docker.d");
-        std::fs::write(state.join("complete"), "").unwrap();
-        docker.answer("image-ls", IMAGES);
-        docker.answer("exec", EXEC);
-        docker.answer(
-            "run",
-            r#"case "$*" in *keeper*) hold ready ;; *) hold up ;; esac"#,
-        );
-        docker.answer("pull", ":");
-        docker.answer(
-            "commit",
-            r#"for n; do :; done; echo "$n" >>"$state/images""#,
-        );
-        docker.answer("image-inspect", "exit 1");
+        let (docker, state) = working_docker(tools);
         let workspace = BuildWorkspace::with_repo_name("t", "/src", "repo", None).unwrap();
         std::fs::create_dir(workspace.repo_path()).unwrap();
         let setup = Self {

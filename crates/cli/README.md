@@ -1003,7 +1003,7 @@ the `Source` line ends `; license <name>)`, the run log's `build:` line has
 not used for installs: …` (`--json`: in `warnings`), which `--no-license` silences;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
-max 64) is `invalid_input` before any site;
+max 64; or with `+apvm-` in it, which is reserved) is `invalid_input` before any site;
 a temp dir left by Ctrl-C (`apvm-deploy-*`, readable only by you; with
 `--license` its zip holds the key) is removed by a later build once a day old,
 on Windows only by you; during an upload or install the zip can stay on the

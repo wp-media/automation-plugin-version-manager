@@ -38,6 +38,7 @@ use super::progress::{BuildEvent, BuildPhase, BuildStep};
 use super::result::ProducedArtifact;
 use super::runner::{BuildRunner, capture, command_failed};
 use super::sources::pack;
+use crate::commands::container::ContainerOrigin;
 use crate::commands::deadline::{step, within};
 use crate::commands::trust::CREDENTIAL_ENV_VARS;
 use crate::error::{Error, Result};
@@ -76,7 +77,8 @@ impl InContainer<'_> {
     ///
     /// # Returns
     ///
-    /// The zips, checked, in a folder of their own in the build's workspace.
+    /// The zips, checked, in a folder of their own in the build's workspace, and
+    /// what they were built with.
     ///
     /// # Errors
     ///
@@ -85,7 +87,7 @@ impl InContainer<'_> {
     /// - [`Error::Build`] when a command fails, with its messages
     /// - [`Error::BuildTimedOut`] when a step reaches its limit
     /// - what packing the sources can end with ([`pack`])
-    pub(crate) async fn run(&self) -> Result<Vec<ProducedArtifact>> {
+    pub(crate) async fn run(&self) -> Result<(Vec<ProducedArtifact>, ContainerOrigin)> {
         self.builder.validate_variants(self.variants)?;
         let context = context_in_container(self.runner.context.repo_dir());
         let expected = self.expected(&context)?;
@@ -110,7 +112,11 @@ impl InContainer<'_> {
         self.limited(step::CHECK_ZIPS, check).await?;
         self.end_phase(BuildPhase::CollectArtifacts);
         self.runner.succeeded(&zips);
-        Ok(zips)
+        let origin = ContainerOrigin {
+            php: Some(php),
+            engine: Some(engine.kind()),
+        };
+        Ok((zips, origin))
     }
 
     /// The zips the plugin's container build is to leave.
@@ -126,8 +132,7 @@ impl InContainer<'_> {
     fn expected(&self, context: &BuildContext) -> Result<Vec<ContainerArtifact>> {
         let builder = self.builder;
         let zips = builder.container_artifacts(context, self.version, self.variants);
-        let is_possible = builder.supports_container() && builder.build_subdirectory().is_none();
-        if is_possible && !zips.is_empty() {
+        if has_container_build(builder) && !zips.is_empty() {
             return Ok(zips);
         }
         Err(self.refused(Failure::NotSupported {
@@ -359,6 +364,16 @@ impl InContainer<'_> {
     }
 }
 
+/// Whether a plugin has a container build that can work here: one that wants a
+/// subdirectory cannot.
+///
+/// # Arguments
+///
+/// * `builder` - The plugin's builder
+pub(crate) fn has_container_build(builder: &dyn Builder) -> bool {
+    builder.supports_container() && builder.build_subdirectory().is_none()
+}
+
 /// The paths of a checkout in the container: `/work/<its name>`, and `/work`
 /// around it. Never a path of this machine.
 ///
@@ -483,4 +498,4 @@ fn defect(package: &PluginPackage, slug: Option<&str>) -> Option<String> {
 #[cfg(all(test, unix))]
 mod real_tests;
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;

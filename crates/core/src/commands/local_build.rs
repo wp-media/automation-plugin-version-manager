@@ -476,7 +476,7 @@ async fn build_variants(
         step_limit: ctx.request.limits.step,
         token: ctx.token,
         check_php: ctx.request.check_php,
-        place: Place::System,
+        place: Place::of(ctx.request),
     };
     let delivery = Delivery::Output(ctx.request.output_dir.as_path());
     build_checked_out(&spec, &variants, delivery, reporter).await
@@ -508,6 +508,7 @@ fn assemble(
         local: Some(ctx.origin),
         from_repo: None,
         license: None,
+        container: built.container,
     }
 }
 

@@ -523,7 +523,8 @@ The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
 override `no_cache`, `fork_approval`, `local: Option<LocalSource>`,
 `from_repo: Option<GitHubRepo>`, the [`limits`](#time-limits-and-cancelling), a
-[`license`](#licensed-builds) and [`check_php`](#progress-reporting)). A request with `local` takes the [local pipeline](#local-repository-builds)
+[`license`](#licensed-builds), [`check_php`](#progress-reporting) and
+[`container`](#builds-in-a-container)). A request with `local` takes the [local pipeline](#local-repository-builds)
 right after the project/platform/version checks; one with `from_repo`
 [builds from that repository](#builds-from-another-github-repository).
 Otherwise it:
@@ -645,6 +646,16 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 **Keep the output directory outside a clone built with `uncommitted`:** zips built before are packed as any untracked file, and in a very small plugin one of them can make the inspection refuse the new zip as ambiguous.
 
+### Builds in a container
+
+`.container(Some(ContainerRequest::new().engine(Option<Kind>)))` on `BuildRequest`, `WarmRequest` and `BuildPackageRequest` runs the build commands in a container of Docker or Podman, with the lowest PHP the plugin supports (`commands::container`, `build::container`). Everything else stays on this machine and works as described above.
+
+- **Where to build** is one rule for all front ends, `Placement::choose(asked, default, inside)`: what the user asked for, else the default, which inside a container means the system (`SystemInsideContainer`: worth a note).
+- **Never on the system instead.** `container_possible(&Project)` refuses a plugin without a container build and an apvm that runs in a container itself (`Error::Container`). Every such build checks it before any work, and `install_build` before any site; a front end that runs the steps of an install itself calls it before that.
+- **An engine is asked once, and only when something is to be built:** never for what the cache or a release has.
+- **The cache keeps both kinds apart** by a mark at the end of the version, `3.24.5+apvm-container`: no hit, reuse or wait across them. It is seen in the folders of the cache only; results and events have the plain version. Such a version cannot be asked for (`is_safe_version`), and one over 49 characters is built but not cached in a container (a `Warning`). What an earlier apvm cached serves the system only; an earlier apvm sees the marked entries as versions like others and never asks for one.
+- **`BuildOutput::container`** is `Some` for such a build, also from the cache, which does not record more: `php` and `engine` are then `None`. If only some variants were cached, they are those of the variants built now. `None` for a release's assets.
+
 ### `BuildOutput`
 
 The return type of a successful build:
@@ -660,10 +671,11 @@ pub struct BuildOutput {
     pub local: Option<LocalOrigin>,         // Local-repository builds only
     pub from_repo: Option<String>,          // Builds from another GitHub repository only
     pub license: Option<String>,            // Name of the license in the zip; set: the zip holds its key
+    pub container: Option<ContainerOrigin>, // Builds in a container only: its PHP and engine, if known
 }
 ```
 
-`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0, `license` of `BuildRequest` and `BuildOutput` since 3.8.0), so prefer the requests' `new` and setters.
+`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0, `license` of `BuildRequest` and `BuildOutput` since 3.8.0, `container` of all three since 3.10.0), so prefer the requests' `new` and setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
 `PR #123 (branch: feature/x) @ a1b2c3d`; `… (repo: owner/repo)` for another

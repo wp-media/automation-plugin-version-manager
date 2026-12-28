@@ -1082,7 +1082,7 @@ identity (see the probe under `apvm site`). Full reference:
   `warn  the default license is not used for installs: …` (`--json`: `warnings`, kind
   `default_license_not_used`), silenced by `--no-license`. A `--ver` the
   build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
-  max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
+  max 64; or with `+apvm-` in it, which is reserved) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves (`apvm-deploy-*`, only yours to
   read, with the key for `--license`) is swept by a later build after
   a day; on Windows delete it yourself. Ctrl-C during an upload or install can

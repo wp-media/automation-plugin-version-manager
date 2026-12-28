@@ -40,6 +40,7 @@ pub(in crate::commands::wp::install) fn build_of(path: &Path) -> BuildOutput {
         local: None,
         from_repo: None,
         license: None,
+        container: None,
     }
 }
 

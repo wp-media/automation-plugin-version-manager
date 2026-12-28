@@ -145,6 +145,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
         local: None,
         from_repo: None,
         license: None,
+        container: None,
     }
 }
 
@@ -645,6 +646,19 @@ fn the_build_carries_the_question_for_the_php_which_is_not_logged() {
         assert_eq!(request.log_line(), plain.log_line());
     }
     assert!(!plain.check_php);
+}
+
+#[test]
+fn the_build_carries_the_request_for_a_container() {
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.container, None);
+    let podman = ContainerRequest::new().engine(Some(apvm_container::Kind::Podman));
+    for container in [None, Some(podman)] {
+        let request = plain.clone().container(container.clone());
+        let build = build_request(&request, &selection, Path::new("/private/out"));
+        assert_eq!(build.container, container);
+    }
 }
 
 #[test]
@@ -1877,6 +1891,31 @@ async fn a_licensed_package_in_the_cache_is_refused_before_any_site_or_build() {
         assert!(matches!(error, Error::Config(_)), "{error:?}");
         assert!(error.to_string().contains("APVM_CACHE_DIR"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn install_build_refuses_a_plugin_without_a_container_build_before_any_site() {
+    let dir = tempfile::tempdir().expect("dir");
+    let apvm = apvm(dir.path());
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    // Its site is unknown: `Error::Sites` means that the planner ran.
+    let install = async |container: Option<ContainerRequest>| {
+        let build = BuildPackageRequest::new("backwpup", "develop")
+            .variants(vec!["free".into()])
+            .container(container);
+        let request = InstallBuildRequest::new(build, Targets::new().with_sites(["shop"]));
+        apvm.install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+            .await
+            .expect_err("no such site")
+    };
+    let error = install(Some(ContainerRequest::new())).await;
+    assert!(matches!(error, Error::Container { .. }), "{error:?}");
+    let error = install(None).await;
+    assert!(matches!(error, Error::Sites(_)), "control: {error:?}");
 }
 
 /// Compile-time check: napi runs `install_build` on its runtime.

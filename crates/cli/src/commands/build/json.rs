@@ -264,6 +264,8 @@ impl Built {
             local,
             from_repo,
             license,
+            // Nobody can ask for one yet (container-builds plan, P5.1).
+            container: _,
         } = output;
         let BuildResult {
             artifacts,

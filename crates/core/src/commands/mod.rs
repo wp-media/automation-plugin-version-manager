@@ -5,6 +5,7 @@ mod build_target;
 mod cache;
 pub(crate) mod checked_out;
 mod checkout;
+pub(crate) mod container;
 pub(crate) mod deadline;
 mod from_repo;
 pub(crate) mod licensed;
@@ -18,6 +19,7 @@ pub use build::{
     WarmRequest, is_safe_version,
 };
 pub use build_target::DROP_FROM_REPO_ADVICE;
+pub use container::{ContainerOrigin, ContainerRequest, Placement, container_possible};
 pub use deadline::BuildLimits;
 pub use from_repo::{is_release_ref, release_refusal_text};
 pub use local_build::{LocalOrigin, LocalSource};

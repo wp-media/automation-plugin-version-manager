@@ -14,6 +14,8 @@ use crate::build::container::InContainer;
 use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
 use crate::build::progress::{BuildEvent, ProgressReporter, SystemBuild};
 use crate::build::{BuildRunner, PhpDiffers, ProducedArtifact, lowest_php, pinned_php};
+use crate::commands::BuildRequest;
+use crate::commands::container::ContainerOrigin;
 use crate::commands::trust;
 use crate::error::{Error, Result};
 use crate::git::BuildWorkspace;
@@ -52,10 +54,6 @@ pub(crate) enum Place<'a> {
     /// On this system, with the user's rights and tools.
     System,
     /// In a container that lives as long as the build ([`InContainer`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no request can ask for it yet (P4.1)")
-    )]
     Container {
         /// The project's name, for messages.
         plugin: &'a str,
@@ -65,6 +63,20 @@ pub(crate) enum Place<'a> {
         /// ([`BuildLimits::build`](crate::BuildLimits::build)).
         limit: Option<Duration>,
     },
+}
+
+impl<'a> Place<'a> {
+    /// Where `request` wants its build commands to run.
+    pub(crate) fn of(request: &'a BuildRequest) -> Self {
+        match &request.container {
+            None => Self::System,
+            Some(container) => Self::Container {
+                plugin: &request.project,
+                wanted: container.engine,
+                limit: request.limits.build,
+            },
+        }
+    }
 }
 
 /// Where freshly built artifacts go.
@@ -82,6 +94,8 @@ pub(crate) struct Built {
     pub(crate) artifacts: Vec<ProducedArtifact>,
     /// Set when the pinned version was rewritten into the source.
     pub(crate) version_override: Option<VersionOverride>,
+    /// The container they were built in; `None` on this system.
+    pub(crate) container: Option<ContainerOrigin>,
 }
 
 /// Build `variants` in a checked-out workspace and deliver the artifacts.
@@ -124,13 +138,13 @@ pub(crate) async fn build_checked_out(
         // Untrusted code: keep well-known credentials out of its scripts.
         runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
     }
-    let built = match spec.place {
+    let (built, container) = match spec.place {
         Place::System => {
             if spec.check_php {
                 tell_system(spec, &runner, reporter).await;
             }
             let built = runner.execute_build(spec.builder, spec.version, variants);
-            built.await?.artifacts
+            (built.await?.artifacts, None)
         }
         Place::Container {
             plugin,
@@ -148,13 +162,15 @@ pub(crate) async fn build_checked_out(
                 untrusted: spec.strip_credentials,
             };
             // Boxed, so that builds on the system do not carry its size
-            Box::pin(build.run()).await?
+            let (zips, origin) = Box::pin(build.run()).await?;
+            (zips, Some(origin))
         }
     };
     let artifacts = deliver(spec.workspace, built, delivery)?;
     Ok(Built {
         artifacts,
         version_override,
+        container,
     })
 }
 
@@ -570,6 +586,31 @@ mod tests {
             check_php: false,
             place: Place::System,
         }
+    }
+
+    #[test]
+    fn a_container_gets_the_engine_and_the_limit_of_its_request() {
+        let request = BuildRequest::new("p", "main", "/out");
+        assert!(matches!(Place::of(&request), Place::System));
+
+        let limits = crate::BuildLimits {
+            build: Some(Duration::from_secs(7)),
+            step: Some(Duration::from_secs(5)),
+        };
+        let podman = crate::ContainerRequest::new().engine(Some(Kind::Podman));
+        let request = request.limits(limits).container(Some(podman));
+        let Place::Container {
+            plugin,
+            wanted,
+            limit,
+        } = Place::of(&request)
+        else {
+            panic!("on the system");
+        };
+        assert_eq!(
+            (plugin, wanted, limit),
+            ("p", Some(Kind::Podman), limits.build)
+        );
     }
 
     #[cfg(unix)]

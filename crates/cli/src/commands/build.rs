@@ -2636,6 +2636,7 @@ mod tests {
             local,
             from_repo: None,
             license: None,
+            container: None,
         }
     }
 
