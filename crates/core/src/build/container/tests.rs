@@ -733,21 +733,35 @@ fn a_pinned_version_is_in_the_sources() {
     );
 }
 
+/// A build whose zip is refused: `made.zip` in the checkout, the step, the
+/// pattern of the zip, and why.
+type Refused = (Vec<u8>, &'static str, &'static str, &'static str);
+
+/// Checks that these builds end without a usable zip. Two at most in a test:
+/// each takes seconds, and a test has a time limit.
+async fn assert_refused(setup: &Setup, cases: [Refused; 2]) {
+    for (zip, step, glob, why) in cases {
+        setup.write("made.zip", zip);
+        let _ = std::fs::remove_dir_all(setup.work(""));
+        let mut builder = Scripted::new([step]);
+        builder.zips = vec![(None, glob)];
+
+        let error = setup.refusal(&builder).await;
+
+        assert_eq!(error_code(&error), "container_failed");
+        let told = error.to_string();
+        let wanted = format!("the build did not deliver a usable zip: {why}");
+        assert!(told.starts_with(&wanted), "{told}\n{wanted}");
+        let folder = setup.workspace.path().to_string_lossy().into_owned();
+        assert!(!told.contains(&folder), "{told}");
+    }
+}
+
 #[test]
-fn a_zip_that_no_site_could_take_is_refused() {
+fn no_zip_and_more_than_one_are_refused() {
     test(
-        "a_zip_that_no_site_could_take_is_refused",
+        "no_zip_and_more_than_one_are_refused",
         async |setup: Setup| {
-            let plugin = main_file("Version: 1.2");
-            let other = zip_of(&[("other/p.php", &plugin)]);
-            let mut linked = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-            let options = SimpleFileOptions::default();
-            linked.start_file("p/p.php", options).unwrap();
-            linked.write_all(plugin.as_bytes()).unwrap();
-            linked
-                .add_symlink("p/key\u{1b}", "/etc/passwd", options)
-                .unwrap();
-            let linked = linked.finish().unwrap().into_inner();
             let several = "mkdir ../out; cp made.zip ../out/p-1.zip; cp made.zip ../out/p-2.zip";
             let cases = [
                 (
@@ -762,6 +776,27 @@ fn a_zip_that_no_site_could_take_is_refused() {
                     "p-*.zip",
                     "more than one file matches 'p-*.zip' in /work/out",
                 ),
+            ];
+            assert_refused(&setup, cases).await;
+        },
+    );
+}
+
+#[test]
+fn a_link_in_the_zips_place_and_one_in_the_zip_are_refused() {
+    test(
+        "a_link_in_the_zips_place_and_one_in_the_zip_are_refused",
+        async |setup: Setup| {
+            let plugin = main_file("Version: 1.2");
+            let mut linked = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = SimpleFileOptions::default();
+            linked.start_file("p/p.php", options).unwrap();
+            linked.write_all(plugin.as_bytes()).unwrap();
+            linked
+                .add_symlink("p/key\u{1b}", "/etc/passwd", options)
+                .unwrap();
+            let linked = linked.finish().unwrap().into_inner();
+            let cases = [
                 (
                     good_zip(),
                     "mkdir ../out; ln -s /etc/passwd ../out/p-1.2.zip",
@@ -769,16 +804,29 @@ fn a_zip_that_no_site_could_take_is_refused() {
                     "there is no file 'p-1.2.zip' in /work/out",
                 ),
                 (
-                    other,
-                    PACK,
-                    "p-1.2.zip",
-                    "p-1.2.zip unpacks to 'other', not to 'p'",
-                ),
-                (
                     linked,
                     PACK,
                     "p-1.2.zip",
                     "p-1.2.zip holds a symbolic link: p/key\\u{1b}",
+                ),
+            ];
+            assert_refused(&setup, cases).await;
+        },
+    );
+}
+
+#[test]
+fn a_zip_that_no_site_could_take_is_refused() {
+    test(
+        "a_zip_that_no_site_could_take_is_refused",
+        async |setup: Setup| {
+            let other = zip_of(&[("other/p.php", &main_file("Version: 1.2"))]);
+            let cases = [
+                (
+                    other,
+                    PACK,
+                    "p-1.2.zip",
+                    "p-1.2.zip unpacks to 'other', not to 'p'",
                 ),
                 (
                     b"no zip".to_vec(),
@@ -787,23 +835,27 @@ fn a_zip_that_no_site_could_take_is_refused() {
                     "p-1.2.zip is not a readable zip archive",
                 ),
             ];
-            for (zip, step, glob, why) in cases {
-                setup.write("made.zip", zip);
-                let _ = std::fs::remove_dir_all(setup.work(""));
-                let mut builder = Scripted::new([step]);
-                builder.zips = vec![(None, glob)];
-
-                let error = setup.refusal(&builder).await;
-
-                assert_eq!(error_code(&error), "container_failed");
-                let told = error.to_string();
-                let wanted = format!("the build did not deliver a usable zip: {why}");
-                assert!(told.starts_with(&wanted), "{told}\n{wanted}");
-                let folder = setup.workspace.path().to_string_lossy().into_owned();
-                assert!(!told.contains(&folder), "{told}");
-            }
+            assert_refused(&setup, cases).await;
         },
     );
+}
+
+/// Checks the image of the plugin with each header, and whether the build
+/// warns that it names no PHP. Two at most, as in [`assert_refused`].
+async fn assert_images(setup: &Setup, cases: [(&str, &str, bool); 2]) {
+    let builder = Scripted::packing();
+    for (header, tag, warned) in cases {
+        setup.write("p.php", main_file(header));
+        let _ = std::fs::remove_dir_all(setup.work(""));
+        setup.told.lock().unwrap().clear();
+        setup.build(&setup.spec(&builder), &[]).await.unwrap();
+        let calls = setup.calls();
+        let run = calls.iter().rfind(|call| call.starts_with("run"));
+        assert_eq!(run.map(String::as_str), Some(tag), "{header}");
+        let warning = "warning: p does not say which PHP it needs (no usable 'Requires PHP' in \
+                       p.php): building with PHP 7.4, the oldest a container can have";
+        assert_eq!(setup.told()[0] == warning, warned, "{header}");
+    }
 }
 
 #[test]
@@ -811,32 +863,33 @@ fn the_image_has_the_plugins_lowest_php() {
     test(
         "the_image_has_the_plugins_lowest_php",
         async |setup: Setup| {
-            let builder = Scripted::packing();
-            for (header, tag, warned) in [
+            let cases = [
                 ("Requires PHP: 8.1", "run php8.1", false),
-                ("Requires PHP: 5.6", "run php7.4", false),
                 ("Requires PHP: 8", "run php8.0", false),
-                ("Requires PHP: new", "run php7.4", true),
-            ] {
-                setup.write("p.php", main_file(header));
-                let _ = std::fs::remove_dir_all(setup.work(""));
-                setup.told.lock().unwrap().clear();
-                setup.build(&setup.spec(&builder), &[]).await.unwrap();
-                let calls = setup.calls();
-                let run = calls.iter().rfind(|call| call.starts_with("run"));
-                assert_eq!(run.map(String::as_str), Some(tag), "{header}");
-                let warning = "warning: p does not say which PHP it needs (no usable 'Requires \
-                               PHP' in p.php): building with PHP 7.4, the oldest a container can have";
-                assert_eq!(setup.told()[0] == warning, warned, "{header}");
-            }
+            ];
+            assert_images(&setup, cases).await;
         },
     );
 }
 
 #[test]
-fn what_fails_without_an_engine_asks_none() {
+fn the_image_has_the_oldest_php_for_an_older_or_unknown_one() {
     test(
-        "what_fails_without_an_engine_asks_none",
+        "the_image_has_the_oldest_php_for_an_older_or_unknown_one",
+        async |setup: Setup| {
+            let cases = [
+                ("Requires PHP: 5.6", "run php7.4", false),
+                ("Requires PHP: new", "run php7.4", true),
+            ];
+            assert_images(&setup, cases).await;
+        },
+    );
+}
+
+#[test]
+fn a_plugin_without_a_container_build_asks_no_engine() {
+    test(
+        "a_plugin_without_a_container_build_asks_no_engine",
         async |setup: Setup| {
             setup.docker.forbid();
             let not_supported = "p cannot be built in a container yet.";
@@ -850,7 +903,18 @@ fn what_fails_without_an_engine_asks_none() {
                 let error = setup.refusal(&builder).await;
                 assert!(error.to_string().starts_with(not_supported), "{error}");
             }
+            assert_eq!(setup.calls(), Vec::<String>::new());
+            assert_eq!(setup.told(), Vec::<String>::new());
+        },
+    );
+}
 
+#[test]
+fn a_checkout_that_cannot_be_built_asks_no_engine() {
+    test(
+        "a_checkout_that_cannot_be_built_asks_no_engine",
+        async |setup: Setup| {
+            setup.docker.forbid();
             setup.write("p.php", main_file("Requires PHP: 8.6"));
             let error = setup.refusal(&Scripted::packing()).await;
             let too_new = "p needs PHP 8.6 at this commit, and this apvm has containers for \
