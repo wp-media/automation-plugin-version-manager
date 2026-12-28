@@ -3,7 +3,7 @@
 mod build;
 mod build_target;
 mod cache;
-mod checked_out;
+pub(crate) mod checked_out;
 mod checkout;
 pub(crate) mod deadline;
 mod from_repo;

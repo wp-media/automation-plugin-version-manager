@@ -267,6 +267,19 @@ pub enum Error {
     #[error("Build error: {0}")]
     Build(String),
 
+    /// A build in a container that could not start, or did not end well there.
+    /// A command of the build that fails is [`Error::Build`], as on the system.
+    #[error("{error}")]
+    Container {
+        /// Why; its text is safe to print and names no option of the CLI.
+        /// Boxed to keep [`Error`] small.
+        #[source]
+        error: Box<apvm_container::Error>,
+        /// Whether the code is not trusted: then never send anybody to a build
+        /// on the system.
+        untrusted: bool,
+    },
+
     /// A build or warm that reached one of its time limits
     /// ([`BuildLimits`](crate::BuildLimits)) and was stopped: the processes
     /// it ran were killed (on Windows only the running command itself) and

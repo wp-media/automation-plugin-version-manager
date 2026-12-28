@@ -12,7 +12,7 @@ use crate::commands::build_target::BuildTarget;
 use crate::commands::cache::{
     self, CacheKey, FastPathHit, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob,
 };
-use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
+use crate::commands::checked_out::{self, CheckedOut, Delivery, Place, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
 use crate::commands::deadline::{BuildLimits, step, within};
 use crate::commands::from_repo;
@@ -2142,6 +2142,7 @@ impl<'a> BuildCommand<'a> {
                 step_limit: request.limits.step,
                 token: self.config.github_token.as_deref(),
                 check_php: request.check_php,
+                place: Place::System,
             };
             let keep = Delivery::KeepInWorkspace;
             let built = build_checked_out(&spec, &build_variant_strs, keep, reporter).await?;

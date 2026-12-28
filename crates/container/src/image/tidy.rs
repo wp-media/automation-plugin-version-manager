@@ -43,8 +43,8 @@ const TAGS: &str = "{{range .RepoTags}}{{println .}}{{end}}";
 impl Engine {
     /// Removes the images that other versions of apvm made more than 24 hours
     /// ago, but for those in use, and what is left of two that made the same
-    /// image at once. To be called after a build, so that an update keeps the
-    /// space of the old images only until then.
+    /// image at once. To be called once the image of a build is there, so that
+    /// an update keeps the space of the old ones only until then.
     ///
     /// Never fails, and takes at most a minute: what cannot be removed stays.
     pub async fn remove_old_images(&self) {

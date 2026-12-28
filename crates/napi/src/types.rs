@@ -62,6 +62,9 @@ pub enum JsBuildPhase {
     Clone,
     /// Checking out the target ref (branch, tag, PR, commit).
     Checkout,
+    /// Preparing the container of a build in one: making its image if it is
+    /// missing, starting it, copying the sources in.
+    PrepareContainer,
     /// Verifying tool dependencies (npm, composer, etc.).
     DependencyCheck,
     /// Running builder's pre-build hook.
@@ -93,6 +96,7 @@ impl From<apvm_core::BuildPhase> for JsBuildPhase {
             apvm_core::BuildPhase::ReleaseDownload => Self::ReleaseDownload,
             apvm_core::BuildPhase::Clone => Self::Clone,
             apvm_core::BuildPhase::Checkout => Self::Checkout,
+            apvm_core::BuildPhase::PrepareContainer => Self::PrepareContainer,
             apvm_core::BuildPhase::DependencyCheck => Self::DependencyCheck,
             apvm_core::BuildPhase::PreBuild => Self::PreBuild,
             apvm_core::BuildPhase::Setup => Self::Setup,
@@ -779,6 +783,8 @@ impl JsBuildEvent {
             },
             // Advice for a person at a terminal. The addon never asks for it.
             apvm_core::BuildEvent::SystemBuild(_) => return None,
+            // No call of the addon can ask for a container yet.
+            apvm_core::BuildEvent::ContainerImage(_) => return None,
         })
     }
 }
@@ -2162,6 +2168,16 @@ mod tests {
     #[test]
     fn what_is_to_know_about_the_system_is_no_event_for_javascript() {
         let event = BuildEvent::SystemBuild(apvm_core::SystemBuild::default());
+        assert!(JsBuildEvent::of(&event).is_none());
+    }
+
+    #[test]
+    fn the_cost_of_an_image_is_no_event_for_javascript_yet() {
+        let event = BuildEvent::ContainerImage(apvm_core::container::image::Cost {
+            download: 1,
+            peak: 2,
+            kept: 1,
+        });
         assert!(JsBuildEvent::of(&event).is_none());
     }
 }

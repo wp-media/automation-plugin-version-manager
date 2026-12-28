@@ -27,7 +27,7 @@ use crate::build::plugins::Builder;
 use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
 use crate::commands::build::{BuildOutput, BuildRequest, branch_label, short_sha, variants_built};
 use crate::commands::cache;
-use crate::commands::checked_out::{self, Built, CheckedOut, Delivery, build_checked_out};
+use crate::commands::checked_out::{self, Built, CheckedOut, Delivery, Place, build_checked_out};
 use crate::commands::deadline::{step, within};
 use crate::commands::trust::{ForkApproval, approves, ensure_local_approved};
 use crate::error::{Error, Result};
@@ -476,6 +476,7 @@ async fn build_variants(
         step_limit: ctx.request.limits.step,
         token: ctx.token,
         check_php: ctx.request.check_php,
+        place: Place::System,
     };
     let delivery = Delivery::Output(ctx.request.output_dir.as_path());
     build_checked_out(&spec, &variants, delivery, reporter).await
