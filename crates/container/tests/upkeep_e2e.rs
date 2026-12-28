@@ -124,13 +124,33 @@ async fn engine() -> Option<Engine> {
     Some(Engine::find(Some(kind), &[]).await.expect("an engine"))
 }
 
+/// Leaves nothing of apvm's, whatever tests ran before: `clean` rightly keeps
+/// what an apvm may just be making, and on Podman two makers at once can leave
+/// an image without a name.
+async fn start_over(engine: &Engine) {
+    let kind = Some(engine.kind());
+    let mut kept = clean(kind, &[], false).await.expect("a clean-up").kept;
+    // Containers first, then the images, a base after those on it
+    kept.sort_by_key(|kept| (!kept.is_container, kept.name.ends_with("-base")));
+    for kept in kept {
+        let remove: &[&str] = if kept.is_container {
+            &["rm", "-f", "-v"]
+        } else {
+            &["image", "rm"]
+        };
+        run(engine, &[remove, &[kept.name.as_str()]].concat()).await;
+    }
+    let rest = clean(kind, &[], true).await.expect("a plan");
+    assert!(rest.images.is_empty() && rest.kept.is_empty(), "{rest:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs a real engine"]
 async fn only_what_is_apvms_and_free_goes() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     let kind = Some(engine.kind());
-    clean(kind, &[], false).await.expect("a clean start");
+    start_over(&engine).await;
     let empty = all(&engine).await;
 
     // A download that a killed making left: seen until the user gives it a tag
@@ -291,7 +311,7 @@ async fn what_the_user_copies_from_a_container_of_apvms_stays() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     let kind = Some(engine.kind());
-    clean(kind, &[], false).await.expect("a clean start");
+    start_over(&engine).await;
     let empty = all(&engine).await;
     let php = format!("docker.io/library/php@{}", Php::V7_4.digest());
     run(&engine, &["pull", "-q", &php]).await;
