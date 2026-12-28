@@ -2,7 +2,9 @@
 //! temporary directories.
 
 use super::*;
-use crate::git::testutil::{file_url, git, git_stdout};
+#[cfg(unix)]
+use crate::git::testutil::file_url;
+use crate::git::testutil::{git, git_stdout};
 use tempfile::TempDir;
 
 const DATE: &str = "2024-01-01T10:00:00";
