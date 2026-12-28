@@ -155,7 +155,7 @@ impl<'a> Stage<'a> {
         let scratch = self.sandbox.scratch();
         let output = |stream: &str| scratch.join(format!("{name}.{stream}"));
         let create = |stream: &str| File::create(output(stream)).expect("output file");
-        let path = format!("{}:/usr/bin:/bin", scratch.join("bin").display());
+        let path = self.sandbox.path_after(&scratch.join("bin"));
         let mut command = self.sandbox.command_for(Path::new(APVM));
         command
             .args(args)

@@ -85,6 +85,12 @@ covers the default license too (`<that file>.default`; `apvm license default`),
 which makes a `wp-rocket` build at a terminal deliver a key. The CLI
 integration tests' `Sandbox` sets it for each command.
 
+**No test gets this machine's `gh` login** (it can build private code). Core's
+unit tests skip the lookup (`git/token.rs`); the CLI's `Sandbox` has a `gh` that
+fails and a `GH_HOST` and `GH_CONFIG_DIR` that lead nowhere; `__tests__/setup.ts`
+sets the same two and fake tokens. A CLI test with its own `PATH` builds it with
+`Sandbox::path_after`.
+
 - Put the env assignments **directly on each command**
   (`APVM_CACHE_DIR=$t/cache APVM_INVENTORY=$t/inv.json APVM_LICENSES=$t/lic.json apvm …`), never behind
   an `&&` chain that can stop before them: in zsh an unmatched glob such as

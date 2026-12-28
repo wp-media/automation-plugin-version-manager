@@ -11,7 +11,7 @@ import { stopAll } from './processes.js';
 import { FAKES, Lab, missingTool } from './sites-lab.js';
 
 // `container`: builds in a container from Node.js, never with a real engine
-// (setup.ts, engines.test.ts). What needs none is tested on every system with
+// (setup.ts, barriers.test.ts). What needs none is tested on every system with
 // `backwpup`, which has no container build: so the refusal shows that a call
 // asked for one. The rest runs on the stage of container-lab.ts. The rule for
 // apvm in a container itself, and every error's reason: Rust tests

@@ -13,8 +13,11 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use common::rocket;
 use common::shell::{PROMPT, Shell, become_shell};
-use common::{Sandbox, assert_exit, git_in, spawn_retrying_busy, stderr, stdout};
+use common::{
+    NO_GH_HOST, NO_GH_SETTINGS, Sandbox, assert_exit, git_in, spawn_retrying_busy, stderr, stdout,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global flags and parsing
@@ -898,7 +901,7 @@ fn a_build_that_hangs_in_a_step_ends_and_names_the_option() {
     let sandbox = Sandbox::new();
     let repo = sandbox.scratch().join("repo");
     scratch_repo(&repo, None);
-    let path = format!("{}:/usr/bin:/bin", git_hanging_on_clone(&sandbox).display());
+    let path = sandbox.path_after(&git_hanging_on_clone(&sandbox));
     let args = [
         "build",
         "wp-rocket",
@@ -923,6 +926,40 @@ fn a_build_that_hangs_in_a_step_ends_and_names_the_option() {
     assert!(
         last.ends_with("did not finish within 1 s (raise it with --step-timeout <SECS>)"),
         "{text}"
+    );
+}
+
+/// apvm asks `gh` for a login when it has no token: the one of this machine is
+/// out of reach for every test, whatever `PATH` it sets.
+#[test]
+fn no_test_gets_the_gh_login_of_this_machine() {
+    let sandbox = Sandbox::new();
+    let first = sandbox
+        .path()
+        .split(':')
+        .next()
+        .map(Path::new)
+        .unwrap()
+        .join("gh");
+    let status = std::process::Command::new(first).status();
+    assert_eq!(status.expect("the stand-in runs").code(), Some(1));
+
+    // A `gh` found first stands for the real one of a test's own `PATH`
+    let calls = sandbox.scratch().join("calls");
+    let script = format!(
+        "echo \"$* $GH_HOST $GH_CONFIG_DIR ${{GH_TOKEN-none}} ${{GITHUB_TOKEN-none}}\" >>'{}'; exit 1",
+        calls.display()
+    );
+    rocket::add_tool(&sandbox, "gh", &script);
+    let path = rocket::path(&sandbox);
+    let plain = sandbox.cwd().to_str().expect("UTF-8");
+    let args = ["build", "wp-rocket", "HEAD", "--repo", plain];
+    let out = sandbox.run_with_env(&args, &[("PATH", OsStr::new(&path))]);
+    assert_exit(&out, 1);
+    let calls = std::fs::read_to_string(calls).expect("gh was asked");
+    assert_eq!(
+        calls,
+        format!("auth token {NO_GH_HOST} {NO_GH_SETTINGS} none none\n")
     );
 }
 
