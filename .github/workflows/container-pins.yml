@@ -97,7 +97,7 @@ jobs:
           - machine: podman-machine
             engine: podman
     runs-on: macos-15-intel
-    timeout-minutes: 75
+    timeout-minutes: 105
     env:
       APVM_E2E_CONTAINER: ${{ matrix.engine }}
     steps:
@@ -110,20 +110,34 @@ jobs:
           cargo build -p apvm --locked
           cargo test -p apvm-container --test run_e2e --locked --no-run
       - name: Start the engine
+        id: start
+        timeout-minutes: 20
         run: tests/e2e/container/macos.sh start
+      # The rest runs even if one of them fails or hangs: a run here is long, and each
+      # tells something of its own.
       - name: Build WP Rocket and Imagify
+        timeout-minutes: 30
         run: tests/e2e/container/builds.sh plugins
       - name: Build a hostile repository
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 10
         run: tests/e2e/container/builds.sh hostile
       - name: Kill apvm in the middle of a build
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 10
         run: tests/e2e/container/builds.sh killed
       - name: Container E2E
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 25
         run: tests/e2e/container/macos.sh test
+      # An exit status of 0 does not tell that a zip is whole: against one made here.
+      - name: Compare with a build on the system
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 25
+        run: tests/e2e/container/builds.sh compare
       - name: Engine logs
         if: failure()
+        timeout-minutes: 5
         run: tests/e2e/container/macos.sh logs
 
   # A try: whether GitHub's Windows runs a Linux machine (WSL2), for Podman or for Docker.
@@ -134,7 +148,7 @@ jobs:
       matrix:
         engine: [podman, docker]
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -151,17 +165,27 @@ jobs:
         timeout-minutes: 15
         run: tests/e2e/container/windows.sh start
       - name: Build WP Rocket and Imagify
-        id: plugins
         timeout-minutes: 25
         run: tests/e2e/container/builds.sh plugins
+      # As on macOS: the rest runs even if one of them fails or hangs.
       - name: Build a hostile repository
-        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 10
         run: tests/e2e/container/builds.sh hostile
       - name: Kill apvm in the middle of a build
-        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 10
         run: tests/e2e/container/builds.sh killed
+      - name: Compare with a build on the system
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        timeout-minutes: 20
+        run: tests/e2e/container/builds.sh compare
+      # Windows' own relay to WSL, which cuts commands off: apvm must notice. The last one,
+      # as it removes the images.
+      - name: Build through the relay of 127.0.0.1
+        if: ${{ !cancelled() && steps.start.outcome == 'success' && matrix.engine == 'docker' }}
+        timeout-minutes: 10
+        run: tests/e2e/container/builds.sh relayed tcp://127.0.0.1:2375
       - name: Engine logs
         if: failure()
         timeout-minutes: 5

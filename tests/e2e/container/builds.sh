@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 #
 # builds.sh — real builds of real plugins with the apvm program and a real engine, on a CI
-# runner (jobs `container-builds` of .github/workflows/ci.yml, `disk` and `macos` of
-# container-pins.yml). It changes the machine as ci.sh does, so it wants a throwaway one:
+# runner (jobs `container-builds` of .github/workflows/ci.yml; `disk`, `macos` and `windows`
+# of container-pins.yml). It changes the machine as ci.sh does, so it wants a throwaway one:
 # elsewhere than in GitHub Actions APVM_E2E_THROWAWAY=1.
 #
 # Usage: APVM_E2E_CONTAINER=docker|podman builds.sh COMMAND, in this order
 #   plugins    WP Rocket and Imagify at a fixed commit, from GitHub, with PHP 7.4. The
 #              first one makes the image, the others use it.
 #   compare    WP Rocket with the PHP of this machine, here and in a container: every file
-#              must be the same. Needs PHP; Composer is the image's version.
+#              must be the same, on Windows their names. Needs PHP; Composer is the
+#              image's version.
 #   hostile    A plugin whose npm and Composer scripts mean harm (folder hostile/).
 #   killed     apvm killed (kill -9) in the middle of a build: nothing is left.
 #   disk N     N builds of Imagify in a row: none may fail for space, and the engine
 #              keeps no more than before them.
+#   relayed ADDRESS  Builds with the Docker at ADDRESS, where a relay closes both ways when
+#              one ends (F74 in the plan), without the image and with it: apvm must say so,
+#              deliver nothing and keep no image. Removes the images.
 #   clean      `apvm container clean`: the engine keeps what it did before the first build.
 #
 # Environment: APVM (target/debug/apvm), RUNNER_TEMP (all is kept below it).
@@ -50,9 +54,40 @@ is_network() {
 		"$WORK/build.json"
 }
 
+# failed_host — prints the host that the last build could not reach, by its words. It
+# names other addresses too, such as those of documentation.
+failed_host() {
+	local host
+	host=$(grep -oiE '(connect to|resolve host:?|(downloading|request to|fetching) https://)[ ]*[a-z0-9-]+(\.[a-z0-9-]+)+' \
+		"$WORK/build.json" | head -1 | grep -oiE '[a-z0-9-]+(\.[a-z0-9-]+)+$') || true
+	echo "${host:-api.github.com}"
+}
+
+# What tell_network runs: the resolver, the host's addresses, and a request to it. A Mac and
+# Git's bash have no getent.
+# shellcheck disable=SC2016 # for the inner shell
+LOOK='cat /etc/resolv.conf
+getent ahosts "$1" || nslookup "$1"
+curl -sSv --connect-timeout 10 --max-time 20 -o /dev/null "https://$1/" 2>&1 | head -40'
+
+# tell_network — prints how the host that failed looks from this machine and from a
+# container of the engine, so that the log tells whose fault it is. Best effort.
+tell_network() {
+	local host image
+	host=$(failed_host)
+	echo "== $host from this machine"
+	sh -c "$LOOK" look "$host" 2>&1 || true
+	image=$("$ENGINE" image ls --format '{{.Repository}}:{{.Tag}}' | grep -m1 '^localhost/apvm-build:') || true
+	echo "== $host from a container of ${image:-no image: the build did not get that far}"
+	# Without the variable Git's bash turns /… in arguments into paths of Windows
+	[ -z "$image" ] ||
+		MSYS_NO_PATHCONV=1 "$ENGINE" run --rm "$image" sh -c "$LOOK" look "$host" 2>&1 || true
+}
+
 # build PLUGIN REF OPTIONS… — builds, and prints the path of the zip. What apvm says goes
 # to stderr, its JSON to $WORK/build.json. Once more, and with a warning in the run, if a
-# download failed: a build needs some hundred from GitHub, npm and Packagist.
+# download failed: a build needs some hundred from GitHub, npm and Packagist. After a
+# pause, as such a failure has lasted for 45 s.
 build() {
 	local out="$WORK/out" started=$SECONDS try
 	for try in 1 2; do
@@ -60,11 +95,12 @@ build() {
 		apvm build "$1" "$2" "$out" --json "${@:3}" >"$WORK/build.json" && break
 		cat "$WORK/build.json" >&2
 		tell_disk >&2 || true
+		! is_network || tell_network >&2
 		if [ "$try" = 2 ] || ! is_network; then
 			fail "Build failed" "$*"
 		fi
 		echo "::warning title=Built again::a download failed: $*" >&2
-		sleep 30
+		sleep 120
 	done
 	echo "$*: $((SECONDS - started)) s" >&2
 	# jq on Windows ends lines as Windows does
@@ -161,26 +197,44 @@ plugins() {
 # image_composer — makes the image's Composer the `composer` of this shell: another version
 # writes other files.
 image_composer() {
-	local url sha256 base="$SOURCES/image/recipe/base.sh"
+	local url sha256 bin="$WORK/bin" base="$SOURCES/image/recipe/base.sh"
 	url=$(grep -oE 'https://getcomposer.org/download/[0-9.]+/composer.phar' "$base")
 	sha256=$(grep -oE '[0-9a-f]{64}  /usr/local/bin/composer' "$base")
-	mkdir -p "$WORK/bin"
-	fetch "$url" "${sha256%% *}" "$WORK/bin/composer"
-	chmod +x "$WORK/bin/composer"
-	export PATH="$WORK/bin:$PATH"
+	mkdir -p "$bin"
+	fetch "$url" "${sha256%% *}" "$bin/composer"
+	chmod +x "$bin/composer"
+	if is_windows; then
+		# What cmd finds, and a path without the colon of a drive
+		echo '@php "%~dp0composer" %*' >"$bin/composer.bat"
+		bin=$(cygpath -u "$bin")
+	fi
+	export PATH="$bin:$PATH"
+}
+
+# files FOLDER — prints the names of all files in it.
+files() {
+	(cd "$1" && find . -type f | LC_ALL=C sort)
 }
 
 # both_ways PHP CLONE — builds a clone of WP Rocket in a container and here, and writes
-# what differs to $WORK/diff: nothing, if all is well.
+# what differs to $WORK/diff: nothing, if all is well. On Windows only the names count:
+# Composer writes some files in another way there. The others are printed.
 both_ways() {
 	local zip
 	zip=$(build wp-rocket HEAD --repo "$2" --container)
 	in_container
-	[ "$(jq -r .container.php "$WORK/build.json")" = "$1" ] || fail "Another PHP" "not $1"
+	[ "$(jq -r .container.php "$WORK/build.json" | tr -d '\r')" = "$1" ] || fail "Another PHP" "not $1"
 	unpack "$zip" "$WORK/in-container"
 	zip=$(build wp-rocket HEAD --repo "$2" --no-container)
 	unpack "$zip" "$WORK/on-system"
-	diff -r "$WORK/on-system" "$WORK/in-container" >"$WORK/diff" || true
+	if is_windows; then
+		files "$WORK/on-system" >"$WORK/on-system.txt"
+		files "$WORK/in-container" >"$WORK/in-container.txt"
+		diff "$WORK/on-system.txt" "$WORK/in-container.txt" >"$WORK/diff" || true
+		diff -rq "$WORK/on-system" "$WORK/in-container" | head -20 || true
+	else
+		diff -r "$WORK/on-system" "$WORK/in-container" >"$WORK/diff" || true
+	fi
 }
 
 # compare — see the usage. WP Rocket has no lock file: a library that is released between
@@ -286,6 +340,27 @@ killed() {
 		fail "It was delivered" "$(ls -A "$WORK/out-killed")"
 }
 
+# relayed ADDRESS — see the usage.
+relayed() {
+	local said="the connection to the engine ended before the command did"
+	mkdir -p "$WORK"
+	apvm config set container-engine docker
+	apvm container clean
+	hostile_repo probe none
+	# A script of the image that was cut off once made an image of nothing
+	DOCKER_HOST=$1 refused "$said" --trust-fork
+	[ -z "$(docker image ls -q localhost/apvm-build)" ] ||
+		fail "An image of a step that was cut off" "$(docker image ls localhost/apvm-build)"
+	build imagify HEAD --repo "$WORK/hostile" --container --trust-fork
+	in_container
+	# Now with the image: a step that is cut off is no step that is done. Another commit, or
+	# the build could come from the cache
+	hostile_repo probe other
+	DOCKER_HOST=$1 refused "$said" --trust-fork
+	apvm container clean
+	nothing_is_left "a build behind a relay"
+}
+
 # watch_disk FILE — writes the least free bytes of the disk to FILE, until it is stopped.
 watch_disk() {
 	local free least
@@ -335,6 +410,7 @@ use_session
 case "${1:-}" in
 plugins | compare | hostile | killed | clean) "$1" ;;
 disk) disk "${2:?is the number of builds}" ;;
+relayed) relayed "${2:?is an address of Docker}" ;;
 *)
 	usage
 	exit 2

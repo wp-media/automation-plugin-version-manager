@@ -20,7 +20,7 @@ PODMAN_SHA256=a88a71df9a02fd1502cac4a251e08a248f8e7a8797b0a0e309e790589aa83422
 PODMAN_MACHINE=quay.io/podman/machine-os@sha256:2a3824f94f588b6724c3ef5320aca7dcac41876cfee80fc16c9c9621868fcf02
 
 DISTRIBUTION=Ubuntu-24.04
-DOCKER_AT=tcp://127.0.0.1:2375
+DOCKER_PORT=2375
 
 # usage — prints this file's header comment.
 usage() {
@@ -61,23 +61,38 @@ start_podman() {
 	podman machine start --log-level debug
 }
 
-# start_docker — see the usage. Its address is this machine's alone, and the machine goes
-# with the job.
+# answers_docker HOST:PORT — whether a Docker answers there within some minutes; prints what
+# helps if not. Not with `docker`, which waits long for an address that is silent.
+answers_docker() {
+	within 60 curl -fsS --max-time 3 "http://$1/_ping" || {
+		tail -50 "$STATE/dockerd.log"
+		in_wsl 'ip address; ip route'
+		ipconfig
+		curl -sSv --max-time 10 "http://$1/_ping" 2>&1
+		return 1
+	} >&2
+}
+
+# start_docker — see the usage. Its address is the distribution's own: Windows' relay from
+# 127.0.0.1 ends a command's output when its input ends (F74 in the plan). No one else gets
+# to that network, and the machine goes with the job, so there is no TLS.
 start_docker() {
+	local address
 	wsl --install "$DISTRIBUTION" --no-launch --web-download ||
 		wsl --install "$DISTRIBUTION" --no-launch
+	# Before Docker is there, which adds addresses of its own
+	address=$(in_wsl 'hostname -I' | awk '{ print $1 }')
+	[ -n "$address" ] || fail "No address" "WSL's distribution has none"
+	address=$address:$DOCKER_PORT
 	in_wsl 'uname -a; export DEBIAN_FRONTEND=noninteractive
 		apt-get update -qq && apt-get install -y -qq docker.io >/dev/null
 		systemctl disable --now docker.service docker.socket 2>/dev/null; true'
 	# WSL stops a distribution that nobody uses: this program stays in it
 	MSYS_NO_PATHCONV=1 nohup wsl -d "$DISTRIBUTION" -u root -- dockerd \
-		-H unix:///var/run/docker.sock -H "$DOCKER_AT" >"$STATE/dockerd.log" 2>&1 </dev/null &
-	export DOCKER_HOST=$DOCKER_AT
-	echo "DOCKER_HOST=$DOCKER_AT" >>"$GITHUB_ENV"
-	within 90 docker info || {
-		cat "$STATE/dockerd.log"
-		fail "No Docker" "the one in WSL does not answer at $DOCKER_AT"
-	}
+		-H unix:///var/run/docker.sock -H "tcp://0.0.0.0:$DOCKER_PORT" --tls=false >"$STATE/dockerd.log" 2>&1 </dev/null &
+	answers_docker "$address" || fail "No Docker" "the one in WSL does not answer at $address"
+	export DOCKER_HOST=tcp://$address
+	echo "DOCKER_HOST=$DOCKER_HOST" >>"$GITHUB_ENV"
 }
 
 # start — see the usage.

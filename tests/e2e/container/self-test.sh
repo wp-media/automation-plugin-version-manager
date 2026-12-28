@@ -72,6 +72,19 @@ stand_in curl <<'SH'
 #!/bin/sh
 echo '{"stable": [{"version": "99.0.0"}, {"version": "2.2.34"}]}'
 SH
+# Not this machine's engine and resolver. The engine has $IMAGES
+stand_in docker <<'SH'
+#!/bin/sh
+case "$1" in
+image) printf '%b' "${IMAGES:-}" ;;
+run) echo "docker $*"; exit 125 ;;
+esac
+SH
+stand_in getent <<'SH'
+#!/bin/sh
+echo "address of $2"
+SH
+export IMAGES=''
 export GH_LOG="$WORK/gh.log" LISTED RAN STATUS ISSUE OLD GH_FAIL
 STATUS=0 ISSUE='' OLD='' GH_FAIL=''
 
@@ -122,6 +135,19 @@ is_net "a full disk" 1 "write /work/x: No space left on device"
 is_net "a full disk, curl's words" 1 "curl: (23) Failure writing output to destination"
 is_net "the engine is gone" 1 "failed to connect to the docker API: connection refused"
 is_net "apvm's own limit" 1 "the build took longer than 3600 s"
+is_net "a refused connection" 0 "curl error 7 while downloading https://api.github.com/x: Failed to connect to api.github.com:443 after 0 ms: Could not connect to server"
+
+# host_of NAME WANTED MESSAGE — the host that a failure with MESSAGE is about.
+host_of() {
+	echo "{\"message\": \"See https://getcomposer.org/root-version. $3\"}" >"$WORK/apvm-container/builds/build.json"
+	check "$1" "$2 status 0" "$(call builds.sh failed_host | xargs)"
+}
+host_of "Composer's host" codeload.github.com "curl error 7 while downloading https://codeload.github.com/x/y: Failed to connect"
+host_of "curl's host" getcomposer.org "curl: (7) Failed to connect to getcomposer.org port 443: Could not connect to server"
+host_of "a name that is not known" repo.packagist.org "curl: (6) Could not resolve host: repo.packagist.org"
+host_of "npm's host" registry.npmjs.org "npm error request to https://registry.npmjs.org/a failed, reason: ETIMEDOUT"
+host_of "Alpine's host" dl-cdn.alpinelinux.org "WARNING: fetching https://dl-cdn.alpinelinux.org/alpine/v3.23/main: temporary error (try again later)"
+host_of "no host" api.github.com "HTTP/2 429 "
 
 # apvm's stand-in fails until it was called $GOOD times
 cat >"$WORK/bin/apvm" <<'SH'
@@ -149,15 +175,23 @@ said=$(built 2 "npm error code ETIMEDOUT")
 has "a failed download: twice" '^calls 2$' "$said"
 has "a failed download: told" '::warning title=Built again' "$said"
 has "a failed download: its zip" '^/out/a.zip$' "$said"
+has "a failed download: the network" '^address of api.github.com$' "$said"
+has "a failed download: no image to ask from" 'no image' "$said"
+IMAGES='alpine:3\nlocalhost/apvm-build:0-base\nlocalhost/apvm-build:0-php7.4\n'
+said=$(built 2 "npm error code ETIMEDOUT")
+has "a failed download: from a container" '^docker run --rm localhost/apvm-build:0-base sh -c ' "$said"
+has "a failed download: a container that fails is no matter" '^/out/a.zip$' "$said"
 said=$(built 3 "npm error code ETIMEDOUT")
 has "two failed downloads: no third" '^calls 2$' "$said"
 has "two failed downloads" 'Build failed' "$said"
 said=$(built 2 "No space left on device")
 has "another failure: once" '^calls 1$' "$said"
+check "another failure: nothing about the network" 0 "$(grep -c '^address of' <<<"$said" || true)"
 has "another failure" 'Build failed' "$said"
 
-# compared DIFFERENT — runs `compare` with stand-ins for all that needs a network. Of the
-# builds in a container the first DIFFERENT ones hold something else than the system's.
+# compared DIFFERENT [SYSTEM [NAME]] — runs `compare` with stand-ins for all that needs a
+# network, as on a SYSTEM of `uname`. Of the builds in a container the first DIFFERENT ones
+# hold something else than the system's, in a file with NAME.
 compared() {
 	local builds="$WORK/builds-functions.sh"
 	: >"$CALLS"
@@ -168,7 +202,8 @@ image_composer() { :; }
 commit() { :; }
 in_container() { :; }
 php() { echo 8.3; }
-unpack() { rm -rf "$2" && mkdir -p "$2" && cp "$1" "$2/file"; }
+uname() { echo "$SYSTEM"; }
+unpack() { rm -rf "$2" && mkdir -p "$2" && cp "$1" "$2/$(grep -q same "$1" && echo file || echo "$NAME")"; }
 build() {
 	echo '{"container": {"php": "8.3"}}' >"$WORK/build.json"
 	echo same >"$WORK/zip"
@@ -178,7 +213,7 @@ build() {
 }
 compare
 SH
-	DIFFERENT=$1 PATH="$WORK/bin:$PATH" bash "$WORK/stand-ins.sh" "$builds" 2>&1 &&
+	DIFFERENT=$1 SYSTEM=${2:-Linux} NAME=${3:-file} PATH="$WORK/bin:$PATH" bash "$WORK/stand-ins.sh" "$builds" 2>&1 &&
 		echo "status 0" || echo "status $?"
 }
 said=$(compared 0)
@@ -188,6 +223,8 @@ said=$(compared 1)
 has "a library released in between" '^status 0$' "$said"
 has "a library released in between: told" 'Compared again' "$said"
 has "two results" 'Two results' "$(compared 2)"
+has "Windows: the same names" '^status 0$' "$(compared 2 MINGW64_NT-10.0)"
+has "Windows: a file is missing" 'Two results' "$(compared 2 MINGW64_NT-10.0 another)"
 
 # --- pins.sh ----------------------------------------------------------------------------
 check "versions" "7.4 8.0 8.1 8.2 8.3 8.4 8.5 status 0" "$(call pins.sh versions | tr '\n' ' ' | sed 's/ $//')"

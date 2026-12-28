@@ -50,6 +50,11 @@ is_linux() {
 	[ "$(uname -s)" = Linux ]
 }
 
+# is_windows — whether this is Git's bash.
+is_windows() {
+	case "$(uname -s)" in MINGW* | MSYS*) ;; *) return 1 ;; esac
+}
+
 # use_session — lets this shell's programs find the user's own systemd, whether or
 # not they run in a login session, which would say so. Only for Podman on Linux.
 use_session() {
