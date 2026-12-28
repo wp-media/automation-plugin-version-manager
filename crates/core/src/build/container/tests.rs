@@ -11,8 +11,8 @@ use zip::write::SimpleFileOptions;
 
 use super::*;
 use crate::build::plugins::{
-    BackWPupBuilder, BuildArtifact, BuildVariant, ImagifyBuilder, ToolDependency, VersionOverride,
-    WpRocketBuilder,
+    BackWPupBuilder, BuildArtifact, BuildVariant, ImagifyBuilder, PrivateLibrary, ToolDependency,
+    VersionOverride, WpRocketBuilder,
 };
 use crate::build::progress::{ClosureReporter, ProgressReporter};
 use crate::build::stand_ins::{StandIns, in_child, in_child_with};
@@ -23,6 +23,8 @@ use crate::git::testutil::git;
 use crate::process::test_support::{
     assert_all_gone, during, jump, lines, lines_written, must_end, recorded_pids, runtime,
 };
+
+pub(crate) mod private_libraries;
 
 /// The date of the commits.
 const DATE: &str = "2026-01-02T03:04:05";
@@ -82,6 +84,8 @@ struct Scripted {
     subdirectory: Option<&'static str>,
     /// [`Builder::supports_container`].
     supported: bool,
+    /// [`Builder::private_libraries`].
+    libraries: &'static [PrivateLibrary],
 }
 
 impl Scripted {
@@ -92,6 +96,7 @@ impl Scripted {
             zips: vec![(None, "p-1.2.zip")],
             subdirectory: None,
             supported: true,
+            libraries: &[],
         }
     }
 
@@ -173,6 +178,9 @@ impl Builder for Scripted {
     }
     fn supports_container(&self) -> bool {
         self.supported
+    }
+    fn private_libraries(&self) -> &'static [PrivateLibrary] {
+        self.libraries
     }
     fn container_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
         let step = |command: &&'static str| BuildStep::new(*command, *command);
@@ -1162,6 +1170,7 @@ fn every_plugin_gets_the_php_of_its_own_header() {
             wanted: None,
             limit: None,
             untrusted: false,
+            token: None,
         };
         let php = build.php().map_err(|error| failure(error).to_string());
         (php, warned.lock().unwrap().take())

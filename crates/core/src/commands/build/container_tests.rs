@@ -26,7 +26,7 @@ use super::from_repo_tests::{pr_json, repo_json};
 use super::{BuildCommand, BuildOutput, BuildRequest, VersionLookup};
 use crate::build::container::tests::{main_file, working_docker, zip_of};
 use crate::build::plugins::{
-    BuildArtifact, BuildVariant, Builder, ContainerArtifact, VersionRequirement,
+    BuildArtifact, BuildVariant, Builder, ContainerArtifact, PrivateLibrary, VersionRequirement,
 };
 use crate::build::progress::{BuildEvent, BuildStep, ClosureReporter};
 use crate::build::stand_ins::in_child;
@@ -64,6 +64,18 @@ pub(super) struct BothBuilder {
     system_only: bool,
     /// It cannot be built on this platform.
     container_only: bool,
+    /// The private libraries it needs in a container.
+    libraries: &'static [PrivateLibrary],
+}
+
+impl BothBuilder {
+    /// One that builds both ways and needs `libraries` in a container.
+    pub(super) fn needing(libraries: &'static [PrivateLibrary]) -> Self {
+        Self {
+            libraries,
+            ..Self::default()
+        }
+    }
 }
 
 /// The variants to build for a request of `variants`.
@@ -135,6 +147,9 @@ impl Builder for BothBuilder {
     fn supports_container(&self) -> bool {
         !self.system_only
     }
+    fn private_libraries(&self) -> &'static [PrivateLibrary] {
+        self.libraries
+    }
     fn container_commands(&self, _: &BuildContext, _: &str, variants: &[&str]) -> Vec<BuildStep> {
         if self.stalls {
             // Ends after two minutes, should its test be killed
@@ -178,7 +193,9 @@ pub(super) struct Stage {
     /// What GitHub answers before its usual answers: a path and the JSON.
     pub(super) github: Vec<(String, String)>,
     /// Apvm runs in a container.
-    inside: bool,
+    pub(super) inside: bool,
+    /// Apvm's GitHub token.
+    pub(super) token: Option<String>,
 }
 
 /// Which variants, by name, from where.
@@ -190,7 +207,7 @@ pub(super) fn both(from: ArtifactOrigin) -> Origins {
 }
 
 /// All that is known of a container of a build just made.
-const DOCKER: Option<ContainerOrigin> = Some(ContainerOrigin {
+pub(super) const DOCKER: Option<ContainerOrigin> = Some(ContainerOrigin {
     php: Some(Php::V8_1),
     engine: Some(Kind::Docker),
 });
@@ -239,6 +256,7 @@ impl Stage {
             lookup: VersionLookup::Ends(None),
             github: Vec::new(),
             inside: false,
+            token: None,
         }
     }
 
@@ -272,7 +290,8 @@ impl Stage {
             ("/repos/jay/plugin", 200, &plugin),
         ]);
         let github = client_routes(&routes);
-        let config = Config::new(self.cache.path().to_path_buf());
+        let mut config = Config::new(self.cache.path().to_path_buf());
+        config.github_token = self.token.clone();
         let store = Some(Arc::clone(&self.store));
         let mut command = BuildCommand::new(&github, &self.registry, &config, store)
             .with_target_url(file_url(&self.origin))
@@ -360,7 +379,7 @@ pub(super) fn on_system() -> BuildRequest {
 }
 
 /// `main`, built in a container of Docker.
-fn in_container() -> BuildRequest {
+pub(super) fn in_container() -> BuildRequest {
     on_system().container(Some(ContainerRequest::new().engine(Some(Kind::Docker))))
 }
 
@@ -373,7 +392,7 @@ pub(super) fn at(git_ref: &str, request: BuildRequest) -> BuildRequest {
 }
 
 /// The same request with its version known before the clone.
-fn pinned(request: BuildRequest) -> BuildRequest {
+pub(super) fn pinned(request: BuildRequest) -> BuildRequest {
     request.version(Some(VERSION.to_string()))
 }
 
@@ -581,7 +600,7 @@ fn the_assets_of_a_release_are_the_same_for_both_and_need_no_engine() {
 
 /// Check that release 1.0.0 is downloaded, by each of its names, whatever was
 /// asked for: into the one entry it has in the cache, without an engine.
-async fn assert_downloads(stage: &mut Stage) {
+pub(super) async fn assert_downloads(stage: &mut Stage) {
     for (git_ref, request, is_warm, origin) in [
         ("release:v1.0.0", in_container(), true, Downloaded),
         ("release:v1.0.0", in_container(), false, Cache),
@@ -851,7 +870,7 @@ fn a_version_with_no_room_for_the_mark_is_built_but_not_cached() {
 // ---- what is not possible ---------------------------------------------------
 
 /// Why a build in a container was refused.
-fn reason(refused: Result<BuildOutput>) -> &'static str {
+pub(super) fn reason(refused: Result<BuildOutput>) -> &'static str {
     match refused {
         Err(Error::Container { error, .. }) => error.reason(),
         other => panic!("not about the container: {other:?}"),

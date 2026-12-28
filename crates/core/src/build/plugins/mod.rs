@@ -315,6 +315,17 @@ pub struct ContainerArtifact {
     pub glob: String,
 }
 
+/// A library of a plugin that only a private repository has
+/// ([`Builder::private_libraries`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateLibrary {
+    /// Its name for Composer, `vendor/package`.
+    pub package: &'static str,
+    /// Its repository on github.com, `owner/name`, written as in the plugin's
+    /// `composer.json`. No two of a plugin may have the same `name`.
+    pub repo: &'static str,
+}
+
 // =============================================================================
 // Builder Trait
 // =============================================================================
@@ -957,6 +968,27 @@ pub trait Builder: Send + Sync {
         _variants: &[&str],
     ) -> Vec<ContainerArtifact> {
         Vec::new()
+    }
+
+    /// Get the private libraries that Composer needs for a build in a
+    /// container.
+    ///
+    /// apvm fetches them on this machine, with its GitHub token, and copies
+    /// them in; the token stays outside. Code that is not trusted gets them
+    /// too, once it is approved, with fewer branches. So this is a fixed list:
+    /// one that the plugin's files named could ask for any private repository.
+    ///
+    /// Only a Composer that runs with `COMPOSER_HOME=/work/composer` and
+    /// without `--prefer-dist` finds them. It clones them, so
+    /// [`container_commands`](Self::container_commands) must replace each in
+    /// `vendor` by its archive (`git archive`) before a zip is made: a clone has
+    /// its `.git` and the files that `export-ignore` keeps out of an archive.
+    ///
+    /// # Default
+    ///
+    /// Returns an empty list: nothing is fetched.
+    fn private_libraries(&self) -> &'static [PrivateLibrary] {
+        &[]
     }
 
     /// Validate requested variants.
