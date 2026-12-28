@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Apvm, ApvmCache, JsReleaseSelector } from '../index.js';
-import type { ApvmConfig, BuildFromOptions, JsBuildEvent, JsContainerError, JsContainerOrigin } from '../index.js';
+import type { ApvmConfig, BuildFromOptions, BuildOptions, JsBuildEvent, JsContainerError, JsContainerOrigin } from '../index.js';
 import { removeBestEffort } from './cleanup.js';
 import { hasStage, staged, started, TEST_TIMEOUT_MS } from './container-lab.js';
 import { stopAll } from './processes.js';
@@ -35,6 +35,9 @@ async function refusal(call: Promise<unknown>): Promise<Refusal> {
 
 /** Never written: no call that names it delivers anything. */
 const OUT = join(tmpdir(), 'apvm-container-unused-output');
+
+/** What a call that builds says of `containerEngine`. */
+const ENGINE_OF_INSTANCE = '`containerEngine` is an option of the instance, not of one build';
 
 /** A call's `container` option. */
 type Asked = boolean | null | undefined;
@@ -132,6 +135,60 @@ describe('where a build runs', () => {
     expect(ApvmCache.open(config).dir()).toBe(process.env.APVM_CACHE_DIR);
   });
 
+  it('refuses anything but `container` as the last argument of a positional method', async () => {
+    const apvm = await Apvm.create({});
+    const calls = {
+      buildFromPr: (options: never) => apvm.buildFromPr('backwpup', 1, OUT, undefined, undefined, undefined, options),
+      buildFromBranch: (options: never) => apvm.buildFromBranch('backwpup', 'develop', OUT, undefined, undefined, undefined, options),
+      buildFromTag: (options: never) => apvm.buildFromTag('backwpup', 'v1.0', OUT, undefined, undefined, undefined, options),
+      buildFromCommit: (options: never) => apvm.buildFromCommit('backwpup', 'abc1234', OUT, undefined, undefined, undefined, options),
+    };
+    const { signal } = new AbortController();
+    const more = '(expected container); only `build()` takes more, such as `signal` and `timeoutMs`';
+    const wrongs: [unknown, string][] = [
+      [true, 'options must be an object, got a boolean'],
+      ['container', 'options must be an object, got a string'],
+      [[], 'options must be an object, got an array'],
+      [new Map([['container', true]]), 'options must be a plain object'],
+      [Object.create({ container: true }), 'options must be a plain object'],
+      [{ contaner: true }, `options: unknown option \`contaner\` ${more}`],
+      [{ container: true, signal }, `options: unknown option \`signal\` ${more}`],
+      [{ container: 'true' }, 'options: `container` must be a boolean, got a string'],
+      [{ container: true, containerEngine: 'podman' }, ENGINE_OF_INSTANCE],
+    ];
+    for (const [method, call] of Object.entries(calls)) {
+      for (const [wrong, message] of wrongs) {
+        // Thrown before anything is asked, as `build()` throws for a wrong type.
+        const code = 'InvalidArg';
+        expect(() => call(wrong as never), `${method} ${message}`).toThrow(
+          expect.objectContaining({ code, message: expect.stringContaining(message) }),
+        );
+      }
+    }
+    const thrown = new Error('mine');
+    const throws = { get container() { throw thrown; } };
+    expect(() => calls.buildFromPr(throws as never)).toThrow(thrown);
+  });
+
+  it('refuses an engine for one build, which is a choice of the instance', async () => {
+    const containerEngine = 'podman' as never;
+    const apvm = await Apvm.create({ container: true, containerEngine: 'docker' });
+    const build = { project: 'backwpup', gitRef: 'pr:1', container: true };
+    const calls = [
+      apvm.build({ ...build, outputDir: OUT, containerEngine }),
+      apvm.warmCache({ ...build, containerEngine }),
+    ];
+    for (const { code, message } of await Promise.all(calls.map(refusal))) {
+      expect([code, message]).toStrictEqual(['InvalidArg', expect.stringContaining(ENGINE_OF_INSTANCE)]);
+    }
+    const install = { project: 'backwpup', gitRef: 'pr:1', variants: ['free'], containerEngine };
+    const refused = await refusal(apvm.installBuild(apvm.sites(), { sites: ['nowhere'] }, install as never));
+    expect([refused.code, refused.message]).toStrictEqual(['InvalidArg', expect.stringContaining('containerEngine')]);
+    // Absent, as every option: refused later, for the container itself.
+    const nothing = await refusal(apvm.build({ ...build, outputDir: OUT, containerEngine: null as never }));
+    expect(nothing.code).toBe('ContainerFailed');
+  });
+
   it('throws for another type, as other options do', async () => {
     const apvm = await Apvm.create({});
     for (const wrong of ['true', 1, {}]) {
@@ -170,6 +227,9 @@ it('is typed', () => {
   const options: BuildFromOptions[] = [{}, { container: null }, { container: false }];
   // @ts-expect-error — not a boolean.
   options.push({ container: 'yes' });
+  // @ts-expect-error — an option of the instance.
+  const build: BuildOptions = { project: '', gitRef: '', outputDir: '', containerEngine: 'podman' };
+  expect(build).toHaveProperty('containerEngine');
   const origins: JsContainerOrigin[] = [
     { php: null, engine: null },
     { php: '7.4', engine: 'docker' },

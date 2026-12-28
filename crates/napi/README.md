@@ -219,7 +219,7 @@ console.log(output.container); // { php: '7.4', engine: 'docker' }
 |---|---|
 | `container` in the options of `build()`, `warmCache()` and `installBuild()`, and in the last argument of [`buildFrom*()`](#convenience-methods) | `true`: in a container; `false`: on this system; absent or `null`: the instance's default |
 | `container` in [`ApvmConfig`](#apvmconfig) | The instance's default (`false` if absent) |
-| `containerEngine` in `ApvmConfig` | `'docker'` or `'podman'`: the only one to use. Absent: the first that can be used, Docker before Podman |
+| `containerEngine` in `ApvmConfig` | `'docker'` or `'podman'`: the only one to use. Absent: the first that can be used, Docker before Podman. Only there: a call that builds refuses it (`InvalidArg`) |
 
 The CLI's settings (`apvm config set container …`) are not read.
 
@@ -346,7 +346,7 @@ console.log(output.license, output.result.artifacts[0].filename); // 'reseller' 
 | `buildFromTag(project, tag, outputDir, version?, variants?, onProgress?, options?)` | `tag:{tag}` |
 | `buildFromCommit(project, commit, outputDir, version?, variants?, onProgress?, options?)` | `commit:{commit}` |
 
-All return `Promise<JsBuildOutput>`. `options` is `{ container?: boolean | null }` (see [Builds in a container](#builds-in-a-container)); `build()` has all the others.
+All return `Promise<JsBuildOutput>`. `options` is `{ container?: boolean | null }` (see [Builds in a container](#builds-in-a-container)); anything but a plain object, and any other key, throws `InvalidArg`. `build()` has all the others, such as `signal`.
 
 ### Cache Warming
 
@@ -712,6 +712,7 @@ interface BuildOptions {
   timeoutMs?: number | null;     // Limit of the whole build, a wait for an identical one included, whole milliseconds, 1 to 86400000 (default 3600000 = 1 h; see Time limits); null = default
   stepTimeoutMs?: number | null; // Limit of each step, same unit and range (default 1800000 = 30 min); null = default
   container?: boolean | null;    // Run the build commands in a throwaway container (see Builds in a container); null = absent: the instance's default
+  containerEngine?: never;       // Not a build option: any value but null rejects with InvalidArg (set it on the instance, see ApvmConfig)
   signal?: AbortSignal | null;   // Cancels the build when it aborts (BuildCancelled; see Cancelling); null = absent
 }
 ```
@@ -733,6 +734,7 @@ interface WarmOptions {
   timeoutMs?: number | null;     // As BuildOptions, the cache write included
   stepTimeoutMs?: number | null; // As BuildOptions; the cache write is a step too
   container?: boolean | null;    // As BuildOptions; only builds with the same choice are served from it
+  containerEngine?: never;       // Not a warm option either, as in BuildOptions
   signal?: AbortSignal | null;   // As BuildOptions
 }
 ```

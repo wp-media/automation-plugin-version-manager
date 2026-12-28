@@ -9,10 +9,13 @@
 use apvm_core::container::image::Cost;
 use apvm_core::container::{Kind, inside_container};
 use apvm_core::{ContainerOrigin, ContainerRequest, Placement};
-use napi::bindgen_prelude::{Either, Null};
+use napi::bindgen_prelude::{Either, FromNapiValue, Null, Unknown};
+use napi::{Env, sys};
 use napi_derive::napi;
 
+use crate::cache_input::{Field, check_keys, read_bool, read_plain};
 use crate::config::ApvmConfig;
+use crate::error::invalid_arg;
 
 /// What an instance does when a call does not say where to build: the
 /// `container` and `containerEngine` of its config. apvm's own config file is
@@ -85,9 +88,17 @@ impl ContainerDefaults {
 /// Why a `containerEngine` is refused.
 const WRONG_ENGINE: &str = "`containerEngine` must be 'docker' or 'podman'";
 
+/// Why a call that builds refuses `containerEngine`: it would otherwise use
+/// another engine than the one it names.
+pub(crate) const ENGINE_OF_INSTANCE: &str = "`containerEngine` is an option of the instance, not \
+     of one build: give it to `Apvm.create()` or `Apvm.createWithTokenResolution()`";
+
 /// The options that `buildFromPr()`, `buildFromBranch()`, `buildFromTag()` and
 /// `buildFromCommit()` take after their positional arguments. `build()` has
 /// them all.
+///
+/// Anything but a plain object, and any other key, throws `InvalidArg`: a
+/// build must not run on this system because `container` was misspelled.
 ///
 /// # TypeScript
 ///
@@ -98,12 +109,72 @@ const WRONG_ENGINE: &str = "`containerEngine` must be 'docker' or 'podman'";
 ///   { container: true },
 /// );
 /// ```
-#[napi(object)]
+// Read by hand below: napi would take `true` or a list, and ignore other keys.
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Default)]
 pub struct BuildFromOptions {
     /// Run the build commands in a throwaway container, as `BuildOptions`'
     /// `container`. `null` is absent.
     pub container: Option<Either<bool, Null>>,
+}
+
+impl FromNapiValue for BuildFromOptions {
+    /// The options, or an `InvalidArg` error with [`Self::read`]'s message.
+    ///
+    /// # Safety
+    ///
+    /// `env` and `value` are live, on `env`'s JS thread.
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: the caller's promise, passed on.
+        let options = unsafe { Unknown::from_napi_value(env, value) }?;
+        Self::read(options).map_err(|message| invalid_arg(&Env::from_raw(env), &message))
+    }
+}
+
+impl BuildFromOptions {
+    /// Read them strictly, as the cache's options ([`crate::cache_input`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - The argument
+    ///
+    /// # Errors
+    ///
+    /// A message for what is not a plain object, has another key
+    /// ([`check_build_from_keys`]) or a `container` that is no boolean.
+    fn read(options: Unknown<'_>) -> Result<Self, String> {
+        let Some((object, keys)) = read_plain(Some(options), BUILD_FROM)? else {
+            return Ok(Self::default());
+        };
+        check_build_from_keys(&keys)?;
+        let container = match read_bool(&object, "container", BUILD_FROM)? {
+            Field::Value(container) => Some(Either::A(container)),
+            Field::Absent | Field::Empty => None,
+        };
+        Ok(Self { container })
+    }
+}
+
+/// [`BuildFromOptions`], for messages.
+const BUILD_FROM: &str = "buildFrom…() options";
+
+/// Refuse any key of [`BuildFromOptions`] but `container`, and say where the
+/// others belong (pure).
+///
+/// # Arguments
+///
+/// * `keys` - The keys given
+///
+/// # Errors
+///
+/// A message naming the first other key.
+fn check_build_from_keys(keys: &[String]) -> Result<(), String> {
+    if keys.iter().any(|key| key == "containerEngine") {
+        return Err(ENGINE_OF_INSTANCE.to_string());
+    }
+    check_keys(keys, &["container"], BUILD_FROM).map_err(|unknown| {
+        format!("{unknown}; only `build()` takes more, such as `signal` and `timeoutMs`")
+    })
 }
 
 /// The container that a build's artifacts were made in (`JsBuildOutput`'s
@@ -288,6 +359,27 @@ mod tests {
             // Also when nothing asks for a container yet
             assert!(defaults(Some(false), Some(wrong)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_positional_build_takes_container_and_says_where_the_rest_belongs() {
+        let check = |keys: &[&str]| {
+            let keys: Vec<_> = keys.iter().map(ToString::to_string).collect();
+            check_build_from_keys(&keys)
+        };
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&["container"]), Ok(()));
+        for wrong in ["contaner", "signal", "Container", ""] {
+            assert_eq!(
+                check(&["container", wrong]),
+                Err(format!(
+                    "buildFrom…() options: unknown option `{wrong}` (expected container); only \
+                     `build()` takes more, such as `signal` and `timeoutMs`"
+                ))
+            );
+        }
+        let engine = check(&["contaner", "containerEngine"]);
+        assert_eq!(engine, Err(ENGINE_OF_INSTANCE.to_string()));
     }
 
     #[test]

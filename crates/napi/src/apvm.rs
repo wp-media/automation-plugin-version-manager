@@ -28,7 +28,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, check_token_option, resolve_config};
-use crate::container::{BuildFromOptions, ContainerDefaults};
+use crate::container::{BuildFromOptions, ContainerDefaults, ENGINE_OF_INSTANCE};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option, longer_hint};
 use crate::license::{self, Given, StoredLicense, Unquoted};
 use crate::progress::JsProgressReporter;
@@ -525,8 +525,9 @@ impl Apvm {
     ///   (the message never repeats the name: it may be a key), another
     ///   option beside it holds a stored key, the project takes none or the
     ///   license file is refused, `timeoutMs` or
-    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
-    ///   `signal` is not an `AbortSignal`
+    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000,
+    ///   `containerEngine` is given (it belongs to the instance), or `signal`
+    ///   is not an `AbortSignal`
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
     ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
     ///   `err.commit` (each `null` when unknown): retry with
@@ -627,7 +628,8 @@ impl Apvm {
     /// without a token, both fork approvals, a time limit out of range, a
     /// `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
     /// another repository are never cached, a `license`: the cache never
-    /// gets one), `BuildTimedOut` at a time limit, `ContainerUnavailable` and
+    /// gets one, a `containerEngine`: it belongs to the instance),
+    /// `BuildTimedOut` at a time limit, `ContainerUnavailable` and
     /// `ContainerFailed` for a build in a container,
     /// `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
     /// build, or I/O errors, and for a fork PR not owned by the project
@@ -696,7 +698,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
-    /// * `options` - Optional: whether to build in a container
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -745,6 +748,7 @@ impl Apvm {
                 timeout_ms: None,
                 step_timeout_ms: None,
                 container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -763,7 +767,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
-    /// * `options` - Optional: whether to build in a container
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -807,6 +812,7 @@ impl Apvm {
                 timeout_ms: None,
                 step_timeout_ms: None,
                 container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -825,7 +831,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
-    /// * `options` - Optional: whether to build in a container
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -869,6 +876,7 @@ impl Apvm {
                 timeout_ms: None,
                 step_timeout_ms: None,
                 container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -887,7 +895,8 @@ impl Apvm {
     /// * `version` - Optional version (BackWPup defaults to `9.99.99`)
     /// * `variants` - Optional variant filter
     /// * `on_progress` - Optional progress callback
-    /// * `options` - Optional: whether to build in a container
+    /// * `options` - Optional: whether to build in a container. Anything but a
+    ///   plain object, and any other key, throws `InvalidArg`
     ///
     /// # TypeScript
     ///
@@ -931,6 +940,7 @@ impl Apvm {
                 timeout_ms: None,
                 step_timeout_ms: None,
                 container: options.and_then(|options| options.container),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -1006,6 +1016,7 @@ impl Apvm {
                 step_timeout_ms: None,
                 // A download is no build, whatever the instance's default
                 container: Some(Either::A(false)),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -1089,6 +1100,7 @@ impl Apvm {
                 step_timeout_ms: None,
                 // A download is no build, whatever the instance's default
                 container: Some(Either::A(false)),
+                container_engine: None,
                 signal: None,
             },
             on_progress,
@@ -1149,7 +1161,7 @@ impl Apvm {
 /// The message of an `InvalidArg` rejection: both fork approvals, a
 /// relative `repoPath`, `includeUncommitted: true` without `repoPath`, an
 /// invalid `fromRepo`, `fromRepo` with `repoPath`, `fromRepo` with a
-/// `release:` `gitRef`, or a time limit out of range.
+/// `release:` `gitRef`, a `containerEngine`, or a time limit out of range.
 fn build_request(
     options: BuildOptions<'_>,
     containers: ContainerDefaults,
@@ -1164,6 +1176,9 @@ fn build_request(
         given(options.from_repo),
         &options.git_ref,
     )?;
+    if given(options.container_engine).is_some() {
+        return Err(ENGINE_OF_INSTANCE.to_string());
+    }
     let limits = build_limits(options.timeout_ms, options.step_timeout_ms)?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
@@ -1205,6 +1220,8 @@ fn texts_beside_license(options: &BuildOptions<'_>, registry: &ProjectRegistry) 
         timeout_ms: _,
         step_timeout_ms: _,
         container: _,
+        // Refused, and never quoted
+        container_engine: _,
         signal: _,
     } = options;
     let nullable = |option: &'static str, value: &Option<Either<String, Null>>| {
@@ -1245,7 +1262,8 @@ fn texts_beside_license(options: &BuildOptions<'_>, registry: &ProjectRegistry) 
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
 /// `fromRepo` (not `null`): such builds are never cached, a `license` (not
-/// `null`, and never quoted), or a time limit out of range.
+/// `null`, and never quoted), a `containerEngine`, or a time limit out of
+/// range.
 fn warm_request(
     options: WarmOptions<'_>,
     containers: ContainerDefaults,
@@ -1260,6 +1278,9 @@ fn warm_request(
         given(options.approved_fork_commit),
         given(options.trust_fork),
     )?;
+    if given(options.container_engine).is_some() {
+        return Err(ENGINE_OF_INSTANCE.to_string());
+    }
     let limits = build_limits(options.timeout_ms, options.step_timeout_ms)?;
     Ok(
         apvm_core::WarmRequest::new(options.project, options.git_ref)
@@ -1432,6 +1453,7 @@ mod tests {
             timeout_ms: None,
             step_timeout_ms: None,
             container: None,
+            container_engine: None,
             signal: None,
         }
     }
@@ -1450,6 +1472,7 @@ mod tests {
             timeout_ms: None,
             step_timeout_ms: None,
             container: None,
+            container_engine: None,
             signal: None,
         }
     }
@@ -1509,6 +1532,19 @@ mod tests {
         options.step_timeout_ms = Some(Either::A(f64::NAN));
         let err = warm_request(options).unwrap_err();
         assert!(err.starts_with("`stepTimeoutMs` must be"), "{err}");
+    }
+
+    #[test]
+    fn builds_and_warms_refuse_an_engine_of_their_own() {
+        let podman = || Some(Either::A("podman".to_string()));
+        let mut build = build_options(None, None);
+        let mut warm = warm_options(None, None);
+        (build.container_engine, warm.container_engine) = (podman(), podman());
+        assert_eq!(build_request(build).unwrap_err(), ENGINE_OF_INSTANCE);
+        assert_eq!(warm_request(warm).unwrap_err(), ENGINE_OF_INSTANCE);
+        let mut build = build_options(None, None);
+        build.container_engine = Some(Either::B(Null));
+        assert!(build_request(build).is_ok(), "null is absent");
     }
 
     #[test]

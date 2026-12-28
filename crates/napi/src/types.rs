@@ -1058,6 +1058,13 @@ pub struct BuildOptions<'a> {
     /// builds on this system instead.
     pub container: Option<Either<bool, Null>>,
 
+    /// Not an option of a build: the engine is the instance's (`ApvmConfig`'s
+    /// `containerEngine`). Any value but `null` rejects with `InvalidArg`,
+    /// instead of using another engine. Typed `never`, so TypeScript refuses
+    /// every value.
+    #[napi(ts_type = "never")]
+    pub container_engine: Option<Either<String, Null>>,
+
     /// Any `AbortSignal`: cancels the build when it aborts. The build's
     /// processes are killed, its temporary workspace is removed, and the promise rejects with
     /// `BuildCancelled`. An abort before the promise settles always does,
@@ -1203,6 +1210,12 @@ pub struct WarmOptions<'a> {
     /// Warm with a build in a container, as `BuildOptions`' `container`. Only
     /// builds with the same choice are served from it. `null` is absent.
     pub container: Option<Either<bool, Null>>,
+
+    /// Not an option of a warm: the engine is the instance's (`ApvmConfig`'s
+    /// `containerEngine`). Any value but `null` rejects with `InvalidArg`,
+    /// instead of using another engine. Typed `never`, as `fromRepo`.
+    #[napi(ts_type = "never")]
+    pub container_engine: Option<Either<String, Null>>,
 
     /// Any `AbortSignal`: cancels the warm when it aborts, as `BuildOptions`'. A cache write
     /// under way ends on its own: what it stored is complete, or absent.
@@ -2233,8 +2246,9 @@ mod tests {
                     JsBuildEvent { reason: None, ..js }
                 }
                 "container_image" => {
-                    let bytes = js.image.as_ref().map(|i| (i.download, i.peak, i.kept));
-                    assert_eq!(bytes, Some((90e6, 370e6, 210e6)));
+                    let cost = js.image.as_ref().expect("a cost");
+                    let bytes = (cost.download, cost.peak, cost.kept);
+                    assert_eq!(bytes, (90e6, 370e6, 210e6));
                     JsBuildEvent { image: None, ..js }
                 }
                 other => panic!("unexpected kind {other}"),
