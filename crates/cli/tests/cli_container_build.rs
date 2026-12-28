@@ -225,6 +225,8 @@ fn an_image_that_is_there_costs_nothing_and_nothing_is_told_of_it() {
 fn a_build_that_is_not_asked_for_in_a_container_is_as_ever() {
     let lab = Lab::new();
     let engines = ["docker", "podman"].map(|name| lab.engine(name));
+    // `Output:` is told with links resolved once the folder is there
+    fs::create_dir(lab.out()).expect("the output folder");
     let (plain, errors) = lab.build(&[]);
     assert!(!plain.contains("ontainer"), "{plain}");
     assert_eq!(errors, "");
