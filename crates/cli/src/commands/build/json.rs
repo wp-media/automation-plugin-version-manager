@@ -25,7 +25,6 @@ use apvm_core::{
 };
 
 use super::approval::{Ask, BUILD_LIMITS, raise_advice};
-use super::container::system_advice;
 use super::{BuildArgs, BuildFailure, BuildSetup, SourceArgs, View, reference_line};
 use crate::commands::inventory::{Console, Failure, HINT, Note};
 use crate::commands::json::Reply;
@@ -493,9 +492,9 @@ pub(super) async fn reply(
     }
 }
 
-/// The failure of a build. What an option can do about it is told too, as a
-/// hint: raise the time limit it reached, or leave out the container. The text
-/// output has that in the error.
+/// The failure of a build. The option that raises the time limit it reached is
+/// told too, as a hint; the text output has that in the error. What helps when
+/// there was no container is the failure's own ([`Failure::command`]).
 ///
 /// # Arguments
 ///
@@ -521,8 +520,7 @@ fn failed(
         BuildFailure::NotApproved(message) => return Failure::NotApproved(message),
         BuildFailure::Core(error) => error,
     };
-    let advice = raise_advice(&error, &BUILD_LIMITS);
-    if let Some(advice) = advice.or_else(|| system_advice(&error).map(String::from)) {
+    if let Some(advice) = raise_advice(&error, &BUILD_LIMITS) {
         (console.err)(&format!("{advice}\n"));
         console.note(HINT, &advice);
     }

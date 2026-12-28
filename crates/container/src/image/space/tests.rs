@@ -143,6 +143,7 @@ fn an_image_needs_its_peak_and_a_reserve() {
         let before = Some(Space {
             free,
             needed,
+            reserve: 1024 * 1024 * 1024,
             path: Shown::line("/var/lib/docker"),
         });
         let error = Error::DiskFull {

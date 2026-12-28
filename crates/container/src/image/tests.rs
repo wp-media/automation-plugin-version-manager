@@ -496,6 +496,12 @@ fn a_full_disk_is_told_before_anything_is_downloaded() {
         // Told only after apvm's own leftovers went
         let steps = ["info", NAMELESS, NAMELESS, "info"];
         assert_eq!(changes_and_info(&setup), steps);
+
+        // Nor is anybody told what it would cost
+        let setup = with_full_disk(2);
+        let missing = setup.engine.missing(Php::V7_4).await;
+        assert_eq!(missing.expect_err("no room").reason(), "diskFull");
+        assert_eq!(changes_and_info(&setup), steps);
     });
 }
 

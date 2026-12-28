@@ -141,7 +141,7 @@ The key is absent when there are none.
 
 | Kind | From | Says |
 |---|---|---|
-| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, `Or use --no-container: …` (only for trusted code), the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
+| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, `Or use --no-container: …` (only for trusted code), `To choose no engine: apvm config unset container-engine`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
@@ -300,7 +300,7 @@ Image
 - `status` always exits 0. `problem` says why no engine can be used: `reason` is
   `insideContainer` (then `inside: true`), `noEngine`, `notRunning`, `noPermission`,
   `notDocker` (`docker` works with Podman or another engine) or `tooOld` (Podman before 4.0). More may
-  come: `message` says what to do;
+  come: `message` says what to do, with the command when a setting helps;
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
 - `other_engine` is installed too, and not looked at. `address` may be another machine's

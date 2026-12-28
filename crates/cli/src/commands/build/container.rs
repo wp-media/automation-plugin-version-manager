@@ -11,10 +11,10 @@ use clap::Args;
 use apvm_core::build::progress::BuildEvent;
 use apvm_core::container::image::Cost;
 use apvm_core::git::RefSource;
-use apvm_core::{ContainerOrigin, ContainerRequest, Error, Placement, Result};
+use apvm_core::{ContainerOrigin, ContainerRequest, Error, Placement};
 
 use super::json::BuildNotes;
-use crate::commands::container::ContainerSettings;
+use crate::commands::container::{ContainerSettings, engine_advice};
 
 /// Kind of the notice about the image that is made first, and its cost.
 const CONTAINER_IMAGE: &str = "container_image";
@@ -77,33 +77,29 @@ impl BuildContainerArgs {
     }
 
     /// Decide where the build runs: the option, else the config file, else this
-    /// system. Asks no engine, and looks for a container around apvm only when
-    /// that decides something.
+    /// system. Asks no engine, leaves it to the core to refuse one that nobody
+    /// knows (a release or a cached build needs none), and looks for a container
+    /// around apvm only when that decides something.
     ///
     /// # Arguments
     ///
     /// * `settings` - The config file's
     /// * `is_inside` - Tells whether apvm runs in a container
-    ///
-    /// # Errors
-    ///
-    /// [`ContainerSettings::engine`]'s, only for a build in a container.
-    pub fn place(
-        self,
-        settings: &ContainerSettings,
-        is_inside: impl FnOnce() -> bool,
-    ) -> Result<Placed> {
+    pub fn place(self, settings: &ContainerSettings, is_inside: impl FnOnce() -> bool) -> Placed {
         let asked = self.asked();
         let is_inside = asked.is_none() && settings.is_default && is_inside();
         let placement = Placement::choose(asked, settings.is_default, is_inside);
         let request = match placement {
-            Placement::Container => Some(ContainerRequest::new().engine(settings.engine()?)),
+            Placement::Container => Some(match settings.engine() {
+                Ok(engine) => ContainerRequest::new().engine(engine),
+                Err(_) => ContainerRequest::new().unknown_engine(),
+            }),
             Placement::System | Placement::SystemInsideContainer => None,
         };
-        Ok(Placed {
+        Placed {
             request,
             is_nested: placement == Placement::SystemInsideContainer,
-        })
+        }
     }
 }
 
@@ -150,6 +146,21 @@ fn image_text(cost: &Cost) -> String {
     )
 }
 
+/// What the user can do with apvm about a build that could not run in a
+/// container, a line each: set another engine ([`engine_advice`]), build here
+/// ([`system_advice`]).
+///
+/// # Arguments
+///
+/// * `error` - Why the build failed
+pub fn advice(error: &Error) -> Vec<&'static str> {
+    let engine = match error {
+        Error::Container { error, .. } => engine_advice(error),
+        _ => None,
+    };
+    engine.into_iter().chain(system_advice(error)).collect()
+}
+
 /// The way out of a build that could not run in a container: this system.
 ///
 /// # Arguments
@@ -160,7 +171,7 @@ fn image_text(cost: &Cost) -> String {
 ///
 /// `None` for any other failure, and whenever the code is not trusted: nobody
 /// is sent from a container to a build of such code on this system.
-pub fn system_advice(error: &Error) -> Option<&'static str> {
+fn system_advice(error: &Error) -> Option<&'static str> {
     let is_trusted = matches!(
         error,
         Error::Container {

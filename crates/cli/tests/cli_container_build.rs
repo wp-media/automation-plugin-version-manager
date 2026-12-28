@@ -276,10 +276,15 @@ fn an_engine_that_no_apvm_knows_stops_only_what_needs_one() {
     let docker = lab.engine("docker");
     let file = lab.sandbox.config_file();
     fs::create_dir_all(file.parent().expect("a directory")).expect("its directory");
+    lab.build(&["--container"]);
+    let before = calls(&docker);
     fs::write(&file, r#"{"container_engine": "ghp_FAKESECRET"}"#).expect("the file");
     lab.build(&[]);
+    // From the cache
+    let (cached, _) = lab.build(&["--container"]);
+    assert!(cached.contains("  Container: yes\n"), "{cached}");
     for args in [
-        lab.args(&["--container"]),
+        lab.args(&["--container", "--no-cache"]),
         vec!["container"],
         vec!["container", "clean"],
     ] {
@@ -288,12 +293,18 @@ fn an_engine_that_no_apvm_knows_stops_only_what_needs_one() {
             let out = lab.run(&args);
             assert_exit(&out, 1);
             let told = format!("{}{}", stdout(&out), stderr(&out));
-            let error = "container-engine in the config file is neither docker nor podman";
-            assert!(told.contains(error), "{args:?}: {told}");
+            assert!(
+                told.contains("is neither docker nor podman"),
+                "{args:?}: {told}"
+            );
+            assert!(
+                told.contains("apvm config unset container-engine"),
+                "{told}"
+            );
             assert!(!told.contains("SECRET"), "{told}");
         }
     }
-    assert_eq!(calls(&docker), 0);
+    assert_eq!(calls(&docker), before);
 }
 
 #[test]
@@ -347,6 +358,11 @@ fn without_an_engine_nothing_is_built_here_instead() {
         asked.ends_with(&format!(" and try again\n{WAY_OUT}\n")),
         "{asked}"
     );
+    // With `--json` too, after the error it is about
+    let json = refused(&lab.args(&["--container", "--json"]));
+    let error = json.find(stopped).expect("the error");
+    assert!(json.find(WAY_OUT).expect("told") > error, "{json}");
+    assert_eq!(json.matches(WAY_OUT).count(), 1, "{json}");
     // By default: the same, never silently on the system
     lab.set("container", "true");
     assert_eq!(refused(&lab.args(&[])), asked);
@@ -368,6 +384,9 @@ fn a_plugin_without_a_container_build_is_refused_but_for_its_releases() {
     assert_eq!(refused(&["branch:develop", "--container"]), not_supported);
     lab.set("container", "true");
     assert_eq!(refused(&["branch:develop"]), not_supported);
+    // Nor does an engine that nobody knows matter to a download
+    let unknown = r#"{"container": true, "container_engine": "nerdctl"}"#;
+    fs::write(lab.sandbox.config_file(), unknown).expect("the file");
     // Its repository is private: without a token that is as far as it gets, and
     // farther than the container. Whether `5.6.8` is a release nobody knows yet
     for args in [

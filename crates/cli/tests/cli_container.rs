@@ -321,9 +321,15 @@ fn every_call_of_an_engine_is_led_to_nowhere() {
 
 /// Run `apvm uninstall -y` of a copy in the sandbox.
 fn uninstall(sandbox: &Sandbox) -> Output {
+    uninstall_with(sandbox, &[])
+}
+
+/// [`uninstall`] with `more` arguments.
+fn uninstall_with(sandbox: &Sandbox, more: &[&str]) -> Output {
     let binary = sandbox.installed_copy();
     let mut command = sandbox.command_for(&binary);
-    command.args(["uninstall", "-y"]).env("PATH", path(sandbox));
+    command.args(["uninstall", "-y"]).args(more);
+    command.env("PATH", path(sandbox));
     let out = common::spawn_retrying_busy(|| {
         command
             .stdin(std::process::Stdio::null())
@@ -370,6 +376,24 @@ fn uninstall_tells_of_images_that_stay_and_removes_none() {
     engine(&sandbox, "docker");
     assert!(!stderr(&uninstall(&sandbox)).contains("Build images"));
     assert!(!stderr(&uninstall(&Sandbox::new())).contains("Build images"));
+}
+
+#[test]
+fn uninstall_looks_into_the_engine_that_the_user_chose() {
+    for more in [&[][..], &["--json"]] {
+        let sandbox = Sandbox::new();
+        let docker = engine_with_images(&sandbox, "docker");
+        engine_with_images(&sandbox, "podman");
+        assert_exit(
+            &run(&sandbox, &["config", "set", "container-engine", "podman"]),
+            0,
+        );
+        let out = uninstall_with(&sandbox, more);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(text.contains("Build images stay in podman: "), "{text}");
+        assert!(!text.contains("docker"), "{text}");
+        assert!(docker.calls().is_empty(), "{:?}", docker.calls());
+    }
 }
 
 #[test]

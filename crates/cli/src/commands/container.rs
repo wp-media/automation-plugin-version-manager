@@ -20,7 +20,8 @@ use super::json::Reply;
 mod json;
 mod settings;
 
-pub use settings::{ContainerSettings, engine_named};
+use settings::with_advice;
+pub use settings::{ContainerSettings, engine_advice, engine_named};
 
 /// Arguments for the `container` command.
 #[derive(Args, Debug)]
@@ -130,7 +131,7 @@ fn refused(error: Error) -> Failure {
             "nothing was removed: the chosen container engine {engine} is not installed \
              ('{engine}' is not on PATH; 'apvm config unset container-engine' chooses none)"
         ),
-        _ => error.to_string(),
+        _ => with_advice(&error),
     };
     Failure::Container {
         message,
@@ -182,7 +183,7 @@ fn problem_text(error: &Error) -> String {
             format!("{engine} (not usable)")
         }),
     };
-    let why = error.to_string().replace('\n', "\n  ");
+    let why = with_advice(error).replace('\n', "\n  ");
     format!("Container engine: {engine}\n  {why}\n")
 }
 

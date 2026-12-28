@@ -8,7 +8,7 @@
     "other_engine": null,
     "problem": {
       "reason": "notDocker",
-      "message": "docker works with Podman here, not with Docker, and a container build would lack a part of what keeps it apart from this machine: use Podman's own program (install 'podman', or choose it), or let docker work with Docker (DOCKER_HOST, docker context)"
+      "message": "docker works with Podman here, not with Docker, and a container build would lack a part of what keeps it apart from this machine: use Podman's own program (install 'podman', or choose it), or let docker work with Docker (DOCKER_HOST, docker context)\nTo choose Podman: apvm config set container-engine podman"
     },
     "images": [],
     "leftover_containers": 0,

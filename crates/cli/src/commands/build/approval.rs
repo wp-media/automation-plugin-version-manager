@@ -27,7 +27,7 @@ use apvm_core::projects::Project;
 use apvm_core::{Error, ForkApproval};
 use apvm_sites::printable;
 
-use super::container::system_advice;
+use super::container::advice;
 use crate::color::{self, Color};
 use crate::prompt;
 
@@ -50,8 +50,8 @@ pub enum BuildFailure {
 impl fmt::Display for BuildFailure {
     /// The core error's message, or the refusal's. A build stopped at a time
     /// limit also says how to raise it ([`limit_option`]), and one of trusted
-    /// code that could not run in a container how to do without
-    /// ([`system_advice`]); installs show the core error itself and
+    /// code that could not run in a container how to do without, or with which
+    /// setting ([`advice`]); installs show the core error itself and
     /// [`raise_advice`] beside it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -60,10 +60,9 @@ impl fmt::Display for BuildFailure {
                 if let Some(option) = limit_option(error, &BUILD_LIMITS) {
                     write!(f, " (raise it with {option} <SECS>)")?;
                 }
-                match system_advice(error) {
-                    Some(advice) => write!(f, "\n{advice}"),
-                    None => Ok(()),
-                }
+                advice(error)
+                    .iter()
+                    .try_for_each(|line| write!(f, "\n{line}"))
             }
             Self::NotApproved(message) => f.write_str(message),
         }

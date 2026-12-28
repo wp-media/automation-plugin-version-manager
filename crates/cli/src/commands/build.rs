@@ -759,7 +759,7 @@ impl BuildArgs {
         let license = self.license(&apvm.registry, setup.licenses, view)?;
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
-        let placed = self.container.place(setup.containers, inside_container)?;
+        let placed = self.container.place(setup.containers, inside_container);
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).

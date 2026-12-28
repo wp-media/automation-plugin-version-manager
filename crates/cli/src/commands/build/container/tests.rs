@@ -72,7 +72,7 @@ fn an_option_comes_before_the_config_file_and_that_before_the_system() {
         });
         let case = format!("{args:?}, {settings:?}, {is_inside}");
         let expected = Placed { request, is_nested };
-        assert_eq!(placed.expect("a place"), expected, "{case}");
+        assert_eq!(placed, expected, "{case}");
         assert_eq!(looked.get(), is_looked, "{case}");
     }
 }
@@ -83,18 +83,19 @@ fn the_engine_of_the_config_file_is_the_only_one_for_a_container_and_no_matter_e
     let wanted = Some(ContainerRequest::new().engine(Some(Kind::Podman)));
     let place = |args: BuildContainerArgs, keys: &[(ConfigKey, &str)]| {
         let placed = args.place(&settings(keys), || false);
-        placed.map(|placed| placed.request)
+        placed.request
     };
-    assert_eq!(place(CONTAINER, &[podman]).expect("one"), wanted);
+    assert_eq!(place(CONTAINER, &[podman]), wanted);
     let on = (ConfigKey::Container, "true");
-    assert_eq!(place(NOTHING, &[on, podman]).expect("one"), wanted);
-    assert_eq!(place(NOTHING, &[podman]).expect("the system"), None);
+    assert_eq!(place(NOTHING, &[on, podman]), wanted);
+    assert_eq!(place(NOTHING, &[podman]), None);
 
     let none = (ConfigKey::ContainerEngine, "nerdctl");
-    let error = place(CONTAINER, &[none]).expect_err("no engine");
-    assert!(error.to_string().contains("neither docker nor podman"));
-    assert_eq!(place(NOTHING, &[none]).expect("the system"), None);
-    assert_eq!(place(NO_CONTAINER, &[on, none]).expect("the system"), None);
+    let unknown = Some(ContainerRequest::new().unknown_engine());
+    assert_eq!(place(CONTAINER, &[none]), unknown);
+    assert_eq!(place(NOTHING, &[on, none]), unknown);
+    assert_eq!(place(NOTHING, &[none]), None);
+    assert_eq!(place(NO_CONTAINER, &[on, none]), None);
 }
 
 /// The event of a reference that is `source`.
@@ -192,6 +193,9 @@ fn only_trusted_code_is_sent_to_a_build_on_this_system() {
     ] {
         assert!(!failure(error, true).contains("--no-container"));
     }
+    // How to choose another engine helps with any code
+    let unknown = failure(Failure::UnknownEngine, true);
+    assert!(unknown.ends_with("apvm config unset container-engine"));
     // A step that failed is no problem of the container's
     assert_eq!(system_advice(&Error::Build("npm ci".into())), None);
 }

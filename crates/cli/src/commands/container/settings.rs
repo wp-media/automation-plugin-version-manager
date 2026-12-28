@@ -2,7 +2,7 @@
 //! which engine apvm works with ([`ContainerSettings`]).
 
 use apvm_config::ConfigFile;
-use apvm_core::container::Kind;
+use apvm_core::container::{Error as Failure, Kind};
 use apvm_core::{Error, Result};
 
 /// The settings `container` and `container-engine`. By default there is
@@ -51,6 +51,42 @@ impl ContainerSettings {
     }
 }
 
+/// The command that does what an engine's error advises: those texts are the
+/// same for Node.js, so they name none.
+///
+/// # Arguments
+///
+/// * `error` - Why there is no usable engine
+///
+/// # Returns
+///
+/// `None` when no setting helps.
+pub fn engine_advice(error: &Failure) -> Option<&'static str> {
+    match error {
+        Failure::NoEngine { wanted: Some(_) } => {
+            Some("To choose no engine: apvm config unset container-engine")
+        }
+        Failure::NotDocker { server: Some(name) } if name.as_str().starts_with("Podman") => {
+            Some("To choose Podman: apvm config set container-engine podman")
+        }
+        Failure::UnknownEngine => Some(
+            "To choose one: apvm config set container-engine docker (or podman); \
+             to choose none: apvm config unset container-engine",
+        ),
+        _ => None,
+    }
+}
+
+/// The text of an engine's error, with [`engine_advice`] on a line of its own.
+///
+/// # Arguments
+///
+/// * `error` - As there
+pub fn with_advice(error: &Failure) -> String {
+    let advice = engine_advice(error).map(|advice| format!("\n{advice}"));
+    format!("{error}{}", advice.unwrap_or_default())
+}
+
 /// The engine called `name`, exactly.
 ///
 /// # Arguments
@@ -87,6 +123,39 @@ mod tests {
             let mut file = ConfigFile::default();
             file.set(ConfigKey::Container, value.to_string());
             assert_eq!(ContainerSettings::of(&file).is_default, is_default);
+        }
+    }
+
+    #[test]
+    fn the_command_is_told_when_a_setting_helps() {
+        use apvm_core::container::shown::Shown;
+        let works_with = |server: &str| Failure::NotDocker {
+            server: Some(Shown::line(server)),
+        };
+        let none = "apvm config unset container-engine";
+        for (error, command) in [
+            (
+                Failure::NoEngine {
+                    wanted: Some(Kind::Podman),
+                },
+                Some(none),
+            ),
+            (Failure::NoEngine { wanted: None }, None),
+            (
+                works_with("Podman Engine"),
+                Some("apvm config set container-engine podman"),
+            ),
+            (works_with("Other"), None),
+            (Failure::NotDocker { server: None }, None),
+            (Failure::UnknownEngine, Some(none)),
+            (Failure::InsideContainer, None),
+        ] {
+            let told = with_advice(&error);
+            let rest = told.strip_prefix(&error.to_string()).expect("the error");
+            match command {
+                Some(command) => assert!(rest.starts_with('\n') && rest.ends_with(command)),
+                None => assert_eq!(rest, ""),
+            }
         }
     }
 

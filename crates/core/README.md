@@ -648,7 +648,7 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 ### Builds in a container
 
-`.container(Some(ContainerRequest::new().engine(Option<Kind>)))` on `BuildRequest`, `WarmRequest` and `BuildPackageRequest` runs the build commands in a container of Docker or Podman, with the lowest PHP the plugin supports (`commands::container`, `build::container`). Everything else stays on this machine and works as described above.
+`.container(Some(ContainerRequest::new().engine(Option<Kind>)))` on `BuildRequest`, `WarmRequest` and `BuildPackageRequest` runs the build commands in a container of Docker or Podman, with the lowest PHP the plugin supports (`commands::container`, `build::container`). Everything else stays on this machine and works as described above. `.unknown_engine()` is for a choice this apvm does not know (`Failure::UnknownEngine` once an engine is needed: not for a release or a cached build).
 
 - **Where to build** is one rule for all front ends, `Placement::choose(asked, default, inside)`: what the user asked for, else the default, which inside a container means the system (`SystemInsideContainer`: worth a note).
 - **Never on the system instead.** A plugin without a container build is refused, and an apvm that runs in a container itself (`Error::Container`): before any work, and by `install_build` before any site. A front end that runs the steps of an install itself calls `BuildPackageRequest::check_possible` before that, which also refuses a system build that this platform cannot do.

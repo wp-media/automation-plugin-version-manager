@@ -198,6 +198,8 @@ plugin's lowest one, and when build tools are missing.
   on this machine, with your permissions`; never suggest that for code of others.
 - apvm in a container itself: `--container` is refused; config `container true` builds there, with
   `Note: apvm runs in a container itself, so it builds here`.
+- An unknown name in config `container-engine` (by hand, or from a newer apvm) stops a build only
+  when it needs an engine: not a release, nor one from the cache.
 - `backwpup`: `backwpup cannot be built in a container yet. …` (`container_failed`).
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
