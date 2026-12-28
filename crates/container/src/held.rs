@@ -41,8 +41,15 @@ use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::shown::Shown;
 
-/// The label of every container apvm starts.
+/// The label of every container apvm starts. It does not make one apvm's: an
+/// image that somebody made of such a container hands it on. See `purpose_of`.
 pub const LABEL: &str = "dev.apvm.container=1";
+
+/// The purpose of a container that a build runs in.
+pub(crate) const BUILD: &str = "build";
+
+/// The purpose of a container that an image is made in.
+pub(crate) const IMAGE: &str = "image";
 
 /// How long [`Held::finish`] waits for the container's end.
 const FINISH_LIMIT: Duration = Duration::from_secs(10);
@@ -108,7 +115,8 @@ impl Held {
     ///
     /// * `engine` - The engine
     /// * `purpose` - What it is for, a part of its name: `build` gives
-    ///   `apvm-build-<process id>-<random>`
+    ///   `apvm-build-<process id>-<random>`. What a crash leaves is found
+    ///   later only for `build` and `image`
     /// * `args` - The other options of `run`, the image, and the command,
     ///   which must end when its stdin does, and after some time even if not
     ///   (see the module's documentation)
@@ -620,6 +628,32 @@ pub(crate) fn shield_from_interrupt(command: &mut Command) {
 /// * `purpose` - What the container is for
 fn unique_name(purpose: &str) -> String {
     format!("apvm-{purpose}-{}-{:08x}", std::process::id(), random_u32())
+}
+
+/// Whose a container with [`LABEL`] is, by its name: the one rule for what
+/// apvm may remove. A container of the user's can have the label
+/// (`docker commit` of apvm's, then `docker run`), but not such a name.
+///
+/// # Arguments
+///
+/// * `name` - The container's name
+///
+/// # Returns
+///
+/// [`BUILD`] or [`IMAGE`]; `None` if [`unique_name`] did not make the name for
+/// one of them.
+pub(crate) fn purpose_of(name: &str) -> Option<&'static str> {
+    let (rest, random) = name.strip_prefix("apvm-")?.rsplit_once('-')?;
+    let (purpose, process) = rest.rsplit_once('-')?;
+    let is_random = random.len() == 8 && random.bytes().all(is_hex);
+    let is_process = !process.is_empty() && process.bytes().all(|b| b.is_ascii_digit());
+    let known = [BUILD, IMAGE].into_iter().find(|known| *known == purpose);
+    known.filter(|_| is_random && is_process)
+}
+
+/// Whether `b` is a hexadecimal digit as apvm and the engines write them.
+pub(crate) const fn is_hex(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
 
 /// 32 random bits: a fresh [`RandomState`], keyed from the system's random

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "container_unavailable",
+    "message": "nothing was removed: neither Docker nor Podman is installed (looked for 'docker' and 'podman' on PATH)",
+    "problems": []
+  }
+}

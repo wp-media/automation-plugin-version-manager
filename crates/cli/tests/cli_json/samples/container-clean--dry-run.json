@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "container": {
+    "dry_run": true,
+    "engine": "docker",
+    "context": null,
+    "address": "unix:///var/run/docker.sock",
+    "other_engine": "podman",
+    "images_removed": [
+      {
+        "tag": "localhost/apvm-build:0123456789ab-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-php8.4",
+        "kind": "php",
+        "php": "8.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false,
+        "shared": false
+      },
+      {
+        "tag": "docker.io/library/php@<PHP-7.4>",
+        "kind": "download",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      }
+    ],
+    "containers_removed": [
+      "apvm-build-1-01234567",
+      "apvm-image-2-89abcdef"
+    ],
+    "volumes_removed": [],
+    "bytes_freed": 315000000,
+    "kept": [
+      {
+        "kind": "container",
+        "name": "apvm-build-7-abcdef01",
+        "reason": "running",
+        "message": "it is running: an apvm works in it"
+      },
+      {
+        "kind": "image",
+        "name": "localhost/apvm-build:<RECIPE>-base",
+        "reason": "needed",
+        "message": "an image that stays is built on it"
+      },
+      {
+        "kind": "image",
+        "name": "localhost/apvm-build:<RECIPE>-php7.4",
+        "reason": "in_use",
+        "message": "a container uses it"
+      }
+    ]
+  }
+}

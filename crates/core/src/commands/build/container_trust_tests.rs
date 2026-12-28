@@ -7,7 +7,7 @@ use apvm_container::test_support::PODMAN_MOUNTS;
 use apvm_container::{Error as Failure, Kind, Php};
 
 use super::BuildRequest;
-use super::container_tests::{BothBuilder, IN_CONTAINER, Stage, both, on_system, origins};
+use super::container_tests::{BothBuilder, IN_CONTAINER, Stage, at, both, on_system, origins};
 use super::from_repo_tests::{pr_json, repo_json};
 use crate::build::ArtifactOrigin::Built;
 use crate::build::container::tests::working_engine;
@@ -53,22 +53,18 @@ impl From {
         const DATE: &str = "2025-04-01T10:00:00";
         let origin = stage.origin.path().to_path_buf();
         let commit = stage.commit();
-        let request = |git_ref: &str| BuildRequest {
-            git_ref: git_ref.to_string(),
-            ..on_system()
-        };
         match self {
             Self::Fork => {
                 let commit = set_pull_head(&origin, 7, "their work");
                 let pr = pr_json("test/repo", &format!("{owner}/fork"), &commit);
                 stage.github = vec![("/repos/test/repo/pulls/7".to_string(), pr)];
-                let request = request("pr:7");
+                let request = at("pr:7", on_system());
                 Asked { request, commit }
             }
             Self::LocalRepo => {
                 let url = format!("https://github.com/{owner}/repo.git");
                 git(&origin, &["config", "remote.origin.url", &url], DATE);
-                let request = request("HEAD").local(Some(LocalSource::new(origin)));
+                let request = at("HEAD", on_system()).local(Some(LocalSource::new(origin)));
                 Asked { request, commit }
             }
             Self::OtherRepo => {
@@ -76,7 +72,7 @@ impl From {
                 let repo = repo_json(&name, false, "main");
                 stage.github = vec![(format!("/repos/{name}"), repo)];
                 let repo = GitHubRepo::parse(&name).unwrap();
-                let request = request("branch:main").from_repo(Some(repo));
+                let request = on_system().from_repo(Some(repo));
                 Asked { request, commit }
             }
         }

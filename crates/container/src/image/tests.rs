@@ -39,10 +39,10 @@ impl Setup {
         let fake = FakeEngine::install(folder.path(), kind.name());
         let engine = Engine::new(folder.path().join(kind.name()), kind, Vec::new());
         for (call, script) in [
-            // Those without a name, or all
+            // Copies of containers, those without a name, or all
             (
                 "image-ls",
-                r#"case "$*" in *dangling*) list=nameless ;; *) list=images ;; esac
+                r#"case "$*" in *apvm.container*) list=copies ;; *dangling*) list=nameless ;; *) list=images ;; esac
                 cat "$state/$list" 2>/dev/null || :"#,
             ),
             ("pull", r#"echo "$3" >>"$state/pulled""#),
@@ -504,7 +504,7 @@ fn a_full_disk_is_told_before_anything_is_downloaded() {
 fn what_apvm_left_behind_is_no_reason_to_refuse() {
     test(|| async {
         let setup = with_full_disk(1);
-        let old = "localhost/apvm-build:aaa-base";
+        let old = "localhost/apvm-build:aaaaaaaaaaaa-base";
         std::fs::write(setup.file("pulled"), PHP.source() + "\n").expect("written");
         std::fs::write(setup.file("images"), format!("{old}\n")).expect("written");
         setup.image().await.expect("an image");
@@ -635,6 +635,26 @@ fn images_that_lost_their_name_go_one_by_one() {
     });
 }
 
+/// `docker commit` of a container of apvm's, without a name.
+#[test]
+fn a_copy_of_a_container_without_a_name_is_the_users() {
+    test(|| async {
+        let setup = Setup::new();
+        std::fs::write(setup.file("nameless"), "sha256:aa\nsha256:bb\n").expect("written");
+        std::fs::write(setup.file("copies"), "sha256:aa\n").expect("written");
+        tidy::tidy(&setup.engine, &[]).await;
+        assert_eq!(setup.changes(), [NAMELESS, "image rm sha256:bb"]);
+        let copies =
+            "image ls -q --no-trunc --filter dangling=true --filter label=dev.apvm.container=1";
+        assert_eq!(setup.fake.calls()[1].join(" "), copies);
+        // Not known which are copies: none goes
+        let ls = r#"case "$*" in *apvm.container*) exit 1 ;; esac; cat "$state/nameless""#;
+        setup.fake.answer("image-ls", ls);
+        tidy::tidy(&setup.engine, &[]).await;
+        assert_eq!(setup.changes().last().map(String::as_str), Some(NAMELESS));
+    });
+}
+
 #[test]
 fn given_up_at_a_script_the_container_ends() {
     test(|| async {
@@ -730,11 +750,11 @@ fn only_pinned_images_without_a_tag_are_removed() {
 fn old_images() -> String {
     let name = |tag: &str| format!("localhost/apvm-build:{tag}");
     [
-        name("aaa-base"),
-        name("bbb-base"),
+        name("aaaaaaaaaaaa-base"),
+        name("bbbbbbbbbbbb-base"),
         PHP.name(),
-        name("aaa-php7.4"),
-        name("bbb-php8.4"),
+        name("aaaaaaaaaaaa-php7.4"),
+        name("bbbbbbbbbbbb-php8.4"),
     ]
     .join("\n")
 }
@@ -754,10 +774,10 @@ fn old_images_go_the_base_last() {
         assert_eq!(
             removed,
             [
-                "image rm localhost/apvm-build:aaa-php7.4",
-                "image rm localhost/apvm-build:bbb-php8.4",
-                "image rm localhost/apvm-build:aaa-base",
-                "image rm localhost/apvm-build:bbb-base",
+                "image rm localhost/apvm-build:aaaaaaaaaaaa-php7.4",
+                "image rm localhost/apvm-build:bbbbbbbbbbbb-php8.4",
+                "image rm localhost/apvm-build:aaaaaaaaaaaa-base",
+                "image rm localhost/apvm-build:bbbbbbbbbbbb-base",
             ]
         );
     });
@@ -768,12 +788,16 @@ fn an_old_image_in_use_stays_with_its_base() {
     test(|| async {
         let setup = Setup::new();
         std::fs::write(setup.file("images"), old_images()).expect("written");
-        let in_use = r#"case $3 in *:aaa-php*) fail "in use" 1 ;; esac"#;
+        let in_use = r#"case $3 in *:aaaaaaaaaaaa-php*) fail "in use" 1 ;; esac"#;
         setup.fake.answer("image-rm", in_use);
         setup.engine.remove_old_images().await;
         let removed = setup.changes();
         assert_eq!(removed.len(), 1 + 3, "{removed:?}");
-        assert!(!removed.iter().any(|step| step.ends_with("aaa-base")));
+        assert!(
+            !removed
+                .iter()
+                .any(|step| step.ends_with("aaaaaaaaaaaa-base"))
+        );
     });
 }
 

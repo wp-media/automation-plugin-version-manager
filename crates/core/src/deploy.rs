@@ -45,10 +45,11 @@ use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
+use crate::commands::container::container_possible;
 use crate::commands::licensed::refuse_install_in_cache;
 use crate::commands::{
     BuildLimits, BuildOutput, BuildRequest, ContainerRequest, ForkApproval, LocalSource,
-    container_possible,
+    may_download_release,
 };
 use crate::error::{Error, Result, limit_text};
 use crate::git::GitHubRepo;
@@ -513,7 +514,7 @@ pub struct BuildPackageRequest {
     /// nothing that is built. Default `false`.
     pub check_php: bool,
     /// Build in a container (as [`BuildRequest::container`]). Default `None`.
-    /// A front end that runs the steps itself calls [`container_possible`]
+    /// A front end that runs the steps itself calls [`Self::check_container`]
     /// before it contacts any site.
     pub container: Option<ContainerRequest>,
 }
@@ -646,6 +647,33 @@ impl BuildPackageRequest {
         };
         registry.license_file(&self.project, license)?;
         refuse_install_in_cache(&std::env::temp_dir(), cache_dir)
+    }
+
+    /// Check that a build in a [`container`](Self::container) is possible. A
+    /// front end that runs the steps itself calls this before it contacts any
+    /// site. Does nothing without a container, and for what may be the
+    /// download of a release ([`may_download_release`]): a version without
+    /// one is refused by the build, after the plan but before any site is
+    /// changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The registered projects
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ProjectNotFound`]; [`Error::Container`] when apvm runs in a
+    /// container itself, or the project has no container build.
+    pub fn check_container(&self, registry: &ProjectRegistry) -> Result<()> {
+        if self.container.is_none() {
+            return Ok(());
+        }
+        let project = registry.get(&self.project)?;
+        let (local, other) = (self.local.as_ref(), self.from_repo.as_ref());
+        if may_download_release(project, &self.git_ref, local, other) {
+            return Ok(());
+        }
+        container_possible(project)
     }
 
     /// The run log's line for this build: `build: project <p> ref '<ref>'
@@ -1702,8 +1730,8 @@ impl Apvm {
     ///
     /// [`Error::Config`] for a time limit of zero
     /// ([`BuildPackageRequest::limits`]),
-    /// [`BuildPackageRequest::check_license`]'s, [`container_possible`]'s for
-    /// a build in a container and the variant rules, all before any site is
+    /// [`BuildPackageRequest::check_license`]'s,
+    /// [`BuildPackageRequest::check_container`]'s and the variant rules, all before any site is
     /// contacted; the planner's refusal; the build's errors; `bind`'s refusal;
     /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
     ///
@@ -1721,9 +1749,7 @@ impl Apvm {
         let build = &request.build;
         build.limits.check()?;
         build.check_license(&self.registry, self.cache_dir())?;
-        if build.container.is_some() {
-            container_possible(self.registry.get(&build.project)?)?;
-        }
+        build.check_container(&self.registry)?;
         let hints = self.plugin_hints()?;
         let selection = self.selection(&build.project, &build.variants, &hints)?;
         let packager = ApvmPackager {

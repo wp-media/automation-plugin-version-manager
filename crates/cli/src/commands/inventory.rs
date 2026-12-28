@@ -121,6 +121,14 @@ pub enum Failure {
         /// What the document says: fixed text, so it cannot quote the input.
         message: &'static str,
     },
+    /// `apvm container clean` has no engine to clean. `code` is that of the
+    /// engine's error ([`apvm_core::container::Error::code`]).
+    Container {
+        /// Why.
+        message: String,
+        /// `container_unavailable`.
+        code: &'static str,
+    },
     /// Two sources install one slug (`wp install --zip` of a plugin the
     /// build installs too): `variant_conflict`, before any site.
     SourceConflict(String),
@@ -225,6 +233,7 @@ impl Failure {
             Self::TestFailed { code, .. }
             | Self::SitesFailed { code, .. }
             | Self::NotDone { code, .. }
+            | Self::Container { code, .. }
             | Self::Unmet { code, .. } => code,
         }
     }
@@ -355,6 +364,7 @@ impl std::fmt::Display for Failure {
             | Self::TestFailed { message, .. }
             | Self::SitesFailed { message, .. }
             | Self::NotDone { message, .. }
+            | Self::Container { message, .. }
             | Self::Unmet { message, .. } => f.write_str(message),
             Self::Prompt(error) => write!(f, "cannot ask for confirmation: {error}"),
             Self::Json(error) => write!(f, "cannot write the JSON output: {error}"),

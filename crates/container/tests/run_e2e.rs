@@ -334,6 +334,18 @@ devices = ["/dev/zero:/dev/leak:r"]
 
 #[tokio::test]
 #[ignore = "needs a real engine"]
+async fn a_missing_image_is_told_as_such() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let started = engine.start("localhost/apvm-build:none", Limits::of(None));
+    let error = started.await.expect_err("no image");
+    println!("{error}");
+    assert!(error.is_missing_image(), "{error}");
+    nothing_is_left(&engine, "no image").await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real engine"]
 async fn what_podmans_settings_add_is_told() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
@@ -653,44 +665,49 @@ async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
     let Some(engine) = engine().await else { return };
     let image = image(&engine).await;
     let ours = ["--label", "dev.apvm.container=1", "-v", "/work"];
+    let [ended, runs, young] = [1, 2, 3].map(|n| format!("apvm-build-1-0000000{n}"));
+    // As Docker names them
+    let [old_volume, young_volume] = ["0a1b", "0c1d"].map(|digits| digits.repeat(16));
     let now = std::time::UNIX_EPOCH.elapsed().expect("the time").as_secs();
     if engine.kind() == Kind::Docker {
-        for (name, made) in [("e2eold", 5), ("e2eyoung", now)] {
+        for (name, made) in [(&old_volume, 5), (&young_volume, now)] {
             let label = format!("dev.apvm.volume={made}");
             let create = ["volume", "create", "--label", &label, name];
             ask(&engine, &create).await.expect("a volume");
         }
     }
     for (name, options, command) in [
-        ("apvm-e2e-ended", &ours[..], "true"),
-        ("apvm-e2e-runs", &ours[..], "sleep 300"),
+        (ended.as_str(), &ours[..], "true"),
+        (&runs, &ours[..], "sleep 300"),
         ("apvm-e2e-other", &[][..], "true"),
+        // Of an image that somebody made of a container of apvm's
+        ("users-copy", &ours[..], "true"),
     ] {
         let head = ["run", "-d", "--name", name];
         let run = [&head, options, &[&image, "sh", "-c", command]].concat();
         ask(&engine, &run).await.expect("a container");
     }
     // As one that another apvm is about to start
-    let young = ["create", "--name", "apvm-e2e-young"];
-    let young = [&young, &ours[..], &[&image, "true"]].concat();
-    ask(&engine, &young).await.expect("a container");
-    let ended = ask(&engine, &["wait", "apvm-e2e-ended", "apvm-e2e-other"]).await;
-    ended.expect("their end");
+    let create = ["create", "--name", &young];
+    let create = [&create, &ours[..], &[&image, "true"]].concat();
+    ask(&engine, &create).await.expect("a container");
+    let wait = ["wait", &ended, "apvm-e2e-other", "users-copy"];
+    ask(&engine, &wait).await.expect("their end");
     start(&engine).await.finish().await;
     let (containers, volumes) = left(&engine).await;
-    let rest = ["apvm-e2e-runs", "apvm-e2e-other", "apvm-e2e-young"];
+    let rest = [&runs, "apvm-e2e-other", &young, "users-copy"];
     let removed = ask(&engine, &[&["rm", "-f", "-v"], &rest[..]].concat()).await;
     removed.expect("the rest");
-    assert!(!containers.contains("apvm-e2e-ended"), "{containers}");
+    assert!(!containers.contains(&ended), "{containers}");
     for name in rest {
         assert!(containers.contains(name), "{name}: {containers}");
     }
     if engine.kind() == Kind::Docker {
-        assert!(!volumes.contains("e2eold"), "{volumes}");
-        let removed = ask(&engine, &["volume", "rm", "e2eyoung"]).await;
+        assert!(!volumes.contains(&old_volume), "{volumes}");
+        let removed = ask(&engine, &["volume", "rm", &young_volume]).await;
         removed.expect("one that is young stays");
     } else {
-        assert_eq!(volumes.lines().count(), 2, "{volumes}");
+        assert_eq!(volumes.lines().count(), 3, "{volumes}");
     }
     nothing_is_left(&engine, "leftovers").await;
 }

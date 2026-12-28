@@ -6,9 +6,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::image::recipe;
+
 /// What a Podman without settings of its own tells of the mounts of apvm's
 /// containers. A line more is a mount or a device that its settings add.
 pub const PODMAN_MOUNTS: &str = include_str!("run/fixtures/podman-5.4-rootless.txt");
+
+/// What the names of this apvm's images have in common: the hash of their
+/// recipe.
+#[must_use]
+pub fn recipe_hash() -> String {
+    recipe::hash()
+}
 
 /// A `docker` or `podman` that starts no container: it records its calls and
 /// answers as told.
@@ -51,6 +60,62 @@ impl FakeEngine {
         fs::write(self.state.join("forbidden"), "").expect("a mark");
     }
 
+    /// Gives it images and containers, which it lists, inspects and removes as
+    /// a real engine does: none that a container uses.
+    ///
+    /// # Arguments
+    ///
+    /// * `images` - The images, a row for each: `name|label|age|id|size|layers|tags`.
+    ///   `name` is `<none>` for one without a name, `label` is `yes` for one
+    ///   with apvm's label, `copy` for one that was committed from a container
+    ///   of apvm's, `age` is in seconds, `layers` and `tags` are separated by
+    ///   commas. One with two names has two rows with the same id
+    /// * `containers` - The containers: `id|name|label|state|age|image`, with
+    ///   the age in the engine's words and the image's id
+    pub fn store(&self, images: &[&str], containers: &[&str]) {
+        let write = |file: &str, rows: &[&str]| {
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(self.state.join(file), rows).expect("its store");
+        };
+        write("images", images);
+        write("containers", containers);
+        write("volumes", &[]);
+        for (call, script) in STORE {
+            self.answer(call, script);
+        }
+    }
+
+    /// Adds a volume with apvm's label to a store, which lost its container
+    /// long ago.
+    pub fn lose_volume(&self, name: &str) {
+        fs::write(self.state.join("volumes"), format!("{name} 5\n")).expect("its store");
+    }
+
+    /// Whether the store has a volume left.
+    pub fn has_volume(&self) -> bool {
+        let rows = fs::read_to_string(self.state.join("volumes")).expect("its store");
+        !rows.is_empty()
+    }
+
+    /// The names of the images of [`Self::store`] that are left; the id of one
+    /// without a name.
+    pub fn images(&self) -> Vec<String> {
+        let rows = fs::read_to_string(self.state.join("images")).expect("its store");
+        let name = |row: &str| {
+            let cells: Vec<&str> = row.split('|').collect();
+            let name = if cells[0] == "<none>" { 3 } else { 0 };
+            cells[name].to_string()
+        };
+        rows.lines().map(name).collect()
+    }
+
+    /// The names of the containers of [`Self::store`] that are left.
+    pub fn containers(&self) -> Vec<String> {
+        let rows = fs::read_to_string(self.state.join("containers")).expect("its store");
+        let name = |row: &str| row.split('|').nth(1).unwrap_or_default().to_string();
+        rows.lines().map(name).collect()
+    }
+
     /// The arguments of every call so far, in the order they came.
     pub fn calls(&self) -> Vec<Vec<String>> {
         (1..)
@@ -82,6 +147,90 @@ impl FakeEngine {
         self.state.join("calls").join(n.to_string()).join(file)
     }
 }
+
+/// The answers of an engine with a store: [`FakeEngine::store`].
+const STORE: [(&str, &str); 6] = [
+    (
+        "image-ls",
+        r#"nameless='' least=0 of='yes copy'
+        for arg; do case $arg in
+            dangling=true) nameless=yes ;;
+            until=*) least=${arg#until=}; least=${least%s} ;;
+            label=dev.apvm.container=1) of=copy ;;
+        esac; done
+        while IFS='|' read -r name label age id _; do
+            case $of in *"$label"*) ;; *) continue ;; esac
+            [ "$age" -ge "$least" ] || continue
+            case $nameless$name in
+                'yes<none>') echo "$id" ;;
+                yes*) ;;
+                '<none>') echo '<none>:<none>' ;;
+                *) echo "$name" ;;
+            esac
+        done <"$state/images""#,
+    ),
+    (
+        "image-inspect",
+        r#"format=$4 missing=''
+        shift 4
+        for wanted; do
+            row=$(awk -F'|' -v it="$wanted" '$1 == it || $4 == it { print; exit }' "$state/images")
+            [ -n "$row" ] || { missing=$wanted; continue; }
+            IFS='|' read -r name _ _ id size layers tags <<ROW
+$row
+ROW
+            case $format in
+                '{{range .RepoTags'*) echo "$tags" | tr , '\n' ;;
+                *)
+                    printf 'id %s\nsize %s\ncreated "2026-12-27T10:20:30.5Z"\n' "$id" "$size"
+                    case $name in *@sha256:*) echo "digest $name" ;; esac
+                    echo "$tags" | tr , '\n' | sed 's/^/tag /'
+                    echo "$layers" | tr , '\n' | sed 's/^/layer /'
+                    echo ;;
+            esac
+        done
+        [ -z "$missing" ] || fail "No such image: $missing" 1"#,
+    ),
+    (
+        "image-rm",
+        r#"found=$(awk -F'|' -v it="$3" '$1 == it || $4 == it { print $4; exit }' "$state/images")
+        [ -n "$found" ] || fail "No such image: $3" 1
+        ! grep -q "|$found\$" "$state/containers" || fail "conflict: a container uses $3" 1
+        awk -F'|' -v it="$3" '$1 != it && $4 != it' "$state/images" >"$state/left"
+        mv "$state/left" "$state/images""#,
+    ),
+    (
+        "ps",
+        r#"images='' format=''
+        for arg; do case $arg in
+            ancestor=*) images="$images ${arg#ancestor=} " ;;
+            label=dev.apvm.none) exit 0 ;;
+            '{{'*) format=$arg ;;
+        esac; done
+        while IFS='|' read -r id name label status age of; do
+            case $format in
+                '{{.ID}} {{.Names}} {{.State}} {{.RunningFor}}')
+                    [ "$label" != yes ] || echo "$id $name $status $age" ;;
+                '') case $images in *" $of "*) echo "$id" ;; esac ;;
+            esac
+        done <"$state/containers""#,
+    ),
+    (
+        "volume",
+        r#"case $2 in
+            ls) cat "$state/volumes" ;;
+            rm) : >"$state/volumes" ;;
+        esac"#,
+    ),
+    (
+        "rm",
+        r#"shift 3
+        for id; do
+            grep -v "^$id|" "$state/containers" >"$state/left" || :
+            mv "$state/left" "$state/containers"
+        done"#,
+    ),
+];
 
 /// Waits until a file is there.
 async fn appears(file: &Path) {

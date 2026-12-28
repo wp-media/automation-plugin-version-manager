@@ -57,6 +57,7 @@ pub mod build;
 mod cache_status;
 pub mod commands;
 pub mod config_io;
+mod container_upkeep;
 pub mod deploy;
 pub mod error;
 pub mod git;
@@ -76,6 +77,7 @@ pub use error::{Error, Result};
 // What builds in a container need, so consumers have no direct dependency on
 // apvm-container.
 pub use apvm_container as container;
+pub use container_upkeep::{clean_containers, container_status, engine_with_images};
 
 // Re-export key types for convenience
 pub use apvm_process::ProcessScope;
@@ -88,8 +90,8 @@ pub use cache_status::CacheStatus;
 pub use commands::{
     BuildLimits, BuildOutput, BuildRequest, ContainerOrigin, ContainerRequest,
     DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin, LocalSource, Placement, SAFE_VERSION_CHARS,
-    WarmRequest, container_possible, ensure_fork_approved, ensure_local_approved, is_release_ref,
-    is_safe_version, release_refusal_text,
+    WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref, is_safe_version,
+    may_download_release, release_refusal_text, version_defect,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{

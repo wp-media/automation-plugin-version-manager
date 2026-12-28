@@ -22,6 +22,7 @@ use tempfile::TempDir;
 
 use super::cache_key_tests::in_words;
 use super::delivery_tests::RELEASE;
+use super::from_repo_tests::{pr_json, repo_json};
 use super::{BuildCommand, BuildOutput, BuildRequest, VersionLookup};
 use crate::build::container::tests::{main_file, working_docker, zip_of};
 use crate::build::plugins::{
@@ -32,7 +33,10 @@ use crate::build::stand_ins::in_child;
 use crate::build::{ArtifactOrigin, BuildContext};
 use crate::commands::{ContainerOrigin, ContainerRequest, ForkApproval, LocalSource};
 use crate::error::{Error, Result};
-use crate::git::testutil::{commit_change, file_url, git, git_stdout, make_remote_repo};
+use crate::git::GitHubRepo;
+use crate::git::testutil::{
+    commit_change, file_url, git, git_stdout, make_remote_repo, set_pull_head,
+};
 use crate::github::fake::client_routes;
 use crate::process::test_support::{during, jump, must_end, runtime};
 use crate::projects::{Project, ProjectRegistry};
@@ -171,7 +175,7 @@ pub(super) struct Stage {
     told: Mutex<Vec<String>>,
     /// How the version lookup before a clone goes.
     lookup: VersionLookup,
-    /// More that GitHub answers: a path and the JSON.
+    /// What GitHub answers before its usual answers: a path and the JSON.
     pub(super) github: Vec<(String, String)>,
     /// Apvm runs in a container.
     inside: bool,
@@ -207,6 +211,10 @@ impl Stage {
         std::fs::write(origin.path().join("made.zip"), zip).unwrap();
         git(origin.path(), &["add", "made.zip"], DATE);
         commit_change(origin.path(), &main_file("Requires PHP: 8.1"), DATE);
+        set_pull_head(origin.path(), 7, "of a fork");
+        for tag in ["v3.0.0", "v4.0.0"] {
+            git(origin.path(), &["tag", tag], DATE);
+        }
         let cache = TempDir::new().unwrap();
         let mut registry = ProjectRegistry::new();
         registry.register(Project {
@@ -248,16 +256,27 @@ impl Stage {
     /// The same, over what is there of an earlier one.
     async fn go(&self, mut request: BuildRequest, is_warm: bool) -> Result<BuildOutput> {
         request.output_dir = self.out.path().to_path_buf();
-        let route = "/repos/test/repo/releases/tags/v1.0.0";
-        let mut routes = vec![(route, 200, RELEASE)];
-        let more = self.github.iter();
-        routes.extend(more.map(|(path, answer)| (path.as_str(), 200, answer.as_str())));
+        let head = git_stdout(self.origin.path(), &["rev-parse", "refs/pull/7/head"]);
+        let fork = pr_json("test/repo", "jay/fork", &head);
+        let plugin = repo_json("jay/plugin", false, "main");
+        // The first that fits is the answer
+        let mut routes: Vec<_> = self
+            .github
+            .iter()
+            .map(|(path, answer)| (path.as_str(), 200, answer.as_str()))
+            .collect();
+        routes.extend([
+            ("/repos/test/repo/releases/tags/v1.0.0", 200, RELEASE),
+            ("/repos/test/repo/releases/tags/v4.0.0", 403, "{}"),
+            ("/repos/test/repo/pulls/7", 200, &fork),
+            ("/repos/jay/plugin", 200, &plugin),
+        ]);
         let github = client_routes(&routes);
         let config = Config::new(self.cache.path().to_path_buf());
         let store = Some(Arc::clone(&self.store));
         let mut command = BuildCommand::new(&github, &self.registry, &config, store)
-            .with_version_lookup(self.lookup)
             .with_target_url(file_url(&self.origin))
+            .with_version_lookup(self.lookup)
             .with_asset_download(|asset| {
                 let name = asset.name.clone();
                 Box::pin(async { Ok((name, b"asset".to_vec())) })
@@ -343,6 +362,14 @@ pub(super) fn on_system() -> BuildRequest {
 /// `main`, built in a container of Docker.
 fn in_container() -> BuildRequest {
     on_system().container(Some(ContainerRequest::new().engine(Some(Kind::Docker))))
+}
+
+/// The same request for another reference.
+pub(super) fn at(git_ref: &str, request: BuildRequest) -> BuildRequest {
+    BuildRequest {
+        git_ref: git_ref.to_string(),
+        ..request
+    }
 }
 
 /// The same request with its version known before the clone.
@@ -548,20 +575,71 @@ fn the_assets_of_a_release_are_the_same_for_both_and_need_no_engine() {
     let name = "the_assets_of_a_release_are_the_same_for_both_and_need_no_engine";
     test(name, async |stage: &mut Stage| {
         stage.docker.forbid();
-        let release = |request: BuildRequest| BuildRequest {
-            git_ref: "release:v1.0.0".to_string(),
-            ..request
-        };
-        for (request, origin) in [
-            (release(in_container()), Downloaded),
-            (release(in_container()), Cache),
-            (release(on_system()), Cache),
-        ] {
-            let output = stage.run(request, false).await.unwrap();
-            assert_eq!(output.result.artifacts[0].origin, origin);
-            assert_eq!(output.container, None, "nobody built it here");
+        assert_downloads(stage).await;
+    });
+}
+
+/// Check that release 1.0.0 is downloaded, by each of its names, whatever was
+/// asked for: into the one entry it has in the cache, without an engine.
+async fn assert_downloads(stage: &mut Stage) {
+    for (git_ref, request, is_warm, origin) in [
+        ("release:v1.0.0", in_container(), true, Downloaded),
+        ("release:v1.0.0", in_container(), false, Cache),
+        ("1.0.0", in_container(), false, Cache),
+        ("v1.0.0", in_container(), true, Cache),
+        ("release:v1.0.0", on_system(), false, Cache),
+        ("1.0.0", in_container().no_cache(true), false, Downloaded),
+    ] {
+        let output = stage.run(at(git_ref, request), is_warm).await.unwrap();
+        assert_eq!(output.result.artifacts[0].origin, origin, "{git_ref}");
+        assert_eq!(output.container, None, "{git_ref}: nobody built it here");
+    }
+    assert_eq!(stage.store.list_releases("test").unwrap().len(), 1);
+    assert_eq!(stage.cached(), [""; 0]);
+    assert!(stage.docker.calls().is_empty());
+}
+
+#[test]
+fn a_release_is_downloaded_inside_a_container_too() {
+    let name = "a_release_is_downloaded_inside_a_container_too";
+    test(name, async |stage: &mut Stage| {
+        stage.inside = true;
+        assert_downloads(stage).await;
+    });
+}
+
+#[test]
+fn a_release_of_a_plugin_without_a_container_build_is_downloaded() {
+    let name = "a_release_of_a_plugin_without_a_container_build_is_downloaded";
+    let builder = BothBuilder {
+        system_only: true,
+        ..BothBuilder::default()
+    };
+    test_with(name, builder, async |stage: &mut Stage| {
+        assert_downloads(stage).await;
+    });
+}
+
+#[test]
+fn a_version_without_a_release_is_a_build_like_any_other() {
+    let name = "a_version_without_a_release_is_a_build_like_any_other";
+    test(name, async |stage: &mut Stage| {
+        // GitHub knows no such release, or does not tell
+        for version in ["v3.0.0", "v4.0.0"] {
+            stage.store.clear_all().unwrap();
+            let built = stage.build(at(version, in_container())).await;
+            assert_eq!(origins(&built), both(Built), "{version}");
+            assert_eq!(built.container, DOCKER, "{version}");
         }
-        assert!(stage.docker.calls().is_empty());
+        stage.inside = true;
+        for version in ["v3.0.0", "v4.0.0"] {
+            let refused = stage.run(at(version, in_container()), false).await;
+            assert_eq!(reason(refused), "insideContainer", "{version}");
+            let looked = format!("start Preflight: Checking for release matching '{version}'");
+            assert_eq!(stage.told(""), [&looked, "end Preflight"], "nothing else");
+        }
+        // Never a download
+        assert_refused(stage, at("tag:v1.0.0", in_container()), "insideContainer").await;
     });
 }
 
@@ -570,18 +648,59 @@ fn a_local_repository_builds_in_a_container_and_is_never_cached() {
     let name = "a_local_repository_builds_in_a_container_and_is_never_cached";
     test(name, async |stage: &mut Stage| {
         let source = LocalSource::new(stage.origin.path());
-        let request = BuildRequest {
-            git_ref: "HEAD".to_string(),
-            ..in_container()
-        };
-        let request = request.local(Some(source)).fork_approval(ForkApproval::Any);
-        for asked in 1..=2 {
-            let built = stage.build(request.clone()).await;
-            assert_eq!(origins(&built), both(Built));
-            assert_eq!(built.container, DOCKER);
-            assert_eq!(stage.asked(), asked);
+        assert_never_cached(stage, at("HEAD", in_container()).local(Some(source))).await;
+    });
+}
+
+/// Check that `request`, for code of others, needs an approval before an engine
+/// is asked, and is then built in a container each time.
+async fn assert_never_cached(stage: &mut Stage, request: BuildRequest) {
+    let refused = stage.run(request.clone(), false).await.unwrap_err();
+    assert_eq!(crate::deploy::error_code(&refused), "not_approved");
+    assert!(stage.docker.calls().is_empty());
+    let request = request.fork_approval(ForkApproval::Any);
+    for asked in 1..=2 {
+        let built = stage.build(request.clone()).await;
+        assert_eq!(origins(&built), both(Built));
+        assert_eq!(built.container, DOCKER);
+        assert_eq!(stage.asked(), asked);
+    }
+    assert_eq!(stage.cached(), [""; 0]);
+}
+
+#[test]
+fn changes_that_are_not_committed_get_into_the_container() {
+    let name = "changes_that_are_not_committed_get_into_the_container";
+    test(name, async |stage: &mut Stage| {
+        let changed = zip_of(&[("p/p.php", &main_file("Version: 1.0.0-changed"))]);
+        std::fs::write(stage.origin.path().join("made.zip"), &changed).unwrap();
+        let source = LocalSource::new(stage.origin.path());
+        for uncommitted in [false, true] {
+            let source = source.clone().uncommitted(uncommitted);
+            let request = at("HEAD", in_container()).local(Some(source));
+            let request = request.fork_approval(ForkApproval::Any);
+            stage.build(request).await;
+            let zip = std::fs::read(stage.out.path().join("a.zip")).unwrap();
+            assert_eq!(zip == changed, uncommitted);
         }
         assert_eq!(stage.cached(), [""; 0]);
+    });
+}
+
+#[test]
+fn a_fork_pr_builds_in_a_container_and_is_never_cached() {
+    let name = "a_fork_pr_builds_in_a_container_and_is_never_cached";
+    test(name, async |stage: &mut Stage| {
+        assert_never_cached(stage, at("pr:7", in_container())).await;
+    });
+}
+
+#[test]
+fn another_repository_builds_in_a_container_and_is_never_cached() {
+    let name = "another_repository_builds_in_a_container_and_is_never_cached";
+    test(name, async |stage: &mut Stage| {
+        let repo = GitHubRepo::parse("jay/plugin").unwrap();
+        assert_never_cached(stage, in_container().from_repo(Some(repo))).await;
     });
 }
 
@@ -731,15 +850,20 @@ fn a_version_with_no_room_for_the_mark_is_built_but_not_cached() {
 
 // ---- what is not possible ---------------------------------------------------
 
+/// Why a build in a container was refused.
+fn reason(refused: Result<BuildOutput>) -> &'static str {
+    match refused {
+        Err(Error::Container { error, .. }) => error.reason(),
+        other => panic!("not about the container: {other:?}"),
+    }
+}
+
 /// Check that `request` is refused for `reason` before any work, though the
 /// cache has all of it, and that no engine is asked.
 async fn assert_refused(stage: &mut Stage, request: BuildRequest, reason: &str) {
     let calls = stage.docker.calls().len();
-    let refused = stage.run(request, false).await.unwrap_err();
-    let Error::Container { error, .. } = refused else {
-        panic!("not about the container: {refused:?}");
-    };
-    assert_eq!(error.reason(), reason);
+    let refused = stage.run(request, false).await;
+    assert_eq!(self::reason(refused), reason);
     assert_eq!(stage.told(""), [""; 0]);
     assert_eq!(stage.docker.calls().len(), calls);
 }
@@ -787,11 +911,8 @@ fn without_a_usable_engine_nothing_is_built_on_the_system_instead() {
     let name = "without_a_usable_engine_nothing_is_built_on_the_system_instead";
     test(name, async |stage: &mut Stage| {
         stage.docker.forbid();
-        let refused = stage.run(in_container(), false).await.unwrap_err();
-        let Error::Container { error, .. } = refused else {
-            panic!("not about the container: {refused:?}");
-        };
-        assert_eq!(error.reason(), "notRunning");
+        let refused = stage.run(in_container(), false).await;
+        assert_eq!(reason(refused), "notRunning");
         assert_eq!(std::fs::read_dir(stage.out.path()).unwrap().count(), 0);
         assert_eq!(stage.cached(), [""; 0]);
     });

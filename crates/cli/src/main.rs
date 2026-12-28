@@ -43,8 +43,9 @@ use apvm_sites::inventory::io as inventory_io;
 use crate::commands::json::{self, Reply};
 use crate::commands::license::Typed;
 use crate::commands::{
-    BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
-    LicenseArgs, ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
+    BuildArgs, CacheArgs, ConfigArgs, Console, ContainerArgs, Failure, GroupArgs, INTERNAL_ERROR,
+    InfoArgs, LicenseArgs, ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document,
+    show_failure,
 };
 use crate::paths::Paths;
 
@@ -97,6 +98,8 @@ enum Commands {
     Cache(CacheArgs),
     /// View or change configuration settings
     Config(ConfigArgs),
+    /// Show or remove the images apvm makes for builds in a container
+    Container(ContainerArgs),
     /// Store WP Rocket licenses in a private file on this machine
     ///
     /// A license is a name you choose, the email it was bought with, and its
@@ -455,6 +458,7 @@ async fn reply(
             args.reply(&config.cache_dir, console)
         }
         Commands::Config(args) => args.reply(paths, console),
+        Commands::Container(args) => args.reply().await,
         Commands::License(args) => args.reply(&licenses(), console),
         Commands::Server(args) => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
@@ -470,7 +474,7 @@ async fn reply(
         }
         Commands::Skill(args) => args.reply(cli.verbose, console),
         Commands::Update => commands::update::reply(paths, console).await,
-        Commands::Uninstall { yes } => commands::uninstall::reply(*yes, console),
+        Commands::Uninstall { yes } => commands::uninstall::reply(*yes, console).await,
     }
 }
 
@@ -502,6 +506,11 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         return Ok(args.execute(paths)?);
     }
 
+    // Container command only asks the engine — handle it early
+    if let Commands::Container(args) = &cli.command {
+        return Ok(args.execute().await?);
+    }
+
     // License command only uses its file (APVM_LICENSES when set and not
     // empty, else ~/.apvm/licenses.json) — handle it early
     let licenses = || paths.licenses_file(license::env_override());
@@ -522,7 +531,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
 
     // Uninstall command is self-contained — handle it early
     if let Commands::Uninstall { yes } = &cli.command {
-        return Ok(commands::uninstall::execute(*yes)?);
+        return Ok(commands::uninstall::execute(*yes).await?);
     }
 
     // Inventory commands need neither the config file nor a GitHub client;
@@ -566,6 +575,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         }
         Commands::Cache(_) => unreachable!("handled above"),
         Commands::Config(_) => unreachable!("handled above"),
+        Commands::Container(_) => unreachable!("handled above"),
         Commands::License(_) => unreachable!("handled above"),
         Commands::Server(_) => unreachable!("handled above"),
         Commands::Site(_) => unreachable!("handled above"),

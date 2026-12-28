@@ -217,6 +217,12 @@ fn a_version_the_build_would_refuse_is_invalid_input_before_any_site() {
         assert!(text.starts_with("--ver '"), "{text}");
         assert!(text.ends_with(apvm_core::SAFE_VERSION_CHARS), "{text}");
     }
+    let failure = declared(&apvm, &with_version("1+APVM-x")).expect_err("reserved");
+    assert_eq!(failure.code(), "invalid_input");
+    assert_eq!(
+        failure.to_string(),
+        "--ver '1+APVM-x' is reserved: '+apvm-' marks what apvm itself keeps in its cache"
+    );
     // Typed control characters are escaped.
     let text = declared(&apvm, &with_version("1\n\u{1b}[31m"))
         .expect_err("refused")

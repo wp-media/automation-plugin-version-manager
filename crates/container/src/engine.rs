@@ -42,6 +42,27 @@ const SSH_AGENT: &str = "SSH_AUTH_SOCK";
 /// is asked for with [`CONTEXT`].
 const PODMAN_ADDRESS: &str = "CONTAINER_HOST";
 
+/// The name of a connection of Podman's: comes before [`PODMAN_ADDRESS`].
+pub(crate) const PODMAN_CONNECTION: &str = "CONTAINER_CONNECTION";
+
+/// Asks Podman whether it works with another machine, and for its socket
+/// there: as that machine names it, not how it is reached.
+const REMOTE: [&str; 3] = [
+    "info",
+    "--format",
+    "apvm-remote {{.Host.ServiceIsRemote}} {{.Host.RemoteSocket.Path}}",
+];
+
+/// Asks Podman for its connections to other machines: whether it is the
+/// default, its address and its name.
+const CONNECTIONS: [&str; 5] = [
+    "system",
+    "connection",
+    "list",
+    "--format",
+    "apvm-connection {{.Default}} {{.URI}} {{.Name}}",
+];
+
 /// Asks Docker for its context's name and address, without the engine itself.
 /// With `DOCKER_HOST` set these are `default` and that address, which
 /// `docker context show` would not tell.
@@ -209,10 +230,37 @@ impl Engine {
 
     /// Where it listens, such as `unix:///var/run/docker.sock` or
     /// `ssh://[REDACTED]@example.test`, always without the user; `None` if
-    /// that is not known, which for Podman is the usual case.
+    /// that is not known, which for Podman is the usual case: a remote one is
+    /// asked by `locate` only.
     #[must_use]
     pub const fn address(&self) -> Option<&Shown> {
         self.address.as_ref()
+    }
+
+    /// Finds out where a remote Podman is that the user made the default (on
+    /// macOS and Windows: its virtual machine), which nothing else tells. Two
+    /// questions, 10 s at most; without an answer nothing changes.
+    ///
+    /// # Arguments
+    ///
+    /// * `connection` - The connection the environment names
+    ///   ([`PODMAN_CONNECTION`])
+    pub(crate) async fn locate(&mut self, connection: Option<&str>) {
+        let connection = connection.filter(|name| !name.is_empty());
+        if self.kind == Kind::Docker || (self.address.is_some() && connection.is_none()) {
+            return;
+        }
+        let deadline = Instant::now() + FIND_LIMIT;
+        let ask = async |args| {
+            let answer = self.ask(args, deadline).await.ok()?;
+            let told = String::from_utf8_lossy(&answer.stdout).into_owned();
+            answer.status.success().then_some(told)
+        };
+        let Some(socket) = ask(&REMOTE).await.as_deref().and_then(remote_socket) else {
+            return;
+        };
+        let connections = ask(&CONNECTIONS).await.unwrap_or_default();
+        self.address = Some(address_of(&connections, connection).unwrap_or(socket));
     }
 
     /// The one way to run the engine's program: without credentials and
@@ -425,6 +473,33 @@ fn parse_context(answer: &str) -> (Option<Shown>, Option<Shown>) {
         filled(name).filter(|name| name.as_str() != "default"),
         filled(address),
     )
+}
+
+/// The socket in the answer to [`REMOTE`], if that Podman is a remote one.
+///
+/// # Arguments
+///
+/// * `answer` - What Podman printed
+fn remote_socket(answer: &str) -> Option<Shown> {
+    let told = |line: &str| line.strip_prefix("apvm-remote true ").map(Shown::line);
+    answer.lines().find_map(told)
+}
+
+/// The address in the answer to [`CONNECTIONS`] that Podman uses.
+///
+/// # Arguments
+///
+/// * `answer` - What Podman printed
+/// * `wanted` - The connection's name; `None`: the default one
+fn address_of(answer: &str, wanted: Option<&str>) -> Option<Shown> {
+    let address = |line: &str| {
+        let line = line.strip_prefix("apvm-connection ")?;
+        let (is_default, line) = line.split_once(' ')?;
+        let (address, name) = line.split_once(' ')?;
+        let is_it = wanted.map_or(is_default == "true", |wanted| wanted == name.trim_end());
+        is_it.then(|| Shown::line(address))
+    };
+    answer.lines().find_map(address)
 }
 
 /// The error for an engine that answered with a failure.

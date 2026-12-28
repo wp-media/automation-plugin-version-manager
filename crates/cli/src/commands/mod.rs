@@ -5,6 +5,7 @@
 mod build;
 mod cache;
 mod config;
+mod container;
 mod group;
 mod info;
 mod inventory;
@@ -22,6 +23,7 @@ pub mod wp;
 pub use build::BuildArgs;
 pub use cache::CacheArgs;
 pub use config::ConfigArgs;
+pub use container::ContainerArgs;
 pub use group::GroupArgs;
 pub use info::InfoArgs;
 #[cfg(test)]

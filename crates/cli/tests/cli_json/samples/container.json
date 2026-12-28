@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "container": {
+    "inside": false,
+    "engine": "docker",
+    "context": null,
+    "address": "unix:///var/run/docker.sock",
+    "other_engine": "podman",
+    "problem": null,
+    "images": [
+      {
+        "tag": "localhost/apvm-build:<RECIPE>-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:<RECIPE>-php7.4",
+        "kind": "php",
+        "php": "7.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false,
+        "shared": false
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-php8.4",
+        "kind": "php",
+        "php": "8.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false,
+        "shared": false
+      },
+      {
+        "tag": "docker.io/library/php@<PHP-7.4>",
+        "kind": "download",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true,
+        "shared": false
+      }
+    ],
+    "leftover_containers": 2,
+    "leftover_volumes": 1,
+    "bytes": "<BYTES>"
+  }
+}

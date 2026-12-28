@@ -21,7 +21,7 @@ use super::*;
 use crate::build::progress::ClosureReporter;
 use crate::commands::checked_out::{CheckedOut, Delivery, Place, build_checked_out};
 use crate::git::BuildWorkspace;
-use crate::projects::ProjectRegistry;
+use crate::projects::{Project, ProjectRegistry};
 
 /// The files of a zip and their content.
 fn files(zip: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -61,13 +61,26 @@ fn print_differences(container: &Path, system: &Path) {
     println!("  {} files compared", names.len());
 }
 
+/// The engine to test with, if any is named.
+fn wanted() -> Option<Kind> {
+    let name = std::env::var("APVM_E2E_CONTAINER").ok()?;
+    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
+    Some(kind.expect("APVM_E2E_CONTAINER is docker or podman"))
+}
+
+/// A clone of a plugin, at its default branch.
+async fn cloned(project: &Project) -> BuildWorkspace {
+    let (url, repo) = (&project.repo_url, &project.repo);
+    let workspace = BuildWorkspace::with_repo_name("e2e", url, repo, None).unwrap();
+    workspace.clone_repo().await.unwrap();
+    workspace
+}
+
 /// Builds the default branch of a plugin both ways.
 async fn build(plugin: &str, kind: Kind) {
     let registry = ProjectRegistry::with_known_projects();
     let project = registry.get(plugin).unwrap();
-    let workspace = BuildWorkspace::with_repo_name(plugin, &project.repo_url, &project.repo, None);
-    let workspace = workspace.unwrap();
-    workspace.clone_repo().await.unwrap();
+    let workspace = cloned(project).await;
     let builder = project.builder.as_ref();
     let php = std::env::var("APVM_E2E_PHP").unwrap_or("7.4".into());
     if php != "7.4" {
@@ -133,12 +146,46 @@ async fn build(plugin: &str, kind: Kind) {
 #[tokio::test]
 #[ignore = "needs APVM_E2E_CONTAINER, an engine and the internet"]
 async fn wp_rocket_and_imagify_are_built_with_their_lowest_php() {
-    let Ok(name) = std::env::var("APVM_E2E_CONTAINER") else {
-        return;
-    };
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
-    let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
+    let Some(kind) = wanted() else { return };
     for plugin in ["wp-rocket", "imagify"] {
         build(plugin, kind).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "needs APVM_E2E_CONTAINER, an engine and the internet"]
+async fn a_package_that_does_not_exist_is_told_by_its_name() {
+    let Some(kind) = wanted() else { return };
+    let registry = ProjectRegistry::with_known_projects();
+    let project = registry.get("imagify").unwrap();
+    let workspace = cloned(project).await;
+    let file = workspace.repo_path().join("package.json");
+    let mut package: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    package["devDependencies"]["@apvm-no-such-scope/nope"] = "1.0.0".into();
+    std::fs::write(&file, package.to_string()).unwrap();
+    // Else npm only says that the two do not match
+    let _ = std::fs::remove_file(workspace.repo_path().join("package-lock.json"));
+    let spec = CheckedOut {
+        workspace: &workspace,
+        builder: project.builder.as_ref(),
+        version: "1.0",
+        pinned: false,
+        strip_credentials: true,
+        step_limit: None,
+        token: None,
+        check_php: false,
+        place: Place::Container {
+            plugin: "imagify",
+            wanted: Some(kind),
+            limit: Some(Duration::from_secs(1800)),
+        },
+    };
+    let out = tempfile::tempdir().unwrap();
+    let reporter = crate::build::progress::NullReporter;
+    let built = build_checked_out(&spec, &[], Delivery::Output(out.path()), &reporter).await;
+    let error = built.err().expect("no such package").to_string();
+    println!("{error}");
+    assert!(error.contains("@apvm-no-such-scope%2fnope"), "{error}");
+    assert!(!error.contains("\\u{d}"), "{error}");
 }

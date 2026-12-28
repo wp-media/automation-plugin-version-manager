@@ -449,3 +449,74 @@ fn the_environment_of_an_engine_has_no_credentials() {
         }
     }
 }
+
+/// Podman with two connections, the first one the default.
+const CONNECTED: &str = "echo 'some wrapper'
+    echo 'apvm-connection false ssh://core@10.0.0.7:22/run/podman.sock other'
+    echo 'apvm-connection true ssh://qa:pw@example.test:22/run/podman.sock my machine'";
+
+/// The address of a Podman after [`Engine::locate`], and the number of
+/// questions that took.
+///
+/// # Arguments
+///
+/// * `remote` - Its answer to [`REMOTE`]
+/// * `connections` - Its answer to [`CONNECTIONS`]
+/// * `known` - The address the environment gives
+/// * `connection` - The connection the environment names
+async fn located(
+    remote: &str,
+    connections: &str,
+    known: Option<&str>,
+    connection: Option<&str>,
+) -> (Option<String>, usize) {
+    let folder = folder();
+    let fake = FakeEngine::install(folder.path(), "podman");
+    fake.answer("info", remote);
+    fake.answer("system-connection", connections);
+    let mut engine = Engine::new(folder.path().join("podman"), PODMAN, Vec::new());
+    engine.address = known.map(Shown::line);
+    engine.locate(connection).await;
+    let address = engine.address().map(ToString::to_string);
+    (address, fake.calls().len())
+}
+
+#[test]
+fn a_remote_podman_is_told_with_the_address_of_its_connection() {
+    must_end(|| {
+        runtime().block_on(async {
+            let remote = "echo 'apvm-remote true unix:///run/podman.sock'";
+            let local = "echo 'apvm-remote false /run/user/1/podman.sock'";
+            let default = "ssh://[REDACTED]@example.test:22/run/podman.sock";
+            let other = "ssh://[REDACTED]@10.0.0.7:22/run/podman.sock";
+            let own = "unix:///run/podman.sock";
+            let host = "tcp://example.test:8080";
+            for (remote, connections, known, named, address, calls) in [
+                (remote, CONNECTED, None, None, Some(default), 2),
+                (remote, CONNECTED, None, Some(""), Some(default), 2),
+                (remote, CONNECTED, None, Some("other"), Some(other), 2),
+                (
+                    remote,
+                    CONNECTED,
+                    None,
+                    Some("my machine"),
+                    Some(default),
+                    2,
+                ),
+                // Podman takes the connection before the address
+                (remote, CONNECTED, Some(host), Some("other"), Some(other), 2),
+                (remote, CONNECTED, Some(host), None, Some(host), 0),
+                // Without connections, or an old one that does not tell them
+                (remote, "", None, None, Some(own), 2),
+                (remote, "exit 1", None, None, Some(own), 2),
+                (local, CONNECTED, None, None, None, 1),
+                ("exit 1", CONNECTED, None, None, None, 1),
+                ("echo nothing", CONNECTED, None, None, None, 1),
+            ] {
+                let found = located(remote, connections, known, named).await;
+                let expected = (address.map(String::from), calls);
+                assert_eq!(found, expected, "{known:?} {named:?}");
+            }
+        });
+    });
+}
