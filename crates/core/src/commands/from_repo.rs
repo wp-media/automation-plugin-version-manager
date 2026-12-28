@@ -168,7 +168,7 @@ pub(crate) fn unpinned(what: &str, other: &OtherRepo) -> Error {
 /// private target ([`BuildTarget::git_token`]). A registry build keeps
 /// [`BuildWorkspace::new`]; another repository's clone directory is named
 /// after the registry repository (builders splice it into shell commands,
-/// plan S12) and its temp directory is restricted to its owner.
+/// plan S12).
 ///
 /// # Arguments
 ///
@@ -178,7 +178,7 @@ pub(crate) fn unpinned(what: &str, other: &OtherRepo) -> Error {
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when the workspace can't be created or restricted;
+/// [`Error::Io`] when the workspace can't be created;
 /// [`Error::Build`] for an invalid registry repository name.
 pub(crate) fn target_workspace(
     project: &Project,
@@ -189,10 +189,7 @@ pub(crate) fn target_workspace(
     if target.other_repo.is_none() {
         return BuildWorkspace::new(&project.name, &target.repo_url, token);
     }
-    let workspace =
-        BuildWorkspace::with_repo_name(&project.name, &target.repo_url, &project.repo, token)?;
-    workspace.restrict_to_owner()?;
-    Ok(workspace)
+    BuildWorkspace::with_repo_name(&project.name, &target.repo_url, &project.repo, token)
 }
 
 /// The [`Error::InvalidSourceRepo`] of an identity check that failed in

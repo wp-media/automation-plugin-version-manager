@@ -592,6 +592,18 @@ pub(crate) fn private_dir_in(prefix: &str, parent: &Path) -> io::Result<tempfile
     builder.tempdir_in(parent)
 }
 
+/// What tests of private folders share.
+#[cfg(all(test, unix))]
+pub(crate) mod testutil {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// The permission bits of `path`, e.g. `0o700`.
+    pub(crate) fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+}
+
 // =============================================================================
 // Tests
 // =============================================================================

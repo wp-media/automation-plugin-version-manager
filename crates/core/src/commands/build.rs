@@ -3,7 +3,7 @@
 //! This module provides the main build command that handles building a project
 //! from any git reference (PR, branch, tag, or commit) with automatic detection.
 
-use crate::build::fs::{create_output_dir, naming};
+use crate::build::fs::{create_output_dir, naming, private_temp_dir};
 use crate::build::plugins::VersionOverride;
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
@@ -1035,7 +1035,8 @@ fn detect_version_from_files(
     builder: &dyn crate::build::plugins::Builder,
     files: &[(&str, Vec<u8>)],
 ) -> Option<String> {
-    let tmp = tempfile::tempdir().ok()?;
+    // For its owner only: the files may be a private repository's
+    let tmp = private_temp_dir("apvm-version-").ok()?;
     for (path, bytes) in files {
         let dest = tmp.path().join(path);
         if let Some(parent) = dest.parent() {
@@ -2887,14 +2888,10 @@ impl<'a> BuildCommand<'a> {
         // copy them in (the temp dir lives until this function returns, after
         // the warm below). A normal download writes straight to the output dir,
         // creating it first (the no-cache path skips the reuse helper that would
-        // otherwise create it).
+        // otherwise create it). The temp dir is for its owner only, as the
+        // assets may come from a private repository.
         let warm_tmp = if warm_cache {
-            Some(
-                tempfile::Builder::new()
-                    .prefix("apvm-warm-")
-                    .tempdir()
-                    .map_err(Error::Io)?,
-            )
+            Some(private_temp_dir("apvm-warm-").map_err(Error::Io)?)
         } else {
             create_output_dir(output_dir).map_err(|e| Error::Build(e.to_string()))?;
             None
@@ -4798,6 +4795,42 @@ mod tests {
             detect_version_from_files(&NestedVersionBuilder, &[("sub/plugin.php", header)]);
 
         assert_eq!(detected.as_deref(), Some("4.5.6"));
+    }
+
+    /// Its version is the mode of the folder it is looked up in.
+    #[cfg(unix)]
+    struct ModeBuilder;
+
+    #[cfg(unix)]
+    impl Builder for ModeBuilder {
+        fn version_requirement(&self) -> VersionRequirement {
+            VersionRequirement::Optional
+        }
+        fn detect_version(&self, working_dir: &std::path::Path) -> Result<Option<String>> {
+            let mode = crate::build::fs::testutil::mode_of(working_dir);
+            Ok(Some(format!("{mode:o}")))
+        }
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn artifacts(
+            &self,
+            _: &BuildContext,
+            _: &str,
+            _: &[&str],
+        ) -> crate::Result<Vec<BuildArtifact>> {
+            Ok(vec![])
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_version_from_files_keeps_them_from_other_users() {
+        let mode = detect_version_from_files(&ModeBuilder, &[("plugin.php", vec![])]);
+        assert_eq!(mode.as_deref(), Some("700"));
     }
 
     #[test]
