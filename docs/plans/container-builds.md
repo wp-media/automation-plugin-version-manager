@@ -138,7 +138,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 
 - `Apvm.create({ container?: boolean, containerEngine?: 'docker' | 'podman' })`: that instance's defaults (it never reads `config.json`, as today). `container?: boolean | null` in the options of `build`, `warmCache`, `installBuild`, and in the last argument of `buildFromPr`, `buildFromBranch`, `buildFromTag`, `buildFromCommit` (not `downloadRelease*`). `buildFrom*()` refuses any other key there, and a call that builds refuses `containerEngine`: neither may end in a build elsewhere than meant.
 - **Inside a container** the instance default behaves like the CLI's config: it builds there (`output.container` is `null`). Only the option of one call is refused (E1).
-- `output.container: { php: string | null, engine: string | null } | null`. `BuildPhase.PrepareContainer`. Event `container_image` with `image: { download, peak, kept }` in bytes. `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun })`.
+- `output.container: { php: string | null, engine: string | null } | null`. `BuildPhase.PrepareContainer`. Event `container_image` with `image: { engine, download, peak, kept }`, in bytes. `await apvm.containerStatus()`, `await apvm.cleanContainers({ dryRun })`.
 - `err.code`: `ContainerUnavailable` (E1–E4, E14–E16), `ContainerFailed` (the rest), with `err.reason` and `err.engine`. `AbortSignal`, `process.exit()` and a worker's end stop the container (F13).
 - **No advice** in results, events or errors: README and type comments say when a container is the better choice.
 

@@ -231,7 +231,7 @@ The CLI's settings (`apvm config set container …`) are not read.
 
 **What it protects, and what not.** The scripts cannot read this machine's files, environment and keys, nor apvm's token, licenses and cache: nothing is mounted, and only the sources of the built commit go in. But they **reach the internet, your network and services on this machine**, can send the sources away, on a cloud server probably also reach its metadata service, and see the proxy addresses of the engine's settings, a password in them included. The zip holds what they made: it is only as trustworthy as its code, on every site that gets it. So code of others is refused as on the system until `approvedForkCommit` or `trustFork` approves it. If the engine's own settings give every container something of this machine (Podman's `volumes`, `mounts`, `devices`), such code is not built at all (`hostMounts`).
 
-**What it costs.** The first build makes an image: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by the engine. Another PHP version adds about 40 to 65 MB. A `container_image` event tells the numbers before the download, `image: { download, peak, kept }` in bytes, only of what is missing; nothing asks, so abort the [`signal`](#cancelling) to stop it. The CLI removes the images (`apvm container clean`). A build has at most 4 GiB of memory, and no fixed limit of disk while it runs. The container and its volume are removed when the build ends.
+**What it costs.** The first build makes an image: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by the engine. Another PHP version adds about 40 to 65 MB. A `container_image` event tells the numbers before the download, `image: { engine, download, peak, kept }` (the last three in bytes), only of what is missing; nothing asks, so abort the [`signal`](#cancelling) to stop it. The CLI removes the images (`apvm container clean`). A build has at most 4 GiB of memory, and no fixed limit of disk while it runs. The container and its volume are removed when the build ends.
 
 - **Never on this system instead:** without a usable engine the build rejects. `backwpup` has no container build yet and rejects too.
 - **apvm in a container itself** starts no other one: `container: true` of a call rejects (`insideContainer`), an instance's default builds in the container that is there, with `output.container: null`.
@@ -842,7 +842,7 @@ interface JsBuildEvent {
   artifacts?: string[];       // For build_succeeded
   reason?: string;            // For build_failed
   resolvedRef?: JsResolvedRef; // For reference_resolved
-  image?: JsImageCost;        // For container_image: { download, peak, kept } in bytes
+  image?: JsImageCost;        // For container_image: { engine, download, peak, kept }, the last three in bytes
 }
 ```
 

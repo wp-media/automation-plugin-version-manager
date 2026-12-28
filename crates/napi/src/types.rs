@@ -2247,6 +2247,7 @@ mod tests {
                 }
                 "container_image" => {
                     let cost = js.image.as_ref().expect("a cost");
+                    assert_eq!(cost.engine, "docker");
                     let bytes = (cost.download, cost.peak, cost.kept);
                     assert_eq!(bytes, (90e6, 370e6, 210e6));
                     JsBuildEvent { image: None, ..js }

@@ -215,6 +215,9 @@ impl From<ContainerOrigin> for JsContainerOrigin {
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsImageCost {
+    /// The engine that makes and keeps it.
+    #[napi(ts_type = "'docker' | 'podman'")]
+    pub engine: String,
     /// What is downloaded.
     pub download: f64,
     /// The most disk it takes while it is made, with what is kept.
@@ -227,6 +230,7 @@ impl From<&Cost> for JsImageCost {
     fn from(cost: &Cost) -> Self {
         // Some hundred million bytes: exact in a JavaScript number.
         Self {
+            engine: cost.engine.name().to_string(),
             download: cost.download as f64,
             peak: cost.peak as f64,
             kept: cost.kept as f64,

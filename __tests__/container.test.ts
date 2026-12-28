@@ -235,7 +235,7 @@ it('is typed', () => {
     { php: '7.4', engine: 'docker' },
   ];
   const cost = (event: JsBuildEvent): number | undefined => event.image?.download;
-  expect(cost({ type: 'container_image', image: { download: 1, peak: 2, kept: 1 } })).toBe(1);
+  expect(cost({ type: 'container_image', image: { engine: 'docker', download: 1, peak: 2, kept: 1 } })).toBe(1);
   expect([Object.keys(reasons).length, configs.length, options.length, origins.length]).toStrictEqual([14, 3, 4, 2]);
 });
 
@@ -311,7 +311,7 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
     const step = { label: 'Making the container image', command: 'docker, PHP 7.4' };
     expect(told).toStrictEqual([
       { type: 'phase_started', phase: 'PrepareContainer', message: 'Preparing the container (docker, PHP 7.4)' },
-      { type: 'container_image', image: { download: 90e6, peak: 363e6, kept: 205e6 } },
+      { type: 'container_image', image: { engine: 'docker', download: 90e6, peak: 363e6, kept: 205e6 } },
       { type: 'step_started', step },
       { type: 'step_completed', step },
       { type: 'phase_completed', phase: 'PrepareContainer' },
