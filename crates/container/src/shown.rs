@@ -167,12 +167,16 @@ fn without_real_users(raw: &str) -> String {
 }
 
 /// Where the first `://` of a word is, also as PHP writes it in JSON.
+///
+/// Both forms in one pass that ends at the first one: a word may be megabytes
+/// of them, and a search for each form reads to its end every time.
 fn scheme_in(word: &str) -> Option<std::ops::Range<usize>> {
-    let found = [SCHEME, r":\/\/"].into_iter().filter_map(|scheme| {
-        let at = word.find(scheme)?;
-        Some(at..at + scheme.len())
-    });
-    found.min_by_key(|range| range.start)
+    word.match_indices(':').find_map(|(at, _)| {
+        let found = [SCHEME, r":\/\/"]
+            .into_iter()
+            .find(|scheme| word[at..].starts_with(scheme))?;
+        Some(at..at + found.len())
+    })
 }
 
 /// Adds a part of a word to `clean`, without the user it may start with.
@@ -538,5 +542,67 @@ mod tests {
         }
         let fits = format!("\u{1b}{}", "a".repeat(MOST - 6));
         assert_eq!(Shown::text(&fits).as_str().chars().count(), MOST);
+    }
+
+    /// Each form of the start of an address, wherever the other one is.
+    #[test]
+    fn the_first_start_of_an_address_is_found() {
+        for (word, start) in [
+            ("a:/b://c", Some(4..7)),
+            (r"a:\/\/b://c", Some(1..6)),
+            (r"a://b:\/\/c", Some(1..4)),
+            (":::://", Some(3..6)),
+            (r":\/:\/\/", Some(3..8)),
+            (r"\u{e9}:\//", None),
+            (":/", None),
+            ("", None),
+        ] {
+            assert_eq!(scheme_in(word), start, "{word}");
+        }
+    }
+
+    /// Whatever a script prints: escaping it does not give control back, so no
+    /// time limit and no Ctrl-C would stop it. A second or two in a debug build;
+    /// a search that starts anew at every address takes many minutes.
+    #[cfg(unix)]
+    #[test]
+    fn megabytes_of_anything_are_escaped_soon() {
+        /// Half of what is kept of a step's output.
+        const MUCH: usize = 2 * 1024 * 1024;
+        for unit in [
+            "://",
+            r":\/\/",
+            ":",
+            "/",
+            "\\",
+            "@",
+            "://a:b@",
+            "a:b@",
+            "@sha256:",
+            "@npm:",
+            "'",
+            "\"",
+            "\"://",
+            "`",
+            " ",
+            "\t",
+            "\r",
+            "a\r",
+            "\r\n",
+            "\u{8a71}\r",
+            "\u{8a71}",
+            "\u{1b}",
+            "\u{e0001}",
+            "\u{fffd}",
+            "x",
+        ] {
+            apvm_process::test_support::must_end(move || {
+                let raw = unit.repeat(MUCH / unit.len());
+                // The longest escape: one byte becomes six
+                assert!(output(&raw).len() <= 6 * raw.len(), "{unit:?}");
+                assert!(Shown::text(&raw).as_str().chars().count() <= MOST);
+                assert!(Shown::line(&raw).as_str().chars().count() <= MOST);
+            });
+        }
     }
 }

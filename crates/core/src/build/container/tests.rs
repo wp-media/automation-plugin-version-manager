@@ -576,6 +576,33 @@ fn a_failing_steps_messages_can_be_read() {
     );
 }
 
+/// Nothing stops apvm while it makes the messages harmless: no time limit, no
+/// Ctrl-C. [`test`] fails after a minute.
+#[test]
+fn a_failing_step_with_megabytes_of_messages_ends_the_build_soon() {
+    test(
+        "a_failing_step_with_megabytes_of_messages_ends_the_build_soon",
+        async |setup: Setup| {
+            for (unit, step) in [
+                (
+                    "://",
+                    r"yes '://' | tr -d '\n' | head -c 5000000 >&2; exit 1",
+                ),
+                (
+                    r":\/\/",
+                    r"yes ':\/\/' | tr -d '\n' | head -c 5000000 >&2; exit 1",
+                ),
+            ] {
+                let error = setup.refusal(&Scripted::new([step])).await.to_string();
+                // The last 4 MiB of it
+                assert!((4_194_304..4_194_600).contains(&error.len()), "{unit}");
+                assert!(error[error.len() - 100..].contains(unit));
+                std::fs::remove_dir_all(setup.work("")).unwrap();
+            }
+        },
+    );
+}
+
 #[test]
 fn a_step_that_was_killed_is_the_containers_failure() {
     test(

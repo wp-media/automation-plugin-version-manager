@@ -187,7 +187,7 @@ One place for the exact texts; the phases name the row. `<engine>` is `docker` o
 A failing build command stays `Error::Build` / `build_failed` with its stderr. In a container that text is made harmless first (`shown::output`), after apvm's own credentials were taken out:
 - Control characters except newline and tab become `\u{…}` (`\r\n` counts as newline), so a script cannot drive the terminal (OSC 52, title, clear).
 - Progress (curl, npm) that a lone `\r` lets later text overwrite is left out, as on a terminal. Text that is overwritten only in part, a long error by a short word, stays whole on a line of its own: nothing is hidden that a terminal would show.
-- The user and the password of an address become `[REDACTED]`. A user ends before the first `/`, `?` or `#`: `https://registry.npmjs.org/@scope%2fname` stays. An engine's `<detail>` keeps the stricter rule, up to the last `@`: there an address is often a malformed one, with a password that holds such characters.
+- The user and the password of an address become `[REDACTED]`. Escaping gives no control back, so no limit and no Ctrl-C stops it: the work has to be linear (tested with megabytes of the worst patterns). A user ends before the first `/`, `?` or `#`: `https://registry.npmjs.org/@scope%2fname` stays. An engine's `<detail>` keeps the stricter rule, up to the last `@`: there an address is often a malformed one, with a password that holds such characters.
 
  System builds keep their text: such a script runs as the user and can write to the terminal anyway.
 
