@@ -174,3 +174,39 @@ fn no_command_gets_credentials_and_ssh_alone_gets_the_agent() {
     // The agent and the platform are removed without being named
     assert_eq!(removed(&engine(None, &[])), [PLATFORM, SSH_AGENT]);
 }
+
+#[test]
+fn an_engine_of_this_machine_is_told_from_one_that_may_be_elsewhere() {
+    for (address, dockers, podmans) in [
+        ("unix:///run/docker.sock", true, true),
+        ("npipe:////./pipe/docker_engine", true, true),
+        ("fd://3", true, true),
+        // A Podman machine; for Docker only a tunnel can be there
+        (
+            "ssh://core@127.0.0.1:52345/run/user/501/podman/podman.sock",
+            false,
+            true,
+        ),
+        ("SSH://core@LocalHost:52345", false, true),
+        ("ssh://[::1]:22/run/podman.sock", false, true),
+        // A tunnel may start there
+        ("tcp://127.0.0.1:2375", false, false),
+        ("ssh://qa:pw@example.test:22/run/podman.sock", false, false),
+        ("ssh://127.0.0.1.example.test/x", false, false),
+        ("ssh://127.0.0.1@example.test/x", false, false),
+        ("ssh://localhost.example.test", false, false),
+        ("ssh://example.test/@localhost", false, false),
+        ("ssh://", false, false),
+        ("unix", false, false),
+        ("", false, false),
+    ] {
+        for (kind, is_ours) in [(Kind::Docker, dockers), (Kind::Podman, podmans)] {
+            assert_eq!(is_here(kind, address), is_ours, "{kind} {address}");
+        }
+    }
+    // Not known: only a remote Podman may be elsewhere
+    let mut engine = engine(None, &[]);
+    assert!(!engine.is_elsewhere());
+    engine.is_remote = true;
+    assert!(engine.is_elsewhere());
+}

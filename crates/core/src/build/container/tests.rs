@@ -576,6 +576,33 @@ fn a_failing_steps_messages_can_be_read() {
     );
 }
 
+/// Nothing stops apvm while it makes the messages harmless: no time limit, no
+/// Ctrl-C. [`test`] fails after a minute.
+#[test]
+fn a_failing_step_with_megabytes_of_messages_ends_the_build_soon() {
+    test(
+        "a_failing_step_with_megabytes_of_messages_ends_the_build_soon",
+        async |setup: Setup| {
+            for (unit, step) in [
+                (
+                    "://",
+                    r"yes '://' | tr -d '\n' | head -c 5000000 >&2; exit 1",
+                ),
+                (
+                    r":\/\/",
+                    r"yes ':\/\/' | tr -d '\n' | head -c 5000000 >&2; exit 1",
+                ),
+            ] {
+                let error = setup.refusal(&Scripted::new([step])).await.to_string();
+                // The last 4 MiB of it
+                assert!((4_194_304..4_194_600).contains(&error.len()), "{unit}");
+                assert!(error[error.len() - 100..].contains(unit));
+                std::fs::remove_dir_all(setup.work("")).unwrap();
+            }
+        },
+    );
+}
+
 #[test]
 fn a_step_that_was_killed_is_the_containers_failure() {
     test(
@@ -1208,35 +1235,53 @@ fn every_plugin_gets_the_php_of_its_own_header() {
 
 #[test]
 fn another_machine_that_gets_the_sources_is_named() {
-    for (kind, context, address, told) in [
-        (Kind::Podman, None, None, "podman"),
+    let (here, elsewhere) = (false, true);
+    for (kind, context, address, is_elsewhere, told) in [
+        (Kind::Podman, None, None, here, "podman"),
         (
-            Kind::Docker,
+            Kind::Podman,
             None,
-            Some("unix:///run/docker.sock"),
-            "docker",
+            None,
+            elsewhere,
+            "podman, remote, address unknown",
         ),
         (
             Kind::Docker,
             None,
-            Some("npipe:////./pipe/docker_engine"),
+            Some("unix:///run/docker.sock"),
+            here,
             "docker",
         ),
         (
             Kind::Docker,
             Some("prod"),
             Some("ssh://h"),
+            elsewhere,
             "docker, context prod",
+        ),
+        (
+            Kind::Docker,
+            Some("desktop-linux"),
+            Some("unix:///d.sock"),
+            here,
+            "docker, context desktop-linux",
         ),
         (
             Kind::Docker,
             None,
             Some("tcp://h:2376"),
+            elsewhere,
             "docker at tcp://h:2376",
         ),
-        (Kind::Podman, None, Some("ssh://h"), "podman at ssh://h"),
+        (
+            Kind::Podman,
+            None,
+            Some("ssh://h"),
+            elsewhere,
+            "podman at ssh://h",
+        ),
     ] {
-        assert_eq!(place(kind, context, address), told);
+        assert_eq!(place(kind, context, address, is_elsewhere), told);
     }
 }
 
@@ -1257,6 +1302,48 @@ fn a_context_is_in_the_message_of_the_phase() {
             );
         },
     );
+}
+
+/// Its program is asked for the connection it uses, as nothing in the
+/// environment names it.
+#[test]
+fn a_remote_podman_is_named_in_the_message_of_the_phase() {
+    let name = "a_remote_podman_is_named_in_the_message_of_the_phase";
+    // Podman takes empty ones for none
+    let env = [("CONTAINER_HOST", ""), ("CONTAINER_CONNECTION", "")];
+    in_child_with(module_path!(), name, &env, |tools| {
+        let (podman, state) = working_engine(&tools, Kind::Podman);
+        podman.work_remotely();
+        check_with(&tools, async move |setup: Setup| {
+            let builder = Scripted::packing();
+            let machine = "ssh://core@127.0.0.1:52345/run/user/501/podman/podman.sock";
+            for (address, place) in [
+                (
+                    Some("ssh://qa:pw@h.example.test/run/podman.sock"),
+                    "podman at ssh://[REDACTED]@h.example.test/run/podman.sock",
+                ),
+                // Of macOS and Windows
+                (Some(machine), "podman"),
+                (None, "podman, remote, address unknown"),
+            ] {
+                let answer = address.map_or("exit 1".into(), |address| {
+                    format!("echo 'apvm-connection true {address} build'")
+                });
+                podman.answer("system-connection", &answer);
+                let mut spec = setup.spec(&builder);
+                spec.place = Place::Container {
+                    plugin: "p",
+                    wanted: Some(Kind::Podman),
+                    limit: None,
+                };
+                setup.told.lock().unwrap().clear();
+                let _ = std::fs::remove_dir_all(state.join("work"));
+                setup.build(&spec, &[]).await.unwrap();
+                let phase = format!("PrepareContainer: Preparing the container ({place}, PHP 7.4)");
+                assert_eq!(setup.told()[0], phase);
+            }
+        });
+    });
 }
 
 #[test]

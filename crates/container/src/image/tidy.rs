@@ -8,11 +8,10 @@
 //!
 //! The label alone does not tell: what somebody makes of apvm's images has it
 //! too. So one with a name counts only with a name of apvm's ([`tag_of`]), and
-//! one without only if it is no copy of a container ([`Nameless`]).
+//! one without only if nobody else can have made or pulled it ([`Nameless`]).
 //!
-//! Two exceptions, as nothing tells them apart: an image without a name that
-//! somebody built `FROM` one of apvm's, and a pinned one that somebody pulled
-//! by its digest and gave no tag. Both go when no container uses them.
+//! One exception, as nothing tells it apart: a pinned image that somebody
+//! pulled by its digest and gave no tag. It goes when no container uses it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -38,10 +37,14 @@ const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 /// being committed has none for a moment, and would be gone when it gets it.
 pub(crate) const YOUNG: Duration = Duration::from_secs(10 * 60);
 
-/// Whose an image without a name is: its id, and in brackets the value of the
-/// containers' label ([`held::LABEL`]). A making empties that in apvm's own
-/// images; a copy of a container has it as it was.
-const WHOSE: &str = r#"{{.ID}} [{{index .Config.Labels "dev.apvm.container"}}]"#;
+/// Whose an image without a name may be, of which [`Candidate`] reads a line:
+/// its id, the number of its tags and of its names with a digest, the value of
+/// [`recipe::HISTORY`], and in brackets that of the containers' label
+/// ([`held::LABEL`]).
+const WHOSE: &str = r#"{{.ID}} {{len .RepoTags}} {{len .RepoDigests}} {{index .Config.Labels "dev.apvm.history"}} [{{index .Config.Labels "dev.apvm.container"}}]"#;
+
+/// Starts a line for each step in an image's history.
+const STEP: &str = "apvm-step ";
 
 /// The tags of an image, one per line.
 const TAGS: &str = "{{range .RepoTags}}{{println .}}{{end}}";
@@ -118,42 +121,70 @@ async fn remove_nameless(engine: &Engine) {
 /// The ids of the images without a name that have apvm's label.
 #[derive(Debug, Default)]
 pub(crate) struct Nameless {
-    /// apvm's.
+    /// Surely apvm's: see [`Candidate`].
     pub(crate) ours: Vec<String>,
-    /// The user's: copies of apvm's containers (`docker commit`). They have
-    /// the containers' label, which apvm takes off its own images.
-    pub(crate) copies: Vec<String>,
+    /// All others that the engine tells about.
+    pub(crate) users: Vec<String>,
 }
 
-impl Nameless {
-    /// Tells apvm's from the user's.
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - The ids of all
-    /// * `told` - The answer to [`WHOSE`]. One that it does not tell about is
-    ///   in neither list: what is not known is not removed
-    fn of(ids: Vec<String>, told: &str) -> Self {
-        // Podman's `inspect` leaves out the algorithm that its `ls` tells
-        let plain = |id: &str| id.trim_start_matches("sha256:").to_string();
-        let whose = |line: &str| {
-            let (id, value) = line.trim().split_once(' ')?;
-            Some((plain(id), value == "[]"))
+/// An image without a name, as one line of the answer to [`WHOSE`] tells it.
+///
+/// Three things make it the user's. A making leaves none of them:
+///
+/// - The containers' label has a value: a copy of one of apvm's containers
+///   (`docker commit`). A making empties it.
+/// - It has a name with a digest: pulled by that. Docker's older store lists it
+///   among those without a name.
+/// - Its history is not as long as its label says: made of one of apvm's, by a
+///   Dockerfile or `docker commit`, which adds a step.
+#[derive(Debug, PartialEq, Eq)]
+struct Candidate<'a> {
+    /// Its id without the algorithm, which Podman's `inspect` leaves out.
+    id: &'a str,
+    /// The steps its history must have; `None` if it is the user's in any case.
+    steps: Option<usize>,
+}
+
+impl<'a> Candidate<'a> {
+    /// Reads a line; `None` if it is none, as a wrapper's.
+    fn of(line: &'a str) -> Option<Self> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (id, rest) = words.split_first()?;
+        let ["0", "0", steps, "[]"] = rest else {
+            let is_line = rest.last().is_some_and(|last| last.ends_with(']'));
+            return is_line.then_some(Self {
+                id: plain(id),
+                steps: None,
+            });
         };
-        let whose: HashMap<String, bool> = told.lines().filter_map(whose).collect();
-        let mut nameless = Self::default();
-        for id in ids {
-            match whose.get(&plain(&id)) {
-                Some(true) => nameless.ours.push(id),
-                Some(false) => nameless.copies.push(id),
-                None => {}
-            }
-        }
-        nameless
+        Some(Self {
+            id: plain(id),
+            steps: steps.parse().ok(),
+        })
     }
 }
 
-/// The images without a name that have apvm's label.
+/// An id without its algorithm.
+fn plain(id: &str) -> &str {
+    id.trim_start_matches("sha256:")
+}
+
+/// The number of steps in an image's history; `None` if the engine does not
+/// tell.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `id` - The image's id
+async fn steps_of(engine: &Engine, id: &str) -> Option<usize> {
+    let format = format!("{STEP}{{{{.ID}}}}");
+    let told = answer(engine, &["image", "history", "--format", &format, id]).await;
+    let told = told.ok()?;
+    Some(told.lines().filter(|line| line.starts_with(STEP)).count())
+}
+
+/// The images without a name that have apvm's label. One that the engine does
+/// not tell about is in neither list: what is not known is not removed.
 ///
 /// Not by a filter for the containers' label with its value: see [`list`].
 ///
@@ -168,14 +199,28 @@ impl Nameless {
 pub(crate) async fn nameless(engine: &Engine, age: Option<Duration>) -> Result<Nameless, Shown> {
     let start = ["image", "ls", "-q", "--no-trunc"];
     let all = list(engine, &start, age, &["--filter", "dangling=true"]).await?;
+    let mut nameless = Nameless::default();
     if all.is_empty() {
-        return Ok(Nameless::default());
+        return Ok(nameless);
     }
     let ids = all.iter().map(String::as_str);
     let ask = ["image", "inspect", "--format", WHOSE];
     let ask: Vec<&str> = ask.into_iter().chain(ids).collect();
     let told = answer(engine, &ask).await?;
-    Ok(Nameless::of(all, &told))
+    let told = told.lines().filter_map(Candidate::of);
+    let steps: HashMap<&str, Option<usize>> = told.map(|it| (it.id, it.steps)).collect();
+    for id in &all {
+        let Some(&steps) = steps.get(plain(id)) else {
+            continue;
+        };
+        let is_ours = steps.is_some() && steps_of(engine, id).await == steps;
+        let list = match is_ours {
+            true => &mut nameless.ours,
+            false => &mut nameless.users,
+        };
+        list.push(id.clone());
+    }
+    Ok(nameless)
 }
 
 /// The names of apvm's images, and of all that somebody built `FROM` one:
@@ -407,19 +452,35 @@ mod tests {
     }
 
     #[test]
-    fn only_a_nameless_image_that_is_surely_apvms_is_apvms() {
-        // Docker's ids and Podman's
-        let ids = ["sha256:aa", "sha256:bb", "sha256:cc", "sha256:dd", "ee"];
-        let told = "a wrapper's line\nsha256:aa []\r\nbb [1]\ncc []\nee [<no value>]\n";
-        let found = Nameless::of(ids.map(String::from).into(), told);
-        assert_eq!(found.ours, ["sha256:aa", "sha256:cc"]);
-        assert_eq!(found.copies, ["sha256:bb", "ee"]);
+    fn a_line_tells_whose_an_image_without_a_name_may_be() {
+        for (line, told) in [
+            // Docker's ids and Podman's
+            ("sha256:aa 0 0 3 []\r", Some(("aa", Some(3)))),
+            ("aa 0 0 4 []", Some(("aa", Some(4)))),
+            // A copy of a container, one with a tag, one with a digest
+            ("aa 0 0 4 [1]", Some(("aa", None))),
+            ("aa 1 0 4 []", Some(("aa", None))),
+            ("aa 0 1 4 []", Some(("aa", None))),
+            // Without the label, or with something else in it
+            ("aa 0 0  []", Some(("aa", None))),
+            ("aa 0 0 x []", Some(("aa", None))),
+            ("aa 0 0 <no value> [<no value>]", Some(("aa", None))),
+            ("a wrapper's line", None),
+            ("aa", None),
+            ("", None),
+        ] {
+            let candidate = Candidate::of(line);
+            let expected = told.map(|(id, steps)| Candidate { id, steps });
+            assert_eq!(candidate, expected, "{line}");
+        }
     }
 
     #[test]
-    fn a_copy_is_told_by_the_label_of_the_containers() {
+    fn the_question_has_the_labels_that_a_making_gives() {
         let (label, _) = held::LABEL.split_once('=').expect("a value");
-        assert!(WHOSE.contains(&format!("\"{label}\"")));
+        for label in [label, recipe::HISTORY] {
+            assert!(WHOSE.contains(&format!("\"{label}\"")));
+        }
     }
 
     #[test]

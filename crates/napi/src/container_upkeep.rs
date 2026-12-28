@@ -50,6 +50,10 @@ pub struct JsContainerStatus {
     /// Where the engine listens, if known, without a user or password. It may
     /// be another machine's.
     pub address: Option<String>,
+    /// Whether the engine is, or may be, on another machine, which then gets
+    /// the sources; also when its `address` is not known. A Podman machine of
+    /// this computer is none. `null` without an engine.
+    pub remote: Option<bool>,
     /// The other engine, if it is installed too. It is not looked into.
     #[napi(ts_type = "'docker' | 'podman'")]
     pub other_engine: Option<String>,
@@ -123,6 +127,8 @@ pub struct JsContainerCleanReport {
     pub context: Option<String>,
     /// As in `JsContainerStatus`.
     pub address: Option<String>,
+    /// As in `JsContainerStatus`.
+    pub remote: bool,
     /// The other engine, if it is installed too. Nothing is removed from it.
     #[napi(ts_type = "'docker' | 'podman'")]
     pub other_engine: Option<String>,
@@ -289,6 +295,7 @@ impl From<&Status> for JsContainerStatus {
             engine: kind.map(name),
             context: used.and_then(|used| used.context.as_ref().map(ToString::to_string)),
             address: used.and_then(|used| used.address.as_ref().map(ToString::to_string)),
+            remote: used.map(|used| used.is_elsewhere),
             other_engine: used.and_then(|used| used.other).map(name),
             other_problem: used
                 .and_then(|used| used.other_problem.as_ref())
@@ -357,6 +364,7 @@ impl JsContainerCleanReport {
             kind,
             context,
             address,
+            is_elsewhere,
             other,
             other_problem,
         } = engine;
@@ -365,6 +373,7 @@ impl JsContainerCleanReport {
             engine: name(*kind),
             context: context.as_ref().map(ToString::to_string),
             address: address.as_ref().map(ToString::to_string),
+            remote: *is_elsewhere,
             other_engine: other.map(name),
             other_problem: other_problem.as_ref().map(JsContainerProblem::from),
             images_removed: images.iter().map(JsContainerImage::from).collect(),
@@ -425,6 +434,7 @@ mod tests {
             kind: Kind::Docker,
             context: Some(Shown::line("prod")),
             address: Some(Shown::line("ssh://[REDACTED]@build.example.test")),
+            is_elsewhere: true,
             other: Some(Kind::Podman),
             other_problem: None,
         }
@@ -444,6 +454,7 @@ mod tests {
             kind: Kind::Podman,
             context: None,
             address: None,
+            is_elsewhere: false,
             other: Some(Kind::Docker),
             other_problem: Some(error),
         };
@@ -496,6 +507,7 @@ mod tests {
             engine: Some("docker".to_string()),
             context: Some("prod".to_string()),
             address: Some("ssh://[REDACTED]@build.example.test".to_string()),
+            remote: Some(true),
             other_engine: Some("podman".to_string()),
             other_problem: None,
             problem: None,
@@ -517,6 +529,7 @@ mod tests {
             leftover_volumes: 0,
         });
         assert_eq!(status.other_engine.as_deref(), Some("docker"));
+        assert_eq!(status.remote, Some(false));
         assert_eq!(status.other_problem.as_ref(), Some(&problem));
         assert_eq!(status.problem, None);
         let cleaned = Cleaned {
@@ -541,6 +554,7 @@ mod tests {
         {
             let status = without_engine(error.clone());
             assert_eq!(status.engine.as_deref(), engine);
+            assert_eq!(status.remote, None);
             assert_eq!(status.inside, error == Error::InsideContainer);
             let problem = status.problem.expect("a problem");
             assert_eq!(problem.reason, error.reason());
@@ -626,6 +640,7 @@ mod tests {
                 engine: "docker".to_string(),
                 context: Some("prod".to_string()),
                 address: Some("ssh://[REDACTED]@build.example.test".to_string()),
+                remote: true,
                 other_engine: Some("podman".to_string()),
                 other_problem: None,
                 images_removed: cleaned.images.iter().map(JsContainerImage::from).collect(),

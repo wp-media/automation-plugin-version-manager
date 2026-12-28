@@ -280,7 +280,7 @@ it('the upkeep is typed', () => {
   // @ts-expect-error — no such option.
   options.push({ dryrun: true });
   const status: JsContainerStatus = {
-    inside: false, engine: null, context: null, address: null, otherEngine: null, otherProblem: null, problem: null,
+    inside: false, engine: null, context: null, address: null, remote: null, otherEngine: null, otherProblem: null, problem: null,
     images: [], leftoverContainers: 0, leftoverVolumes: 0, bytes: 0,
   };
   // @ts-expect-error — a clean-up without an engine rejects.
@@ -374,7 +374,7 @@ describe.skipIf(!hasStage)('what apvm keeps in an engine (fake engine)', () => {
       image(known.oldPhp, 'php', { php: '8.4', bytes: 54e6, current: false }),
       image(known.download, 'download', { bytes: 96e6 }),
     ];
-    const engine = { engine: 'docker', context: null, address: 'unix:///var/run/docker.sock', otherEngine: 'podman', otherProblem: null };
+    const engine = { engine: 'docker', context: null, address: 'unix:///var/run/docker.sock', remote: false, otherEngine: 'podman', otherProblem: null };
     const report = {
       dryRun: false,
       ...engine,
@@ -534,7 +534,7 @@ describe.skipIf(!hasStage)('what apvm keeps in an engine (fake engine)', () => {
     );
     const looked = (engine: string | null, reason: string, problem: unknown, message: unknown) => {
       const status = {
-        inside: false, engine, context: null, address: null, otherEngine: null, otherProblem: null, problem: { reason, message: problem },
+        inside: false, engine, context: null, address: null, remote: null, otherEngine: null, otherProblem: null, problem: { reason, message: problem },
         images: [], leftoverContainers: 0, leftoverVolumes: 0, bytes: 0,
       };
       const rejected = { code: 'ContainerUnavailable', reason, engine, message };

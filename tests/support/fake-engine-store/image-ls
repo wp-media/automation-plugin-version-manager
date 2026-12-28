@@ -6,7 +6,7 @@ for arg; do case $arg in
     until=*) least=${arg#until=}; least=${least%s} ;;
 esac; done
 while IFS='|' read -r name label age id _; do
-    case $label in yes | copy) ;; *) continue ;; esac
+    case $label in yes | copy | pulled | built) ;; *) continue ;; esac
     [ "$age" -ge "$least" ] || continue
     case $nameless$name in
         'yes<none>') echo "$id" ;;

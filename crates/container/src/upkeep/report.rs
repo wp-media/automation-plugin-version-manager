@@ -12,6 +12,8 @@ pub struct Used {
     pub context: Option<Shown>,
     /// As [`Engine::address`](crate::Engine::address).
     pub address: Option<Shown>,
+    /// As [`Engine::is_elsewhere`](crate::Engine::is_elsewhere).
+    pub is_elsewhere: bool,
     /// The other engine, if it is installed too. What apvm may have in there
     /// is neither told nor removed.
     pub other: Option<Kind>,
@@ -239,6 +241,7 @@ mod tests {
                 kind: Kind::Docker,
                 context: Some(Shown::line("prod")),
                 address: None,
+                is_elsewhere: false,
                 other: None,
                 other_problem: None,
             },

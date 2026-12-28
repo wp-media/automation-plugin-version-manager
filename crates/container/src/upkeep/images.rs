@@ -83,7 +83,7 @@ async fn labelled(engine: &Engine) -> Result<Vec<Found>, Shown> {
     names.extend(nameless.ours);
     // One without a tag cannot be asked for by such a name
     users.retain(|name| !name.contains("<none>"));
-    users.extend(nameless.copies);
+    users.extend(nameless.users);
 
     let mut found = facts_of(engine, &names, &users).await?;
     let users = found.split_off(names.len());

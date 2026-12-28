@@ -568,6 +568,20 @@ pub(crate) fn create_private(path: &Path) -> io::Result<std::fs::File> {
 ///
 /// The system's error.
 pub(crate) fn private_temp_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    private_dir_in(prefix, &tempfile::env::temp_dir())
+}
+
+/// [`private_temp_dir`] in another folder.
+///
+/// # Arguments
+///
+/// * `prefix` - How its name starts
+/// * `parent` - The folder it is made in
+///
+/// # Errors
+///
+/// The system's error.
+pub(crate) fn private_dir_in(prefix: &str, parent: &Path) -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
     #[cfg(unix)]
@@ -575,7 +589,7 @@ pub(crate) fn private_temp_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir()
+    builder.tempdir_in(parent)
 }
 
 // =============================================================================

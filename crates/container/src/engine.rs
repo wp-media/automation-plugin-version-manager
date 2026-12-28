@@ -10,6 +10,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::process::Output;
@@ -42,11 +43,16 @@ const SSH_AGENT: &str = "SSH_AUTH_SOCK";
 /// is asked for with [`CONTEXT`].
 const PODMAN_ADDRESS: &str = "CONTAINER_HOST";
 
-/// The name of a connection of Podman's: comes before [`PODMAN_ADDRESS`].
-pub(crate) const PODMAN_CONNECTION: &str = "CONTAINER_CONNECTION";
+/// The name of a connection of Podman's. Which of the two counts:
+/// [`CONNECTION_FIRST`].
+const PODMAN_CONNECTION: &str = "CONTAINER_CONNECTION";
 
-/// Asks Podman whether it works with another machine, and for its socket
-/// there: as that machine names it, not how it is reached.
+/// From this Podman on [`PODMAN_CONNECTION`] comes before [`PODMAN_ADDRESS`], for
+/// sure: 4.4 does it the other way round, 4.9 already like this.
+const CONNECTION_FIRST: u32 = 5;
+
+/// Asks a remote Podman for its socket: as the machine it is on names it, not
+/// how it is reached.
 const REMOTE: [&str; 3] = [
     "info",
     "--format",
@@ -62,6 +68,9 @@ const CONNECTIONS: [&str; 5] = [
     "--format",
     "apvm-connection {{.Default}} {{.URI}} {{.Name}}",
 ];
+
+/// Starts each line of the answer to [`CONNECTIONS`] that counts.
+const CONNECTION_MARK: &str = "apvm-connection ";
 
 /// Asks Docker for its context's name and address, without the engine itself.
 /// With `DOCKER_HOST` set these are `default` and that address, which
@@ -243,6 +252,8 @@ pub struct Engine {
     /// Whether it is a Podman whose program only passes its work on
     /// ([`CLIENT`]).
     is_remote: bool,
+    /// Whether it is reached by SSH although [`Self::address`] does not tell.
+    is_maybe_by_ssh: bool,
     /// Why the search did not take the engine that comes before it.
     passed_over: Option<Error>,
     /// Environment variables its program does not get.
@@ -287,6 +298,7 @@ impl Engine {
             context: None,
             address: None,
             is_remote: false,
+            is_maybe_by_ssh: false,
             passed_over: None,
             credentials,
         }
@@ -313,12 +325,24 @@ impl Engine {
     }
 
     /// Where it listens, such as `unix:///var/run/docker.sock` or
-    /// `ssh://[REDACTED]@example.test`, always without the user; `None` if
-    /// that is not known, which for Podman is the usual case: a remote one is
-    /// asked by `locate` only.
+    /// `ssh://[REDACTED]@example.test`, always without the user. `None` if
+    /// that is not known for sure, and for a Podman that is no remote one.
     #[must_use]
     pub const fn address(&self) -> Option<&Shown> {
         self.address.as_ref()
+    }
+
+    /// Whether it is, or may be, on another machine, which then gets the
+    /// sources: also when its [`Self::address`] is not known.
+    ///
+    /// Podman's virtual machine is a part of this one. A `tcp://` address of
+    /// this machine counts as another one, as a tunnel may start there.
+    #[must_use]
+    pub fn is_elsewhere(&self) -> bool {
+        match &self.address {
+            Some(address) => !is_here(self.kind, address.as_str()),
+            None => self.is_remote,
+        }
     }
 
     /// Why [`Self::find`] did not take the engine that it looks for before this
@@ -327,30 +351,48 @@ impl Engine {
         self.passed_over.as_ref()
     }
 
-    /// Finds out where a remote Podman is that the user made the default (on
-    /// macOS and Windows: its virtual machine), which nothing else tells. Two
-    /// questions, 10 s at most; without an answer nothing changes.
+    /// Finds out where a Podman is that was found to be usable: for one that is
+    /// no remote one nowhere, whatever the environment names.
+    ///
+    /// Two questions at most; without an answer the address is not known.
     ///
     /// # Arguments
     ///
-    /// * `connection` - The connection the environment names
-    ///   ([`PODMAN_CONNECTION`])
-    pub(crate) async fn locate(&mut self, connection: Option<&str>) {
-        let connection = connection.filter(|name| !name.is_empty());
-        if self.kind == Kind::Docker || (self.address.is_some() && connection.is_none()) {
-            return;
-        }
-        let deadline = Instant::now() + FIND_LIMIT;
+    /// * `named` - What the environment names
+    /// * `major` - Its version
+    /// * `deadline` - When a question is given up
+    async fn locate(&mut self, named: Named<'_>, major: u32, deadline: Instant) {
+        let was_by_ssh = self.is_reached_by_ssh();
+        self.address = match self.is_remote {
+            true => self.destination(named, major, deadline).await,
+            false => None,
+        };
+        self.is_maybe_by_ssh = was_by_ssh && self.is_remote && self.address.is_none();
+    }
+
+    /// The address a remote Podman's program works with, in Podman's own order
+    /// (`setupRemoteConnection`); `None` rather than one that may be wrong.
+    ///
+    /// # Arguments
+    ///
+    /// As for [`Self::locate`]
+    async fn destination(&self, named: Named<'_>, major: u32, deadline: Instant) -> Option<Shown> {
         let ask = async |args| {
             let answer = self.ask(args, deadline).await.ok()?;
             let told = String::from_utf8_lossy(&answer.stdout).into_owned();
             answer.status.success().then_some(told)
         };
-        let Some(socket) = ask(&REMOTE).await.as_deref().and_then(remote_socket) else {
-            return;
-        };
-        let connections = ask(&CONNECTIONS).await.unwrap_or_default();
-        self.address = Some(address_of(&connections, connection).unwrap_or(socket));
+        match (named.connection, named.address) {
+            (None, Some(address)) => return Some(Shown::line(address)),
+            (Some(_), Some(_)) if major < CONNECTION_FIRST => return None,
+            _ => {}
+        }
+        let connections = ask(&CONNECTIONS).await?;
+        if named.connection.is_none() && !connections.contains(CONNECTION_MARK) {
+            // Then it works with the usual socket of this machine
+            return remote_socket(&ask(&REMOTE).await?);
+        }
+        address_of(&connections, named.connection)
     }
 
     /// The one way to run the engine's program: without credentials and
@@ -397,15 +439,46 @@ impl Engine {
 
     /// Whether its program connects with SSH, and may need the agent.
     fn is_reached_by_ssh(&self) -> bool {
-        const SCHEME: &str = "ssh://";
-        let address = self.address.as_ref().map_or("", Shown::as_str);
-        let scheme = address.get(..SCHEME.len());
-        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
+        let scheme = self
+            .address
+            .as_ref()
+            .and_then(|it| it.as_str().split_once("://"));
+        self.is_maybe_by_ssh || scheme.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh"))
     }
 
     /// Finds out which engine the program is, where it listens, whether it can
     /// be used, for Docker's which engine answers it, and for Podman's whether
-    /// it is a remote one.
+    /// it is a remote one, and where.
+    ///
+    /// # Arguments
+    ///
+    /// * `named` - What the environment names for Podman
+    /// * `deadline` - When it is given up
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPermission`], [`Error::NotRunning`], [`Error::NotDocker`],
+    /// [`Error::TooOld`].
+    async fn probe(mut self, named: Named<'_>, deadline: Instant) -> Result<Self> {
+        let version = self.ask(&["--version"], deadline).await?;
+        self.kind = Kind::of(self.kind, &version.stdout);
+        if self.kind == Kind::Docker {
+            self.set_context(&self.ask(&CONTEXT, deadline).await?);
+            self.answer(&ANSWERS, deadline).await?;
+            refuse_other_server(&self.answer(&SERVER, deadline).await?)?;
+            return Ok(self);
+        }
+        let major = self.set_podman(&version, named.address)?;
+        self.answer(&ANSWERS, deadline).await?;
+        self.is_remote = is_remote(&self.answer(&CLIENT, deadline).await?)?;
+        self.locate(named, major, deadline).await;
+        Ok(self)
+    }
+
+    /// [`Self::probe`] for who cannot wait: the same questions in two rounds
+    /// instead of four, as each may take long to start (Windows with a virus
+    /// scanner). The second one needs the first: which engine it is, and whether
+    /// it may get the SSH agent. Where a remote Podman is stays open.
     ///
     /// # Arguments
     ///
@@ -413,30 +486,6 @@ impl Engine {
     /// * `deadline` - When it is given up
     ///
     /// # Errors
-    ///
-    /// [`Error::NoPermission`], [`Error::NotRunning`], [`Error::NotDocker`],
-    /// [`Error::TooOld`].
-    async fn probe(mut self, podman_address: Option<&str>, deadline: Instant) -> Result<Self> {
-        let version = self.ask(&["--version"], deadline).await?;
-        self.kind = Kind::of(self.kind, &version.stdout);
-        match self.kind {
-            Kind::Docker => self.set_context(&self.ask(&CONTEXT, deadline).await?),
-            Kind::Podman => self.set_podman(&version, podman_address)?,
-        }
-        self.answer(&ANSWERS, deadline).await?;
-        match self.kind {
-            Kind::Docker => refuse_other_server(&self.answer(&SERVER, deadline).await?)?,
-            Kind::Podman => self.is_remote = is_remote(&self.answer(&CLIENT, deadline).await?)?,
-        }
-        Ok(self)
-    }
-
-    /// [`Self::probe`] for who cannot wait: the same questions in two rounds
-    /// instead of four, as each may take long to start (Windows with a virus
-    /// scanner). The second one needs the first: which engine it is, and whether
-    /// it may get the SSH agent.
-    ///
-    /// # Arguments, Errors
     ///
     /// As for [`Self::probe`]
     async fn probe_at_once(
@@ -485,20 +534,25 @@ impl Engine {
         }
     }
 
-    /// Takes the address the environment gives Podman.
+    /// Takes the address the environment gives Podman, for the first questions
+    /// ([`Self::locate`]).
     ///
     /// # Arguments
     ///
     /// * `version` - Its answer to `--version`
     /// * `address` - The address
     ///
+    /// # Returns
+    ///
+    /// Its version, as [`refuse_old_podman`].
+    ///
     /// # Errors
     ///
     /// Those of [`refuse_old_podman`].
-    fn set_podman(&mut self, version: &Output, address: Option<&str>) -> Result<()> {
-        refuse_old_podman(version)?;
+    fn set_podman(&mut self, version: &Output, address: Option<&str>) -> Result<u32> {
+        let major = refuse_old_podman(version)?;
         self.address = address.map(Shown::line);
-        Ok(())
+        Ok(major)
     }
 
     /// The stdout of a question that only a running engine can answer.
@@ -544,6 +598,15 @@ impl Engine {
     }
 }
 
+/// What the environment names for Podman, if anything.
+#[derive(Clone, Copy)]
+struct Named<'a> {
+    /// The address of an engine ([`PODMAN_ADDRESS`]).
+    address: Option<&'a str>,
+    /// A connection ([`PODMAN_CONNECTION`]).
+    connection: Option<&'a str>,
+}
+
 /// Where engines are looked for, and what of the environment matters to them.
 /// Read in one place, so that tests need not change their own environment.
 struct Search<'a> {
@@ -551,6 +614,8 @@ struct Search<'a> {
     path: Option<OsString>,
     /// Podman's address ([`PODMAN_ADDRESS`]).
     podman_address: Option<String>,
+    /// The name of Podman's connection ([`PODMAN_CONNECTION`]).
+    podman_connection: Option<String>,
     /// Names of variables no engine gets.
     credentials: &'a [&'a str],
     /// How long [`Self::presence`] may take: [`PRESENCE_LIMIT`] but in tests.
@@ -564,9 +629,12 @@ impl<'a> Search<'a> {
     ///
     /// * `credentials` - Names of variables no engine gets
     fn from_env(credentials: &'a [&'a str]) -> Self {
+        // Podman takes an empty one for none
+        let filled = |name| std::env::var(name).ok().filter(|it| !it.is_empty());
         Self {
             path: std::env::var_os("PATH"),
-            podman_address: std::env::var(PODMAN_ADDRESS).ok(),
+            podman_address: filled(PODMAN_ADDRESS),
+            podman_connection: filled(PODMAN_CONNECTION),
             credentials,
             presence_limit: PRESENCE_LIMIT,
         }
@@ -604,10 +672,14 @@ impl<'a> Search<'a> {
     /// [`Engine::find`]: one after the other. The engine found knows why the one
     /// before it was not taken.
     async fn find(&self, wanted: Option<Kind>) -> Result<Engine> {
+        let named = Named {
+            address: self.podman_address.as_deref(),
+            connection: self.podman_connection.as_deref(),
+        };
         let mut reason = None;
         for engine in self.candidates(wanted) {
             let deadline = Instant::now() + FIND_LIMIT;
-            match engine.probe(self.podman_address.as_deref(), deadline).await {
+            match engine.probe(named, deadline).await {
                 Ok(engine) => {
                     return Ok(Engine {
                         passed_over: reason,
@@ -689,8 +761,45 @@ fn parse_context(answer: &str) -> (Option<Shown>, Option<Shown>) {
 ///
 /// * `answer` - What Podman printed
 fn remote_socket(answer: &str) -> Option<Shown> {
-    let told = |line: &str| line.strip_prefix("apvm-remote true ").map(Shown::line);
+    let told = |line: &str| {
+        let socket = line.strip_prefix("apvm-remote true ")?.trim();
+        socket.starts_with("unix://").then(|| Shown::line(socket))
+    };
     answer.lines().find_map(told)
+}
+
+/// Whether an address is one of this machine: a socket, a pipe or a
+/// descriptor, and for Podman also its virtual machine, which macOS and Windows
+/// have: it is reached by SSH at a port of this machine.
+///
+/// # Arguments
+///
+/// * `kind` - The engine
+/// * `address` - Its address
+fn is_here(kind: Kind, address: &str) -> bool {
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "unix" | "npipe" | "fd" => true,
+        "ssh" => kind == Kind::Podman && is_loopback(rest),
+        _ => false,
+    }
+}
+
+/// Whether the host of an address is this machine by its name or number.
+///
+/// # Arguments
+///
+/// * `rest` - The address after its scheme: `user@host:port/path`
+fn is_loopback(rest: &str) -> bool {
+    let start = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = start.rsplit('@').next().unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback())
 }
 
 /// The address in the answer to [`CONNECTIONS`] that Podman uses.
@@ -701,7 +810,7 @@ fn remote_socket(answer: &str) -> Option<Shown> {
 /// * `wanted` - The connection's name; `None`: the default one
 fn address_of(answer: &str, wanted: Option<&str>) -> Option<Shown> {
     let address = |line: &str| {
-        let line = line.strip_prefix("apvm-connection ")?;
+        let line = line.strip_prefix(CONNECTION_MARK)?;
         let (is_default, line) = line.split_once(' ')?;
         let (address, name) = line.split_once(' ')?;
         let is_it = wanted.map_or(is_default == "true", |wanted| wanted == name.trim_end());
@@ -718,16 +827,20 @@ fn address_of(answer: &str, wanted: Option<&str>) -> Option<Shown> {
 ///
 /// * `version` - Its answer to `--version`
 ///
+/// # Returns
+///
+/// The first number of its version.
+///
 /// # Errors
 ///
 /// [`Error::TooOld`]; [`Error::NotRunning`] when it does not tell its version.
-fn refuse_old_podman(version: &Output) -> Result<()> {
+fn refuse_old_podman(version: &Output) -> Result<u32> {
     let told = Kind::told(&version.stdout).map(|(_, number)| number);
     let major = told
         .as_deref()
         .and_then(|number| number.split('.').next()?.parse::<u32>().ok());
     match (told, major) {
-        (_, Some(major)) if major >= OLDEST_PODMAN => Ok(()),
+        (_, Some(major)) if major >= OLDEST_PODMAN => Ok(major),
         (Some(number), Some(_)) => Err(Error::TooOld {
             version: Shown::line(&number),
         }),
