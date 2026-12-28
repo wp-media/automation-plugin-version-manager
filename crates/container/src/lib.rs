@@ -15,6 +15,7 @@
 //!   ([`Engine::missing`], [`Engine::image`]).
 //! - [`run::Container`]: the container of one build: sources in, commands, the
 //!   zip out. What runs in it may be hostile.
+//! - [`upkeep`]: what apvm keeps in an engine, told and removed.
 //! - [`Error`]: every reason why there is no container build, with its text.
 //!   What others say in it is a [`shown::Shown`], safe to print.
 //!
@@ -30,6 +31,7 @@ pub mod run;
 pub mod shown;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod test_support;
+pub mod upkeep;
 
 pub use engine::{Engine, Kind, Presence, presence};
 pub use error::{Error, Result};

@@ -7,7 +7,11 @@
 //!   `~/.agents`; verified empirically — the `directories` crate honors
 //!   `HOME` on Unix);
 //! - the working directory → a temp dir (project-local skill installs);
-//! - `PATH=/usr/bin:/bin` (no Homebrew `gh` handing out a real token);
+//! - `PATH=/usr/bin:/bin` (no Homebrew `gh` handing out a real token), and
+//!   before them a `docker` and a `podman` that only fail
+//!   ([`Sandbox::no_engine_dir`]);
+//! - `DOCKER_HOST` and `CONTAINER_HOST` → a socket that does not exist, so
+//!   that a test with a `PATH` of its own reaches no real engine either;
 //! - `APVM_LICENSES` → a missing file in a temp dir, for every run, so none
 //!   can reach the real license file whatever its home;
 //! - `APVM_NO_UPDATE_CHECK=1` and `NO_COLOR=1`; no `GITHUB_TOKEN`/`GH_TOKEN`.
@@ -23,6 +27,7 @@
 // Each integration-test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
+pub mod engine;
 pub mod key;
 pub mod rocket;
 pub mod shell;
@@ -33,10 +38,14 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
+use apvm_container::test_support::FakeEngine;
 use tempfile::TempDir;
 
 /// Path of the `apvm` binary Cargo built for this test run.
 pub const APVM: &str = env!("CARGO_BIN_EXE_apvm");
+
+/// The address every engine's program gets: nothing is there.
+pub const NO_ENGINE: &str = "unix:///nonexistent/apvm-tests.sock";
 
 /// Isolated home, working directory and cache location for one test.
 pub struct Sandbox {
@@ -57,13 +66,19 @@ impl Sandbox {
     /// Create a sandbox whose `APVM_CACHE_DIR` points at a missing directory
     /// under a private temp dir.
     pub fn new() -> Self {
-        Self {
+        let sandbox = Self {
             home: TempDir::new().expect("temp home"),
             cwd: TempDir::new().expect("temp cwd"),
             scratch: TempDir::new().expect("temp scratch"),
             without_cache_env: false,
             removed_env: Vec::new(),
+        };
+        let dir = sandbox.no_engine_dir();
+        std::fs::create_dir(&dir).expect("a directory");
+        for name in ["docker", "podman"] {
+            FakeEngine::install(&dir, name).forbid();
         }
+        sandbox
     }
 
     /// Create a sandbox that does **not** export `APVM_CACHE_DIR`, so the
@@ -102,6 +117,17 @@ impl Sandbox {
     /// A private scratch directory for test fixtures.
     pub fn scratch(&self) -> &Path {
         self.scratch.path()
+    }
+
+    /// The directory with a `docker` and a `podman` that fail whatever they
+    /// are asked. It stands before the system's in `PATH`.
+    pub fn no_engine_dir(&self) -> PathBuf {
+        self.scratch().join("no-engine")
+    }
+
+    /// The default `PATH` of every command.
+    pub fn path(&self) -> String {
+        format!("{}:/usr/bin:/bin", self.no_engine_dir().display())
     }
 
     /// `~/.apvm/config.json` inside the fake home.
@@ -167,7 +193,9 @@ impl Sandbox {
             .current_dir(self.cwd())
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", self.path())
+            .env("DOCKER_HOST", NO_ENGINE)
+            .env("CONTAINER_HOST", NO_ENGINE)
             .env("APVM_LICENSES", self.licenses_file())
             .env("APVM_NO_UPDATE_CHECK", "1")
             .env("NO_COLOR", "1");

@@ -526,3 +526,29 @@ fn a_line_after_it_was_ready_is_its_end_even_if_the_engine_needs_longer() {
         assert_eq!(held.ended(Duration::ZERO).await, None);
     });
 }
+
+#[test]
+fn only_a_name_apvm_gives_tells_a_purpose() {
+    for purpose in [BUILD, IMAGE] {
+        assert_eq!(purpose_of(&unique_name(purpose)), Some(purpose));
+    }
+    for name in [
+        "",
+        "apvm",
+        "apvm-build",
+        "apvm-build-1",
+        "apvm-build-1-0123456",
+        "apvm-build-1-012345678",
+        "apvm-build-1-0123456G",
+        "apvm-build-1-0123456A",
+        "apvm-build--01234567",
+        "apvm-build-x1-01234567",
+        "apvm-build-1-1-01234567",
+        "apvm-test-1-01234567",
+        "my-apvm-build-1-01234567",
+        "apvm-build-1-01234567-copy",
+        "/apvm-build-1-01234567",
+    ] {
+        assert_eq!(purpose_of(name), None, "{name}");
+    }
+}
