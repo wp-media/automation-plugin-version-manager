@@ -261,6 +261,12 @@ impl Engine {
 }
 
 impl Container {
+    /// The engine it runs in.
+    #[must_use]
+    pub const fn engine(&self) -> Kind {
+        self.engine
+    }
+
     /// Folders, files and devices of this machine that the engine's own
     /// settings put into the container, as paths in there: `volumes`, `mounts`
     /// and `devices` of Podman's `containers.conf`, and `mounts.conf`. Always

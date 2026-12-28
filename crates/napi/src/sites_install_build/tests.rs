@@ -321,6 +321,7 @@ fn a_fork_pr_rejects_with_its_code_and_details() {
         head_repo: Some("someone/r".into()),
         head_label: None,
         commit: None,
+        in_container: false,
     };
     let error = fork();
     let rejection = noted(Failure::Core(fork()), note);
@@ -463,6 +464,7 @@ fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
         head_repo: Some("someone/r".into()),
         head_label: Some("someone:x".into()),
         commit: Some("c".repeat(40)),
+        in_container: false,
     };
     let rejection = core(&known);
     let Rejection::Coded {
@@ -628,6 +630,7 @@ fn a_source_repo_rejection_says_how_to_approve_it_with_this_call() {
         repo: "someone/wp-rocket".into(),
         reference: "pr:1".into(),
         commit,
+        in_container: false,
     };
     let stale = |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
         repo: "someone/wp-rocket".into(),
@@ -888,6 +891,7 @@ fn a_local_repository_rejection_keeps_its_code_and_says_how_to_approve() {
         origin: None,
         reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
         commit: sha.clone(),
+        in_container: false,
     };
     let stale = apvm_core::Error::LocalApprovalStale {
         path: std::path::PathBuf::from(ABS),

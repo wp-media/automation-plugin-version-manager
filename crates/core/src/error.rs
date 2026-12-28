@@ -108,9 +108,9 @@ pub enum Error {
     /// (or `Any`) to build it.
     #[error(
         "PR #{pr} comes from a fork ({}), not from the project's repository, and was not \
-         approved: building it would run that fork's own scripts (npm, composer) on this \
-         machine with your permissions. Commit: {}",
+         approved: building it would run that fork's own scripts (npm, composer) {}. Commit: {}",
         fork_origin(head_label.as_deref(), head_repo.as_deref()),
+        where_run(*in_container),
         commit.as_deref().map_or_else(|| "unknown".to_string(), apvm_sites::printable)
     )]
     ForkNotApproved {
@@ -123,6 +123,10 @@ pub enum Error {
         /// The full head SHA an approval must name; `None` when unknown
         /// (only [`ForkApproval::Any`](crate::ForkApproval::Any) passes then).
         commit: Option<String>,
+        /// Whether the build was asked for in a container
+        /// ([`BuildRequest::container`](crate::BuildRequest::container)): the
+        /// message then tells what the scripts reach from there.
+        in_container: bool,
     },
 
     /// A fork PR approved for another commit than its current head
@@ -154,8 +158,9 @@ pub enum Error {
     /// the origin carries no credentials.
     #[error(
         "Local repository '{}' {reason}, and was not approved: building it would run that \
-         code's own scripts (npm, composer) on this machine with your permissions. Commit: {}",
+         code's own scripts (npm, composer) {}. Commit: {}",
         apvm_sites::printable(&path.to_string_lossy()),
+        where_run(*in_container),
         apvm_sites::printable(commit)
     )]
     LocalRepoNotTrusted {
@@ -169,6 +174,9 @@ pub enum Error {
         reason: Box<crate::git::UntrustedReason>,
         /// The full commit SHA an approval must name.
         commit: String,
+        /// Whether the build was asked for in a container, as in
+        /// [`Error::ForkNotApproved`].
+        in_container: bool,
     },
 
     /// A local repository build approved
@@ -223,10 +231,10 @@ pub enum Error {
     /// escaped (they come from the caller and from GitHub).
     #[error(
         "'{}' of {} is not from the project's repository and was not approved: building it \
-         would run that repository's own scripts (npm, composer) on this machine with your \
-         permissions. {}",
+         would run that repository's own scripts (npm, composer) {}. {}",
         crate::git::shown_ref(reference),
         shown_repo(repo),
+        where_run(*in_container),
         approve_commit_text(commit.as_deref())
     )]
     SourceRepoNotTrusted {
@@ -237,6 +245,9 @@ pub enum Error {
         /// The full commit SHA an approval must name; `None` when unknown
         /// (only [`ForkApproval::Any`](crate::ForkApproval::Any) passes then).
         commit: Option<String>,
+        /// Whether the build was asked for in a container, as in
+        /// [`Error::ForkNotApproved`].
+        in_container: bool,
     },
 
     /// A build from another GitHub repository (build-sources C) approved
@@ -412,6 +423,46 @@ pub enum Error {
 
 /// Result type alias using our Error type.
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// This error of a trust gate ([`crate::commands::trust`]), told for the
+    /// place that the build was asked for in. The gates know only whose code it
+    /// is, and their refusals speak of a build on the system.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Whether it was asked for in a container
+    ///
+    /// # Returns
+    ///
+    /// The error, with `in_container` set if it has one.
+    pub(crate) fn for_build_in(mut self, container: bool) -> Self {
+        if let Self::ForkNotApproved { in_container, .. }
+        | Self::LocalRepoNotTrusted { in_container, .. }
+        | Self::SourceRepoNotTrusted { in_container, .. } = &mut self
+        {
+            *in_container = container;
+        }
+        self
+    }
+}
+
+/// Where the scripts of code that is not approved would run, and what they
+/// could do there. What it promises of a container is kept by
+/// `crate::build::container`, which starts no such code beside anything of this
+/// machine.
+///
+/// # Arguments
+///
+/// * `in_container` - Whether the build was asked for in a container
+const fn where_run(in_container: bool) -> &'static str {
+    if in_container {
+        "in a container, where they cannot read your files, keys or token but reach the \
+         internet and your network"
+    } else {
+        "on this machine with your permissions"
+    }
+}
 
 /// Where a fork's code comes from, for messages: its `owner:branch` label,
 /// else its `owner/repo`, else `deleted or unknown repository`; control
@@ -699,6 +750,7 @@ mod tests {
             repo: "jay23606/wp-rocket".into(),
             reference: "pr:12".into(),
             commit: Some(sha.clone()),
+            in_container: false,
         };
         assert_eq!(
             err.to_string(),
@@ -713,6 +765,7 @@ mod tests {
             repo: "jay23606/wp-rocket".into(),
             reference: "develop".into(),
             commit: None,
+            in_container: false,
         };
         assert!(
             unknown
@@ -729,6 +782,7 @@ mod tests {
             repo: format!("o/{hostile}"),
             reference: format!("pr:{hostile}"),
             commit: Some(hostile.into()),
+            in_container: false,
         };
         let stale = Error::SourceRepoApprovalStale {
             repo: format!("o/{hostile}"),
@@ -768,6 +822,7 @@ mod tests {
             repo: "o/r".into(),
             reference: "b".repeat(5_000),
             commit: Some("c".repeat(5_000)),
+            in_container: false,
         };
         assert!(flood.to_string().len() < 1_000, "{flood}");
     }
@@ -860,7 +915,44 @@ mod tests {
             head_repo: None,
             head_label: None,
             commit: None,
+            in_container: false,
         };
         assert!(err.to_string().ends_with("Commit: unknown"), "{err}");
+    }
+
+    #[test]
+    fn only_refusals_of_untrusted_code_are_told_for_a_container() {
+        let refusals = [
+            Error::ForkNotApproved {
+                pr: 7,
+                head_repo: None,
+                head_label: None,
+                commit: None,
+                in_container: false,
+            },
+            Error::LocalRepoNotTrusted {
+                path: "/r".into(),
+                origin: None,
+                reason: Box::new(crate::git::UntrustedReason::NoOrigin),
+                commit: "c".into(),
+                in_container: false,
+            },
+            Error::SourceRepoNotTrusted {
+                repo: "o/r".into(),
+                reference: "main".into(),
+                commit: None,
+                in_container: false,
+            },
+        ];
+        for refusal in refusals {
+            let on_system = refusal.to_string();
+            assert_eq!(on_system.matches(where_run(false)).count(), 1);
+            let refusal = refusal.for_build_in(true);
+            let expected = on_system.replace(where_run(false), where_run(true));
+            assert_eq!(refusal.to_string(), expected);
+            assert_eq!(refusal.for_build_in(false).to_string(), on_system);
+        }
+        let other = Error::Build("b".into()).for_build_in(true);
+        assert!(matches!(other, Error::Build(text) if text == "b"));
     }
 }

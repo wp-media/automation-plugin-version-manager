@@ -1000,6 +1000,7 @@ fn errors_have_the_stable_code_of_their_cause() {
             head_repo: None,
             head_label: None,
             commit: None,
+            in_container: false,
         },
         Error::ForkApprovalStale {
             pr: 7,
@@ -1020,6 +1021,7 @@ fn unapproved_local_code_is_not_approved_and_an_unusable_repo_is_invalid_input()
         origin: None,
         reason: Box::new(crate::git::UntrustedReason::NoOrigin),
         commit: "b".repeat(40),
+        in_container: false,
     };
     assert_eq!(error_code(&untrusted), NOT_APPROVED);
     let moved = Error::LocalApprovalStale {
@@ -1044,11 +1046,13 @@ fn source_repo_refusals_are_not_approved_and_bad_repos_invalid_input() {
             repo: "o/r".into(),
             reference: "pr:1".into(),
             commit: Some("b".repeat(40)),
+            in_container: false,
         },
         Error::SourceRepoNotTrusted {
             repo: "o/r".into(),
             reference: "develop".into(),
             commit: None,
+            in_container: false,
         },
         Error::SourceRepoApprovalStale {
             repo: "o/r".into(),

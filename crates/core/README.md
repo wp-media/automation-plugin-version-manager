@@ -586,7 +586,7 @@ Building runs the repository's own scripts (npm, composer) as the user. Code fro
 
 | `ForkApproval` | Untrusted fork PR outcome |
 |---|---|
-| `Deny` (default) | `Error::ForkNotApproved { pr, head_repo, head_label, commit }` |
+| `Deny` (default) | `Error::ForkNotApproved { pr, head_repo, head_label, commit, in_container }` |
 | `Commit(sha)` | Builds only if `sha` is the PR's full resolved head SHA (40/64 hex, either case; no prefix); otherwise, or when the head SHA is unknown, `Error::ForkApprovalStale { pr, approved, current }` |
 | `Any` | Builds whatever the commit |
 
@@ -605,7 +605,7 @@ Building runs the repository's own scripts (npm, composer) as the user. Code fro
 
 URLs read, with a strict grammar so the host is the one git connects to: `https://[userinfo@]host[:443]/owner/repo`, `ssh://[userinfo@]host[:22]/owner/repo`, `git://host[:9418]/owner/repo`, scp-style `[user@]host:owner/repo`; optional `.git` and trailing `/`; lowercase scheme; userinfo is RFC 3986 unreserved, sub-delims, `:` (not for `ssh://`: no password there, and git splits host:port at its first `:`; scp user: unreserved), never starting with `-`; a `\r` in git's output is kept, so refused. Anything else is foreign (a false prompt is safe): `?`, `#`, `\`, whitespace or non-ASCII anywhere (`https://evil.com#@github.com/…` connects to evil.com), `%` in userinfo (git decodes `ssh://` URLs first: `ssh://evil.com%2f@github.com/…` reaches evil.com), a second `@`, other schemes (`http://`, `file://`) or ports, local paths, extra path segments, other hosts incl. `www.github.com` and GitHub Enterprise. URLs in `origin`/`url` carry no credentials: userinfo is removed before the query and fragment are cut, and a removed part that is not plain userinfo (e.g. contains `%`) shows as `***@`; a tracked remote given as a URL is shown the same way. A short `sha` or any failed git read is `Error::Git`, never trusted. A heuristic, not a boundary: fork code fetched by hand without tracking, merged into another branch, checked out as a detached `HEAD` (`git checkout <PR commit>`), or an older commit of a PR branch is not detected.
 
-`ensure_local_approved(&trust, sha, &approval)` (pure) reuses `ForkApproval`: `Trusted` always passes; untrusted passes with `Any` or `Commit` of exactly `sha` (full, either case; with uncommitted changes still `HEAD`'s commit), else `Error::LocalRepoNotTrusted { path, origin, reason: Box<UntrustedReason>, commit }`. Its message escapes the path, origin, remote and branch.
+`ensure_local_approved(&trust, sha, &approval)` (pure) reuses `ForkApproval`: `Trusted` always passes; untrusted passes with `Any` or `Commit` of exactly `sha` (full, either case; with uncommitted changes still `HEAD`'s commit), else `Error::LocalRepoNotTrusted { path, origin, reason: Box<UntrustedReason>, commit, in_container }`. Its message escapes the path, origin, remote and branch.
 
 ### Local repository builds
 
@@ -652,6 +652,8 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 - **Where to build** is one rule for all front ends, `Placement::choose(asked, default, inside)`: what the user asked for, else the default, which inside a container means the system (`SystemInsideContainer`: worth a note).
 - **Never on the system instead.** `container_possible(&Project)` refuses a plugin without a container build and an apvm that runs in a container itself (`Error::Container`). Every such build checks it before any work, and `install_build` before any site; a front end that runs the steps of an install itself calls it before that.
+- **Untrusted code needs the same approval** as on the system ([trust gate](#trust-gate-forkapproval)), asked for before the clone and before any engine, and is never cached. In there its scripts cannot read this machine's files, keys or token, but they reach the internet and your network, and the zip still holds that code. The refusals say so (`in_container` of `ForkNotApproved`, `LocalRepoNotTrusted` and `SourceRepoNotTrusted`, new in 3.10.0: patterns and literals outside the crate that name every field need it).
+- **Podman's own settings** (`volumes`, `mounts`, `devices` in `containers.conf`; `mounts.conf`) can put something of this machine into every container. Untrusted code is then refused before its sources go in, whatever was approved (`Error::Container` with reason `hostMounts`); trusted code is built.
 - **An engine is asked once, and only when something is to be built:** never for what the cache or a release has.
 - **The cache keeps both kinds apart** by a mark at the end of the version, `3.24.5+apvm-container`: no hit, reuse or wait across them. It is seen in the folders of the cache only; results and events have the plain version. Such a version cannot be asked for (`is_safe_version`), and one over 49 characters is built but not cached in a container (a `Warning`). What an earlier apvm cached serves the system only; an earlier apvm sees the marked entries as versions like others and never asks for one.
 - **`BuildOutput::container`** is `Some` for such a build, also from the cache, which does not record more: `php` and `engine` are then `None`. If only some variants were cached, they are those of the variants built now. `None` for a release's assets.
@@ -847,13 +849,13 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `ProjectNotFound(String)`  | Unknown project name                           |
 | `LocalRepo { path, reason }` | Unusable local repository (missing, not a work tree, bare, non-UTF-8 root), uncommitted changes on a ref that is not `HEAD`, a partial clone missing objects, an unsafe overlay symlink, or not the project's repository (identity files) |
 | `PrivateRepoNoToken`       | Private repo without authentication            |
-| `ForkNotApproved { pr, head_repo, head_label, commit }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)) |
+| `ForkNotApproved { pr, head_repo, head_label, commit, in_container }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)); `in_container` words it, and the two like it, for a [build in a container](#builds-in-a-container) |
 | `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |
-| `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry owner, without approval ([local trust check](#local-trust-check)) |
+| `LocalRepoNotTrusted { path, origin, reason, commit, in_container }` | Local repository not from the registry owner, without approval ([local trust check](#local-trust-check)) |
 | `LocalApprovalStale { path, approved, current }` | Local repository build approved for another commit than its ref resolves to now (trusted or not) |
 | `SourceRepoNotFound { repo }` | Other GitHub repository to build from is missing or hidden from the token |
 | `InvalidSourceRepo(String)` | Other GitHub repository unusable as asked (invalid `owner/repo`: `From<InvalidGitHubRepo>`); the text is the whole message |
-| `SourceRepoNotTrusted { repo, reference, commit }` | Other owner's GitHub repository without approval; ends with how to approve (`commit` `None` → only `Any`) |
+| `SourceRepoNotTrusted { repo, reference, commit, in_container }` | Other owner's GitHub repository without approval; ends with how to approve (`commit` `None` → only `Any`) |
 | `SourceRepoApprovalStale { repo, approved, current }` | Other GitHub repository approved for another (or an unknown) commit |
 | `ReleaseNotFound`          | No release for given tag                       |
 | `ReleasesNotAvailable`     | Plugin doesn't support releases                |

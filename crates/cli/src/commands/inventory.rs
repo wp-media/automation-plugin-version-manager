@@ -1371,6 +1371,7 @@ mod tests {
             head_repo: Some("someone/r".into()),
             head_label: None,
             commit: None,
+            in_container: false,
         };
         assert_eq!(core_code(&fork), "not_approved");
         assert_eq!(Failure::from(fork).code(), "not_approved");
@@ -1465,6 +1466,7 @@ mod tests {
             head_repo: None,
             head_label: None,
             commit: None,
+            in_container: false,
         };
         let refused_by_the_cache = E::Storage(apvm_storage::Error::InvalidInput {
             what: "project",

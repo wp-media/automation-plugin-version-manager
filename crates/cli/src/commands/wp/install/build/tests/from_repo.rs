@@ -99,6 +99,7 @@ fn repo_refused(commit: Option<&str>) -> apvm_core::Error {
         repo: "someone/imagify-plugin".into(),
         reference: "pr:12".into(),
         commit: commit.map(str::to_string),
+        in_container: false,
     }
 }
 

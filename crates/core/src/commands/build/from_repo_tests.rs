@@ -344,7 +344,7 @@ async fn an_untrusted_repository_is_refused_before_anything_is_cloned() {
 
     let err = run.result.as_ref().expect_err("not approved");
     assert!(
-        matches!(err, Error::SourceRepoNotTrusted { repo, reference, commit: Some(c) }
+        matches!(err, Error::SourceRepoNotTrusted { repo, reference, commit: Some(c), .. }
             if repo == "jay/fork" && reference == "branch:main" && *c == run.main),
         "{err:?}"
     );

@@ -987,6 +987,7 @@ fn fork_refused(commit: Option<&str>) -> apvm_core::Error {
         head_repo: Some("someone/imagify-plugin".into()),
         head_label: Some("someone:fix".into()),
         commit: commit.map(str::to_string),
+        in_container: false,
     }
 }
 

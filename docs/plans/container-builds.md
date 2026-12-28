@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2.1-P2.3, P3, P4.1 and P6.1a are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2.1-P2.3, P3, P4 and P6.1a are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -498,10 +498,11 @@ Order, at most three workers:
 - `BuildOutput.container`: `Some` with both `None` from the cache; `None` for a release. Of a partly cached build it tells about the variants built now.
 - For P5.1: the CLI's document leaves the field out (`container: _` in `cli/src/commands/build/json.rs`).
 
-### P4.2 — Untrusted code · XS · easy · Depends: P4.1 · ∥ –
-- `core/src/{error.rs,commands/trust.rs,commands/build.rs,commands/local_build.rs}`: `ForkNotApproved`, `LocalRepoNotTrusted`, `SourceRepoNotTrusted` get `in_container: bool` (T12).
-- **Podman's own settings (E13):** untrusted code and `!container.added_mounts().is_empty()`: `Error::HostMounts { engine, paths }` before `put`; trusted code goes on. There is no way around it but the settings: `-y` and `--trust-fork` say nothing about them. The files of `mounts.conf` are often the distribution's.
-- Tests: E13 for a fork, `--repo` and `--from-repo`, none for the user's own code, no source went in; each text in both forms, the old ones unchanged; untrusted code is asked about in a container build too, before the clone and the engine; an untrusted build is never stored nor served.
+### P4.2 — Untrusted code · done · ∥ –
+- `in_container` of `ForkNotApproved`, `LocalRepoNotTrusted`, `SourceRepoNotTrusted` chooses the text (T12). The gates in `core/src/commands/trust.rs` know no container: who calls them adds `Error::for_build_in`. T6, T13 are P5.1's.
+- **E13:** `InContainer::copy_in` is the only way sources get into a container and refuses first, by `untrusted` (`strip_credentials`), which no approval changes. The image is made before that: only a container tells its mounts.
+- An approved fork PR may still be answered from the cache with what a trusted build of the same commit left there, as on the system.
+- Tests: `core/src/commands/build/container_trust_tests.rs`, with a fake Podman whose mounts are in the file `mounts` (`working_engine`).
 
 ### P5.1 — `apvm build` and the config keys · M · medium · Depends: P2.4, P4.2 · ∥ P5.4, P7.1
 - `config/src/config.rs`: `ConfigKey::{Container, ContainerEngine}` in `ConfigFile` only (the runtime `Config` and napi are untouched). `cli/src/{sanitize.rs,commands/config.rs,commands/config/{json,setting}.rs}`.

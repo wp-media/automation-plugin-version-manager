@@ -6,6 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// What a Podman without settings of its own tells of the mounts of apvm's
+/// containers. A line more is a mount or a device that its settings add.
+pub const PODMAN_MOUNTS: &str = include_str!("run/fixtures/podman-5.4-rootless.txt");
+
 /// A `docker` or `podman` that starts no container: it records its calls and
 /// answers as told.
 #[derive(Debug)]

@@ -46,14 +46,14 @@ const VERSION: &str = "1.0.0";
 
 /// How the cache names a build of it in a container. Written out: it must stay
 /// the same, or every cached one is lost.
-const IN_CONTAINER: &str = "1.0.0+apvm-container";
+pub(super) const IN_CONTAINER: &str = "1.0.0+apvm-container";
 
 // ---- the stage --------------------------------------------------------------
 
 /// Builds the variants `a` and `b`: on the system the file `f`, in a container
 /// the committed zip.
 #[derive(Default)]
-struct BothBuilder {
+pub(super) struct BothBuilder {
     /// The container's step waits for a file that never comes.
     stalls: bool,
     /// It has no container build.
@@ -155,30 +155,33 @@ impl Builder for BothBuilder {
     }
 }
 
-/// The project `test` over a scratch repository, a cache and a Docker.
-struct Stage {
-    origin: TempDir,
+/// The project `test` over a scratch repository, a cache and an engine, as a
+/// rule a Docker.
+pub(super) struct Stage {
+    pub(super) origin: TempDir,
     cache: TempDir,
     store: Arc<ArtifactStore>,
     registry: ProjectRegistry,
-    docker: FakeEngine,
+    pub(super) docker: FakeEngine,
     /// The Docker's folder.
-    docker_dir: PathBuf,
+    pub(super) docker_dir: PathBuf,
     /// Where the last build delivered.
-    out: TempDir,
+    pub(super) out: TempDir,
     /// What it reported, in words.
     told: Mutex<Vec<String>>,
     /// How the version lookup before a clone goes.
     lookup: VersionLookup,
+    /// More that GitHub answers: a path and the JSON.
+    pub(super) github: Vec<(String, String)>,
     /// Apvm runs in a container.
     inside: bool,
 }
 
 /// Which variants, by name, from where.
-type Origins = Vec<(String, ArtifactOrigin)>;
+pub(super) type Origins = Vec<(String, ArtifactOrigin)>;
 
 /// `Origins` of `a` and `b`.
-fn both(from: ArtifactOrigin) -> Origins {
+pub(super) fn both(from: ArtifactOrigin) -> Origins {
     vec![("a".into(), from), ("b".into(), from)]
 }
 
@@ -197,7 +200,7 @@ const UNKNOWN: Option<ContainerOrigin> = Some(ContainerOrigin {
 impl Stage {
     /// An empty cache, a healthy Docker, and a plugin for PHP 8.1 whose version
     /// is known after the checkout only, unless a request pins it.
-    fn new(docker: (FakeEngine, PathBuf), builder: BothBuilder) -> Self {
+    pub(super) fn new(docker: (FakeEngine, PathBuf), builder: BothBuilder) -> Self {
         const DATE: &str = "2025-02-01T10:00:00";
         let origin = make_remote_repo();
         let zip = zip_of(&[("p/p.php", &main_file("Version: 1.0.0"))]);
@@ -226,12 +229,17 @@ impl Stage {
             out: TempDir::new().unwrap(),
             told: Mutex::default(),
             lookup: VersionLookup::Ends(None),
+            github: Vec::new(),
             inside: false,
         }
     }
 
     /// Run `request`, a warm with `is_warm`, into an empty directory.
-    async fn run(&mut self, request: BuildRequest, is_warm: bool) -> Result<BuildOutput> {
+    pub(super) async fn run(
+        &mut self,
+        request: BuildRequest,
+        is_warm: bool,
+    ) -> Result<BuildOutput> {
         self.out = TempDir::new().unwrap();
         self.told.lock().unwrap().clear();
         self.go(request, is_warm).await
@@ -241,11 +249,15 @@ impl Stage {
     async fn go(&self, mut request: BuildRequest, is_warm: bool) -> Result<BuildOutput> {
         request.output_dir = self.out.path().to_path_buf();
         let route = "/repos/test/repo/releases/tags/v1.0.0";
-        let github = client_routes(&[(route, 200, RELEASE)]);
+        let mut routes = vec![(route, 200, RELEASE)];
+        let more = self.github.iter();
+        routes.extend(more.map(|(path, answer)| (path.as_str(), 200, answer.as_str())));
+        let github = client_routes(&routes);
         let config = Config::new(self.cache.path().to_path_buf());
         let store = Some(Arc::clone(&self.store));
         let mut command = BuildCommand::new(&github, &self.registry, &config, store)
             .with_version_lookup(self.lookup)
+            .with_target_url(file_url(&self.origin))
             .with_asset_download(|asset| {
                 let name = asset.name.clone();
                 Box::pin(async { Ok((name, b"asset".to_vec())) })
@@ -260,7 +272,7 @@ impl Stage {
     }
 
     /// Run `request`, which must succeed and deliver files of its own kind.
-    async fn build(&mut self, request: BuildRequest) -> BuildOutput {
+    pub(super) async fn build(&mut self, request: BuildRequest) -> BuildOutput {
         let in_container = request.container.is_some();
         let output = self.run(request, false).await.unwrap();
         for artifact in &output.result.artifacts {
@@ -281,14 +293,14 @@ impl Stage {
     }
 
     /// What was reported and contains `text`.
-    fn told(&self, text: &str) -> Vec<String> {
+    pub(super) fn told(&self, text: &str) -> Vec<String> {
         let told = self.told.lock().unwrap();
         let found = told.iter().filter(|event| event.contains(text));
         found.cloned().collect()
     }
 
     /// The versions of the cached builds, sorted.
-    fn cached(&self) -> Vec<String> {
+    pub(super) fn cached(&self) -> Vec<String> {
         let builds = self.store.list_builds(None, None).unwrap();
         let mut versions: Vec<_> = builds.into_iter().map(|build| build.version).collect();
         versions.sort();
@@ -296,7 +308,7 @@ impl Stage {
     }
 
     /// The commit `main` is at.
-    fn commit(&self) -> String {
+    pub(super) fn commit(&self) -> String {
         git_stdout(self.origin.path(), &["rev-parse", "main"])
     }
 
@@ -324,7 +336,7 @@ fn assert_kind(path: &Path, in_container: bool) {
 }
 
 /// `main`, built on the system.
-fn on_system() -> BuildRequest {
+pub(super) fn on_system() -> BuildRequest {
     BuildRequest::new("test", "branch:main", "")
 }
 
@@ -344,7 +356,7 @@ fn only(request: BuildRequest, variants: &[&str]) -> BuildRequest {
 }
 
 /// Where the artifacts of `output` came from.
-fn origins(output: &BuildOutput) -> Origins {
+pub(super) fn origins(output: &BuildOutput) -> Origins {
     let artifacts = output.result.artifacts.iter();
     let mut origins: Vec<_> = artifacts
         .map(|artifact| (artifact.variant_id.clone().unwrap(), artifact.origin))

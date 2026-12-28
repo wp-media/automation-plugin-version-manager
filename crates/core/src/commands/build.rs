@@ -1707,10 +1707,14 @@ impl<'a> BuildCommand<'a> {
         // is cached. Its code can't reach the cache by another path
         // (`commit:<sha>`, partial reuse) because untrusted fork builds are
         // never stored (cache keys hold no trust).
+        // The same in a container, only worded for it.
+        let in_container = request.container.is_some();
         if let Some(other) = &target.other_repo {
-            trust::ensure_source_repo_approved(other, &resolved, &request.fork_approval)?;
+            trust::ensure_source_repo_approved(other, &resolved, &request.fork_approval)
+                .map_err(|refusal| refusal.for_build_in(in_container))?;
         }
-        ensure_fork_approved(&resolved, &request.fork_approval)?;
+        ensure_fork_approved(&resolved, &request.fork_approval)
+            .map_err(|refusal| refusal.for_build_in(in_container))?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
         // artifacts are already delivered (or, when warming, already fully
@@ -3090,6 +3094,9 @@ mod turn_tests;
 
 #[cfg(all(test, unix))]
 mod container_tests;
+
+#[cfg(all(test, unix))]
+mod container_trust_tests;
 
 #[cfg(test)]
 mod tests {

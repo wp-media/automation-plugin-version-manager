@@ -1668,6 +1668,7 @@ mod tests {
             head_repo: Some("someone/r".to_string()),
             head_label: Some("someone:x".to_string()),
             commit,
+            in_container: false,
         }
     }
 
@@ -1707,6 +1708,7 @@ mod tests {
             origin: None,
             reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
             commit: "c".repeat(40),
+            in_container: false,
         };
         let Rejection::Coded {
             code,
@@ -1774,6 +1776,7 @@ mod tests {
             repo: "someone/wp-rocket".to_string(),
             reference: "pr:1".to_string(),
             commit,
+            in_container: false,
         };
         let known = not_trusted(Some("c".repeat(40)));
         let Rejection::Coded {

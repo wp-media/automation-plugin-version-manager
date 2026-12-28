@@ -80,6 +80,7 @@ fn clone_refused() -> apvm_core::Error {
             url: "https://github.com/someone/imagify-plugin.git".into(),
         }),
         commit: SHA.into(),
+        in_container: false,
     }
 }
 

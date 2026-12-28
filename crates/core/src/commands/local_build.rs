@@ -202,7 +202,8 @@ async fn approve(
     request: &BuildRequest,
 ) -> Result<bool> {
     let trust = repo.trust(project, sha).await?;
-    ensure_local_approved(&trust, sha, &request.fork_approval)?;
+    ensure_local_approved(&trust, sha, &request.fork_approval)
+        .map_err(|refusal| refusal.for_build_in(request.container.is_some()))?;
     Ok(matches!(trust, LocalTrust::Untrusted(_)))
 }
 

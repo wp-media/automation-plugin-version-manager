@@ -533,6 +533,7 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
             head_repo,
             head_label,
             commit,
+            ..
         } => vec![
             ("prNumber", ErrorProp::Number(*pr)),
             ("headRepo", ErrorProp::text_or_null(head_repo.as_deref())),
@@ -553,6 +554,7 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
             origin,
             reason,
             commit,
+            ..
         } => vec![
             // The core requires a UTF-8 root, so this is lossless.
             (
@@ -859,6 +861,7 @@ mod tests {
             head_repo: Some("someone/wp-rocket".to_string()),
             head_label: Some("someone:feature".to_string()),
             commit: Some("c".repeat(40)),
+            in_container: false,
         }
     }
 
@@ -882,6 +885,7 @@ mod tests {
                     head_repo: None,
                     head_label: None,
                     commit: None,
+                    in_container: false,
                 },
                 "ForkNotApproved",
             ),
@@ -919,6 +923,7 @@ mod tests {
             origin: origin.map(str::to_string),
             reason: Box::new(reason),
             commit: "c".repeat(40),
+            in_container: false,
         }
     }
 
@@ -999,6 +1004,7 @@ mod tests {
             head_repo: None,
             head_label: None,
             commit: None,
+            in_container: false,
         };
         assert_eq!(
             core_error_props(&unknown),
@@ -1035,6 +1041,7 @@ mod tests {
             origin: Some("https://github.com/x\u{1b}/r".to_string()),
             reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
             commit: "abc\u{1b}".to_string(),
+            in_container: false,
         };
         let props = core_error_props(&err);
         assert_eq!(props[0].1, ErrorProp::Text("/re\u{1b}po".to_string()));
@@ -1075,6 +1082,7 @@ mod tests {
                 repo: "someone/wp-rocket".to_string(),
                 reference: "pr:1".to_string(),
                 commit: Some("c".repeat(40)),
+                in_container: false,
             },
             apvm_core::Error::SourceRepoApprovalStale {
                 repo: "someone/wp-rocket".to_string(),
@@ -1128,6 +1136,7 @@ mod tests {
             repo: "o/r\u{1b}".to_string(),
             reference: "x".to_string(),
             commit: None,
+            in_container: false,
         };
         assert_eq!(
             core_error_props(&unknown),
@@ -1505,6 +1514,7 @@ mod tests {
             origin: None,
             reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
             commit: sha.clone(),
+            in_container: false,
         };
         let local_stale = apvm_core::Error::LocalApprovalStale {
             path: PathBuf::from("/repo"),
@@ -1516,6 +1526,7 @@ mod tests {
             head_repo: None,
             head_label: None,
             commit,
+            in_container: false,
         };
         let stale = |current: Option<String>| apvm_core::Error::ForkApprovalStale {
             pr: 7,
@@ -1553,6 +1564,7 @@ mod tests {
                 repo: "someone/wp-rocket".into(),
                 reference: "pr:1".into(),
                 commit,
+                in_container: false,
             };
             let source_stale =
                 |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
