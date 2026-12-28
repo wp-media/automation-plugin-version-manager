@@ -69,6 +69,8 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 | `--from-repo <OWNER/REPO>` | | Build `<GIT_REF>` from another github.com repository (never cached; not `release:`; conflicts with `--repo` and `--warm-cache`). See [Other GitHub repositories](#other-github-repositories) |
 | `--license <NAME>`  |       | Put a stored WP Rocket license into the delivered zip (only `wp-rocket`; conflicts with `--warm-cache`). See [License in the zip](#license-in-the-zip) |
 | `--no-license`      |       | Leave the [default license](#license-in-the-zip) out of the zip (any plugin; conflicts with `--license`) |
+| `--container`       |       | Run the build commands in a throwaway container of Docker or Podman, with the lowest PHP the plugin supports. See [In a container](#in-a-container) |
+| `--no-container`    |       | Build on this system though `container` is `true` in config (conflicts with `--container`) |
 | `--timeout <SECS>`  |       | Stop the build when it takes longer in all (default 3600; 1 to 86400). See [Time limits](#time-limits) |
 | `--step-timeout <SECS>` |   | Stop the build when one step takes longer (default 1800; 1 to 86400)       |
 | `--verbose`         |       | Show full command output instead of spinner                                |
@@ -110,11 +112,73 @@ Nothing is said when nothing is built (cache, release download), the plugin name
 no such version, or `composer --version` (then `php --version`) does not tell
 within 10 s.
 
+### In a container
+
+```sh
+apvm build wp-rocket pr:12 --container      # this build
+apvm config set container true              # every build; --no-container: not this one
+apvm config set container-engine podman     # only this engine (default: Docker, else Podman)
+```
+
+The plugin's build commands run in a throwaway container; the system needs git and
+Docker (Desktop, OrbStack, Colima, Engine) or Podman, but no PHP, Composer or npm.
+The PHP in it is the lowest one the plugin supports (`Requires PHP` at the commit that
+is built), so the zip runs on all sites the plugin is made for. Everything else stays on
+the system: GitHub, the clone, your token, licenses, the cache, the delivery. All other
+options work as without it. WP Rocket and Imagify; `backwpup` is refused for now.
+
+```text
+Building imagify from branch:develop
+  Output: /home/me/out
+  Reference: branch 'develop' @ 1784bab
+Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by docker (apvm container clean removes it)
+
+Build complete: branch 'develop' @ 1784bab
+  Commit:  1784bab
+  Version: 1.2.3
+  Container: PHP 7.4 (docker)
+  …
+```
+
+**What it protects.** Nothing of your system is mounted, so a npm or Composer script
+cannot read your files, environment, keys, apvm's token or its cache.
+
+**What it does not.** A script in there can read the sources and send them out, reach the
+internet, your local network, other containers and services on your machine (their open
+ports; with OrbStack also those of `127.0.0.1`; on a cloud server probably its metadata
+service), and put anything into the zip, which then runs on your sites. So
+untrusted code still asks first, and the question says this. It also gets what the
+engine's own settings give to every container: a proxy's address, maybe with its password; with
+Podman the `volumes`, `mounts` and `devices` of `containers.conf` and `mounts.conf` (untrusted
+code is refused then). With a rootless engine it can see your user name in a path. The limits (4 GiB
+of memory, 2 048 processes) are for accidents; there is none for the disk of the
+engine, but a build ends when less than 1 GiB is free.
+
+- **The image** is made on the first build, from pinned images of Alpine and PHP, and told with its
+  cost before the first byte. [`apvm container`](#container-command) shows and removes it.
+- **Cache:** builds in a container and on the system are kept apart: neither is ever served for the
+  other. A cached one asks no engine (`Container: yes`: the cache knows no more).
+- **A release is only downloaded:** no container, engine or image for `release:…`, nor for a bare
+  version (`5.6.8`) that has a release.
+- **No engine, or it does not answer:** the build fails and says why, also when a container is only
+  the default: it is never built on the system instead.
+- **apvm in a container itself** starts no other one: `--container` is refused; with
+  `container true` it builds there (`Note: apvm runs in a container itself, so it builds here`).
+- **Ctrl-C, a time limit or a killed apvm** end the container; it leaves nothing but the image.
+- **An apvm before 3.10** does not know the two keys: it builds on the system, and its
+  `apvm config set` or `unset` removes them from the file. The `Container:` line shows how a zip was
+  built.
+
+With `--json`: `container` is `{"php": "7.4", "engine": "docker"}`, both `null` from the cache, or
+`null` for a build on the system; the notices are `container_image` and `container_not_nested`; errors
+have the code `container_unavailable` or `container_failed`.
+
 ### Time limits
 
 A build (or a warm) that takes longer than 1 hour in all, or 30 minutes in one
 step (a lookup on GitHub, opening the `--repo` clone, the clone, the checkout, a
-tool install, each build command, the downloads of a release), is stopped:
+tool install, each build command, the downloads of a release; in a container also
+making its image and copying in and out), is stopped:
 `Error: The build was stopped: step 'npm ci' did not finish within 30 min (raise
 it with --step-timeout <SECS>)`, or `… it did not finish within 1 h (raise it
 with --timeout <SECS>)`, exit 1. Both take whole seconds, at most 86400 (24 h);
@@ -548,11 +612,14 @@ apvm config
 apvm config get token
 apvm config get cache-dir
 apvm config get cache
+apvm config get container
 
 # Set a value
 apvm config set token ghp_xxxxxxxxxxxx
 apvm config set cache-dir /path/to/cache
 apvm config set cache false
+apvm config set container true
+apvm config set container-engine podman
 
 # Remove a value (revert to default)
 apvm config unset token
@@ -568,11 +635,14 @@ apvm config path
 | `token`     | GitHub Personal Access Token                                                            |
 | `cache-dir` | Base directory of the artifact cache                                                    |
 | `cache`     | Whether the artifact cache is active — `true`/`false` (default `true`)                  |
+| `container` | Whether `apvm build` runs the build commands [in a container](#in-a-container) unless `--no-container` is passed — `true`/`false` (default `false`). An apvm before 3.10 drops it, and the next one, when it saves the file |
+| `container-engine` | The only engine to use, for builds and `apvm container` — `docker`/`podman` (default: Docker, or Podman if Docker cannot be used) |
 
 Input values are sanitized before storage:
 
 - **Token**: trimmed, validated against known GitHub token prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes produce a warning but are still saved; a token that cannot be sent to GitHub (a line break inside, another control or a non-ASCII character) is refused.
-- **Cache**: accepts `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive), normalized to `true`/`false`. Any other value is rejected.
+- **Cache**, **Container**: accepts `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive), normalized to `true`/`false`. Any other value is rejected.
+- **Container engine**: `docker` or `podman`, in any case. Any other value is rejected.
 - **Path**: expanded (`~` resolved), validated as absolute.
 
 ### Environment Variables
@@ -591,7 +661,7 @@ APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 
 ## Container Command
 
-What apvm keeps in Docker or Podman for builds in a container (no build uses one yet).
+What apvm keeps in Docker or Podman for builds [in a container](#in-a-container).
 
 ```sh
 apvm container                    # = apvm container status: the engine, apvm's images, their sizes
@@ -599,9 +669,10 @@ apvm container clean --dry-run    # preview what would be removed
 apvm container clean              # remove apvm's images, leftover containers and volumes
 ```
 
-**Engine:** Docker; Podman if Docker is not installed or does not answer. One engine is
-looked at, the output names it, and the other one if that is installed too. `status` makes
+**Engine:** the one that [`container-engine`](#config-command) names; else Docker, or Podman if
+Docker is not installed or cannot be used. One engine is looked at, the output names it, and the other one if that is installed too. `status` makes
 nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit 1).
+To clean the other one: `apvm config set container-engine podman`, then `apvm container clean`.
 A Podman before 4.0 ignores `CONTAINER_HOST` and `CONTAINER_CONNECTION`: with one of them set it is
 not used, as it would work with another engine than you named.
 For a remote engine both print its address, without the user: `clean` removes there, without asking.

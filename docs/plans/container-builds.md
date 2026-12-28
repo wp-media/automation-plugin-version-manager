@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4 and P6.1a are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P5.1 and P6.1a are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -493,7 +493,7 @@ Order, at most three workers:
 - **Six questions for `status`, about three more for a plan:** a remote engine may take seconds for each, and all have 30 s. Images are inspected in one call.
 - **A remote Podman** (the default connection, `CONTAINER_CONNECTION`) is named by `Engine::locate` (F59); `find` does not ask, so P3.3's phase text does not name it. Not solved: with a connection that needs the SSH agent, `find` fails, as it does not know the address yet and takes the agent away.
 - Sizes: each image without the one it stands on, by their layers; `shared` if an image of the user's with apvm's label has all of its layers. `status` lists downloads of an interrupted making and images without a name too.
-- **One engine is looked at,** the one builds would use; the other one is named if it is installed. Until P5.1 images in a Podman beside a working Docker can only be removed by hand. P5.1: pass `container-engine` (`None` now) to them, in `uninstall.rs` too; the note `but does not answer` in `commands/container.rs` is true only without a chosen engine.
+- **One engine is looked at,** the one builds would use; the other one is named if it is installed. For the other: `container-engine`.
 - **Tests:** the CLI's `Sandbox` puts a `docker` and a `podman` that fail before the system's and points `DOCKER_HOST`, `CONTAINER_HOST` and `CONTAINERS_CONF` nowhere (F62), as `__tests__/setup.ts` does for vitest; `cli/tests/common/engine.rs` and `FakeEngine::store` are an engine with images. Real engine: `container/tests/upkeep_e2e.rs`, two downloads, in CI.
 
 ### P3.1 — Builders · done · ∥ P2.1, P3.2
@@ -507,7 +507,7 @@ Order, at most three workers:
 ### P3.3 — Running a build in it · done · ∥ P2.4
 - `core/src/build/container.rs` (`InContainer::run`). Order: PHP → sources packed → engine → cost, image → old images removed → container → sources in → steps → zips out → container ends → zips checked. What fails before the engine asks none. When the image is gone at the start (`No such image`, `image not known`: another apvm's `container clean`), image, with its cost, and start are done once more, once only.
 - A builder without a container build is E12 here too; E1 is not asked here.
-- For P5.1: `BuildEvent::ContainerImage(Cost)` comes before the first download, then a step `Making the container image`. napi drops the event until P5.4.
+- `BuildEvent::ContainerImage(Cost)` comes before the first download, then a step `Making the container image`. napi drops the event until P5.4. `Cost` names the `engine` too (P5.1), as the text does.
 - **Time limits:** packing, making the image, copying in, copying out and checking are steps of their own for the step limit; everything counts for the build limit, also the removal of old images (a minute at most, before the container starts) and the container's end (10 s at most, before the build is told as done).
 - A machine known only by its address is named: `(docker at tcp://…, PHP 7.4)`. Not for `unix:`, `npipe:`, `fd:`.
 - Real engine: `core/src/build/container/real_tests.rs` builds both plugins, with `APVM_E2E_SYSTEM=1` also on the system, and prints what differs; for P6.1 too. In the lab with PHP 8.4 on both sides (Docker rootless, Podman): all 1 983 files of WP Rocket equal; Imagify's 887 equal but for the autoloader's class name in three of them (F2, F4). Times with the image there / on the system: Imagify 40 to 86 s / 38 to 44 s; WP Rocket with the image made first 30 to 35 s / 5 to 15 s. With PHP 7.4 both ask for 7.4 (`platform_check.php`), also with the filter and image that came with P2.3's audit: WP Rocket 25 to 32 s, Imagify 116 s on a busy machine. One of three Imagify builds failed there with `No space left on device` from the step while the disk had 17 GB free: the lab's own limit (F61), nothing of apvm's.
@@ -517,7 +517,6 @@ Order, at most three workers:
 - E1 and E12 come first in `produce_plain`, so also for a cached build. They say `untrusted: true`, as nobody knows yet whose code it is. **Not for a release (§2.1):** what may be a download (`may_download_release`) is checked again once the lookup found no release, before anything else is fetched. `BuildPackageRequest::check_container` is the check for front ends with work before the build; it lets a bare version through, so for one without a release the refusal comes from the build: after the plan and its confirmation, before any site is changed.
 - The platform (`ensure_platform_supported`) is checked at the same two places since P4.2: a download needs no toolchain either. Imagify, the only one refused on Windows, has no releases to download (`has_releases: false`), so it is the rule for later plugins. Tests on every system: `core/src/commands/build/platform_tests.rs`.
 - `BuildOutput.container`: `Some` with both `None` from the cache; `None` for a release. Of a partly cached build it tells about the variants built now.
-- For P5.1: the CLI's document leaves the field out (`container: _` in `cli/src/commands/build/json.rs`).
 
 ### P4.2 — Untrusted code · done · ∥ –
 - `in_container` of `ForkNotApproved`, `LocalRepoNotTrusted`, `SourceRepoNotTrusted` chooses the text (T12). The gates in `core/src/commands/trust.rs` know no container: who calls them adds `Error::for_build_in`. T6, T13 are P5.1's.
@@ -525,14 +524,16 @@ Order, at most three workers:
 - An approved fork PR may still be answered from the cache with what a trusted build of the same commit left there, as on the system.
 - Tests: `core/src/commands/build/container_trust_tests.rs`, with a fake Podman whose mounts are in the file `mounts` (`working_engine`).
 
-### P5.1 — `apvm build` and the config keys · M · medium · Depends: P2.4, P4.2 · ∥ P5.4, P7.1
-- `config/src/config.rs`: `ConfigKey::{Container, ContainerEngine}` in `ConfigFile` only (the runtime `Config` and napi are untouched). `cli/src/{sanitize.rs,commands/config.rs,commands/config/{json,setting}.rs}`.
-- `cli/src/commands/build.rs` and new `commands/build/container.rs`: `BuildContainerArgs { container, no_container (conflicts) }`, `Placement::choose`. Summary, JSON, T9, T10, `--help`; `--no-container` sentence of §2.4; T6 for all three questions (`approval{.rs,/local.rs,/source_repo.rs}`); T13. README and skill: §3.4's "What it protects", D13.
-- **Releases:** no T9, no `Container:` line, and no T10 (nothing is made). For a bare version nobody knows before the lookup: say T9 only when `BuildEvent::ReferenceResolved` is there and names no release. Test each with `container true`: `release:…`, a bare version with and without a release, BackWPup, inside a container.
-- Tests: flags × config × inside; CLI test with the fake engine on `PATH` (`cli/tests/cli_container.rs`); `config` output with and without the keys; no error of an untrusted build names `--no-container`; the existing question tests stay.
+### P5.1 — `apvm build` and the config keys · done · ∥ P5.4, P7.1
+- `cli/src/commands/build/container.rs`: `BuildContainerArgs` (flatten it for `wp install`) with `place(settings, inside_container) -> Placed { request, is_nested }`; `tell(event, is_nested, told, show)` for T9 and T10, `system_advice(error)` for the `--no-container` line, `summary_line`, which `build_summary` has. `cli/src/commands/container/settings.rs`: `ContainerSettings` of the config file; `load_settings` in `main.rs` gives it.
+- **T9** comes with `BuildEvent::ReferenceResolved`, if that is no release: the first moment that nobody can download one any more, and once, as a retry does not show that event.
+- **The questions** take `in_container` from the core's refusal, so T6 needs nothing in `run_approved`.
+- **`container-engine` is kept as text:** an engine that only a newer apvm knows stops the builds in a container and `apvm container`, no other command. The error does not repeat it.
+- **Until P5.2** `wp install` does not follow `container true` (config, README and skill say `apvm build`), and `--trust-fork`'s help (T13), which it shares, names `--container` there too. Its document has `container: null` already.
+- **Tests:** `cli/tests/cli_container_build.rs`, whole builds with `FakeEngine::builds()` (`container/src/test_support.rs`), whose steps run on this machine. The core has scripts like it of its own (`build/container/tests.rs`, `working_engine`), which could use this one. What needs GitHub's answers (`--from-repo`, a fork's PR, a bare version) is tested in core and by unit tests of `tell` and the questions; so is `inside a container`.
 
 ### P5.2 — `apvm wp install` · S · medium · Depends: P5.1 · ∥ P5.5
-- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `BuildContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `BuildPackageRequest::check_container` before any site is reached (a bare version without a release is refused later, P4.1); the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
+- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `BuildContainerArgs`; `Source` line, log line, JSON; T9, T10 (`container::tell`) and `system_advice` beside `raise_advice` (`wp/lifecycle/text.rs`); refused with `--zip` like the other build options. `BuildPackageRequest::check_container` before any site is reached (a bare version without a release is refused later, P4.1); the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
 - **Releases:** nothing of a container in the `Source` line and the log line for `release:…`. For a bare version both are written before the lookup: `; in a container unless it is a release`, and ` container yes` only once the reference is resolved, or worded the same way.
 
 ### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5

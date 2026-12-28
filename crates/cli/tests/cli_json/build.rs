@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
+use apvm_container::test_support::FakeEngine;
 use apvm_process::test_support::stops_soon;
 use serde_json::Value;
 
@@ -84,6 +85,24 @@ pub const ROWS: &[Row] = &[runs(
         Sample {
             case: "php-differs",
             ..sample(for_older_php, FROM_CACHE)
+        },
+        Sample {
+            case: "container",
+            ..sample(in_container, IN_CONTAINER)
+        },
+        Sample {
+            case: "container-from-cache",
+            ..sample(cached_in_container, IN_CONTAINER)
+        },
+        Sample {
+            case: "container-unavailable",
+            exit: 1,
+            ..sample(stopped_engine, IN_CONTAINER)
+        },
+        Sample {
+            case: "container-not-supported",
+            exit: 1,
+            ..sample(repository, &["backwpup", "branch:develop", "--container"])
         },
         Sample {
             case: "failed",
@@ -190,6 +209,16 @@ const FROM_CACHE: &[&str] = &[
     "1.2.3",
 ];
 
+/// The same in a container.
+const IN_CONTAINER: &[&str] = &[
+    "imagify",
+    "branch:develop",
+    "<SCRATCH>/out",
+    "--ver",
+    "1.2.3",
+    "--container",
+];
+
 /// The packaging script of [`repository`]: it writes the zip it is asked for.
 const SCRIPT: &str = "echo packing $1\n\
     mkdir -p generatedpackages && printf 'not a zip' > \"generatedpackages/$1\"\n";
@@ -263,20 +292,24 @@ fn for_older_php() -> Option<Scene> {
 /// `composer` run with PHP 8.3. It says so in `<SCRATCH>/asked` too.
 pub fn use_other_php(scene: &Scene) {
     let scratch = scene.sandbox().scratch();
-    let plugin = scratch.join("repo/imagify.php");
-    let source = fs::read_to_string(&plugin).expect("plugin");
-    let source = source.replacen(" */\n", " * Requires PHP: 7.4\n */\n", 1);
-    fs::write(plugin, source).expect("plugin");
-    git(
-        &scratch.join("repo"),
-        &["commit", "-q", "-a", "-m", "PHP 7.4"],
-    );
+    needs_php(scene, "7.4");
     let composer = format!(
         "#!/bin/sh\necho \"$*\" >> '{}'\n\
          echo 'PHP version 8.3.38 (/usr/bin/php8.3)' >&2\n",
         scratch.join("asked").display()
     );
     fs::write(scratch.join("bin/composer"), composer).expect("composer");
+}
+
+/// Make the plugin of `scene`'s repository support PHP `lowest` or later.
+fn needs_php(scene: &Scene, lowest: &str) {
+    let repo = scene.sandbox().scratch().join("repo");
+    let plugin = repo.join("imagify.php");
+    let source = fs::read_to_string(&plugin).expect("plugin");
+    let header = format!(" * Requires PHP: {lowest}\n */\n");
+    fs::write(plugin, source.replacen(" */\n", &header, 1)).expect("plugin");
+    let message = format!("PHP {lowest}");
+    git(&repo, &["commit", "-q", "-a", "-m", &message]);
 }
 
 /// The warning of a build in [`for_older_php`].
@@ -290,6 +323,35 @@ fn warmed() -> Option<Scene> {
     let args = ["build", FROM_CACHE[0], FROM_CACHE[1], "--warm-cache"];
     let args = [&args[..], &["--ver", "1.2.3"]].concat();
     assert_exit(&scene.run("build", &args, Stderr::Open), 0);
+    Some(scene)
+}
+
+/// [`repository`], whose script makes a zip that can be used, and a Docker
+/// without images that builds.
+fn in_container() -> Option<Scene> {
+    let main = "<?php\n/*\nPlugin Name: Imagify\nVersion: 1.2.3\n*/\n";
+    let scene = packaged_by(&script_of(&zip_of("imagify", &[("imagify.php", main)])))?;
+    needs_php(&scene, "7.4");
+    FakeEngine::install(&scene.sandbox().scratch().join("bin"), "docker").builds();
+    Some(scene)
+}
+
+/// [`in_container`], once the cache has a build of it. The Docker is gone.
+fn cached_in_container() -> Option<Scene> {
+    let scene = in_container()?;
+    let args = [&["build"], IN_CONTAINER, &["--warm-cache"]].concat();
+    assert_exit(&scene.run("build", &args, Stderr::Open), 0);
+    let docker = scene.sandbox().scratch().join("bin/docker");
+    fs::remove_file(docker).expect("the engine");
+    Some(scene)
+}
+
+/// [`repository`], with a Docker that does not run.
+fn stopped_engine() -> Option<Scene> {
+    let scene = repository()?;
+    needs_php(&scene, "7.4");
+    let docker = FakeEngine::install(&scene.sandbox().scratch().join("bin"), "docker");
+    docker.answer("ps", "echo 'Cannot connect to the daemon' >&2; exit 1");
     Some(scene)
 }
 

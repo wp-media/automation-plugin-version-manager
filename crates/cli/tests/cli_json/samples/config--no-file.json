@@ -20,6 +20,18 @@
       "value": "true",
       "source": "default",
       "masked": false
+    },
+    {
+      "key": "container",
+      "value": "false",
+      "source": "default",
+      "masked": false
+    },
+    {
+      "key": "container-engine",
+      "value": null,
+      "source": "default",
+      "masked": false
     }
   ]
 }

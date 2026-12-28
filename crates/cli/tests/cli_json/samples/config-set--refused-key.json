@@ -2,7 +2,7 @@
   "schema": 1,
   "error": {
     "code": "invalid_input",
-    "message": "unknown config key: use token, cache-dir or cache",
+    "message": "unknown config key: use token, cache-dir, cache, container or container-engine",
     "problems": []
   }
 }

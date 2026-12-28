@@ -9,6 +9,8 @@ use apvm_config::ConfigKey;
 use apvm_core::git::{KNOWN_TOKEN_PREFIXES, is_valid_token_format};
 use apvm_core::github::token_problem;
 
+use crate::commands::engine_named;
+
 /// Result of sanitizing a config value.
 #[derive(Debug)]
 pub enum SanitizeResult {
@@ -25,12 +27,30 @@ pub enum SanitizeResult {
 /// Dispatches to key-specific sanitization logic:
 /// - [`ConfigKey::Token`] → [`sanitize_token`]
 /// - [`ConfigKey::CacheDir`] → [`sanitize_path`]
-/// - [`ConfigKey::Cache`] → [`sanitize_bool`]
+/// - [`ConfigKey::Cache`], [`ConfigKey::Container`] → [`sanitize_bool`]
+/// - [`ConfigKey::ContainerEngine`] → [`sanitize_engine`]
 pub fn sanitize_value(key: ConfigKey, value: &str) -> SanitizeResult {
     match key {
         ConfigKey::Token => sanitize_token(value),
         ConfigKey::CacheDir => sanitize_path(value),
-        ConfigKey::Cache => sanitize_bool(value),
+        ConfigKey::Cache | ConfigKey::Container => sanitize_bool(value),
+        ConfigKey::ContainerEngine => sanitize_engine(value),
+    }
+}
+
+/// Sanitize the name of a container engine: `docker` or `podman`, trimmed and
+/// in any case. Anything else is rejected, as no build would find it.
+///
+/// The value is not repeated: it may be anything, a token included.
+fn sanitize_engine(value: &str) -> SanitizeResult {
+    let name = value.trim().to_ascii_lowercase();
+    match engine_named(&name) {
+        Some(engine) => SanitizeResult::Ok(engine.name().to_string()),
+        None => SanitizeResult::Error(
+            "Container engine must be 'docker' or 'podman'. Use 'apvm config unset \
+             container-engine' to take whichever answers."
+                .to_string(),
+        ),
     }
 }
 
@@ -42,7 +62,7 @@ pub fn sanitize_value(key: ConfigKey, value: &str) -> SanitizeResult {
 /// - false: `false`, `0`, `no`, `off`
 ///
 /// Anything else (including an empty string) is rejected so a typo never
-/// silently disables or enables the cache.
+/// silently disables or enables the cache or containers.
 fn sanitize_bool(value: &str) -> SanitizeResult {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => SanitizeResult::Ok("true".to_string()),
@@ -451,5 +471,47 @@ mod tests {
     fn bool_invalid_is_error() {
         assert!(matches!(sanitize_bool("maybe"), SanitizeResult::Error(_)));
         assert!(matches!(sanitize_bool("2"), SanitizeResult::Error(_)));
+    }
+
+    #[test]
+    fn a_container_is_on_or_off_like_the_cache() {
+        for (typed, stored) in [("true", "true"), (" ON ", "true"), ("0", "false")] {
+            match sanitize_value(ConfigKey::Container, typed) {
+                SanitizeResult::Ok(value) => assert_eq!(value, stored, "{typed:?}"),
+                other => panic!("{typed:?}: {other:?}"),
+            }
+        }
+        let refused = sanitize_value(ConfigKey::Container, "docker");
+        assert!(matches!(refused, SanitizeResult::Error(_)), "{refused:?}");
+    }
+
+    #[test]
+    fn a_container_engine_is_docker_or_podman() {
+        for (typed, stored) in [
+            ("docker", "docker"),
+            (" Podman\n", "podman"),
+            ("DOCKER", "docker"),
+        ] {
+            match sanitize_value(ConfigKey::ContainerEngine, typed) {
+                SanitizeResult::Ok(value) => assert_eq!(value, stored, "{typed:?}"),
+                other => panic!("{typed:?}: {other:?}"),
+            }
+        }
+        for typed in [
+            "",
+            "  ",
+            "orbstack",
+            "/usr/bin/docker",
+            "true",
+            "ghp_SECRET",
+        ] {
+            match sanitize_value(ConfigKey::ContainerEngine, typed) {
+                SanitizeResult::Error(why) => {
+                    assert!(why.starts_with("Container engine must be"), "{why}");
+                    assert!(!why.contains("SECRET"), "{why}");
+                }
+                other => panic!("{typed:?}: {other:?}"),
+            }
+        }
     }
 }

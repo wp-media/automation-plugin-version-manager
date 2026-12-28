@@ -83,7 +83,7 @@ impl Engine {
     ///
     /// [`Error::NotRunning`] when the engine does not answer.
     pub async fn missing(&self, php: Php) -> Result<Option<Cost>> {
-        Ok(Cost::of_all(&missing_parts(self, php).await?))
+        Ok(Cost::of_all(self.kind(), &missing_parts(self, php).await?))
     }
 
     /// The image with a PHP. What is missing of it is made, which needs the
@@ -109,7 +109,7 @@ impl Engine {
     pub async fn image(&self, php: Php) -> Result<Image> {
         let image = Image(Part::Php(php).name());
         let missing = missing_parts(self, php).await?;
-        if let Some(cost) = Cost::of_all(&missing) {
+        if let Some(cost) = Cost::of_all(self.kind(), &missing) {
             if space::check(self, cost).await.is_err() {
                 // What earlier ones left may be all that is in the way
                 tidy::make_room(self).await;

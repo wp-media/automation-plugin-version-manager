@@ -20,10 +20,10 @@ pub mod uninstall;
 pub mod update;
 pub mod wp;
 
-pub use build::BuildArgs;
+pub use build::{BuildArgs, BuildSetup};
 pub use cache::CacheArgs;
 pub use config::ConfigArgs;
-pub use container::ContainerArgs;
+pub use container::{ContainerArgs, ContainerSettings, engine_named};
 pub use group::GroupArgs;
 pub use info::InfoArgs;
 #[cfg(test)]

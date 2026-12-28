@@ -266,12 +266,12 @@ fn an_image_that_is_there_costs_nothing_and_is_not_touched() {
 fn only_what_is_missing_is_told_and_made() {
     test(|| async {
         let setup = Setup::new();
-        let all = Cost::of_all(&[Part::Base, PHP]);
+        let all = Cost::of_all(setup.engine.kind(), &[Part::Base, PHP]);
         assert_eq!(setup.engine.missing(Php::V7_4).await, Ok(all));
 
         setup.has(Part::Base);
         setup.has(Part::Php(Php::V8_4));
-        let only = Cost::of_all(&[PHP]);
+        let only = Cost::of_all(setup.engine.kind(), &[PHP]);
         assert_eq!(setup.engine.missing(Php::V7_4).await, Ok(only));
         assert_eq!(setup.steps(), ["image ls", "image ls"]);
 

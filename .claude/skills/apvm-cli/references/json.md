@@ -127,7 +127,8 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
-| `container_unavailable` | `container clean`: no Docker or Podman, or it does not answer or refuses the user, or apvm runs in a container |
+| `container_unavailable` | `build --container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer or refuses the user, or apvm runs in a container |
+| `container_failed` | `build` in a container: the plugin has none, its image or container failed, no space, no usable zip, or its PHP is too new for this apvm. A build command that fails is `build_failed` |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -140,11 +141,13 @@ The key is absent when there are none.
 
 | Kind | From | Says |
 |---|---|---|
-| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
+| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, `Or use --no-container: …` (only for trusted code), the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
+| `container_image` | `build` | the image for builds in a container is made now, once: what is downloaded, needed and kept, by which engine |
+| `container_not_nested` | `build` | `container` is `true` in config, but apvm runs in a container itself, so it built there |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
 | `default_license_not_used` | `build`, `wp install` | a default license is set, but not used: never with `--json`, nor for installs. The zip has no license; `--license <NAME>` puts one into it, `--no-license` silences this |
 | `default_license_unusable` | `license add`, `edit`, `list`, `show`, `remove` | the default license can't be used, and why; or this change dropped one that was not stored any more |
@@ -182,7 +185,9 @@ therefore notices only when there is no report (`error`, `aborted`).
  artifacts: [{variant: id|null, filename, path: str|null, size,
               origin: "built"|"cache"|"downloaded"}],
  local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null,
- license: name|null, output_dir: str|null}
+ license: name|null,
+ container: {php: "7.4"|null, engine: "docker"|"podman"|null}|null,
+ output_dir: str|null}
 ```
 
 - `input` is the reference as typed, trimmed and without the `#` of `#123`.
@@ -202,6 +207,9 @@ therefore notices only when there is no report (`error`, `aborted`).
 - `license` is the name of the license in the zip (`--license`), else `null`; the
   file is then `wp-rocket-<version>-licensed-<name>.zip`. An unknown name, another
   plugin, or a value that contains a stored key is `invalid_input`; an output directory in the cache is `build_failed`.
+- `container` is `null` for a build on the system and for a release. Its fields are `null`
+  when all files came from the cache, which only knows that it was a container; else they are those
+  of the files built now.
 
 ## list and info
 
@@ -266,7 +274,8 @@ config path   {config_file, exists: bool}
 Setting = {key, value: str|null, source: "file"|"default", masked: bool}
 ```
 
-`value` is text (`"true"` for `cache`), `null` for a token that is not set;
+The keys are `token`, `cache-dir`, `cache`, `container` and `container-engine`.
+`value` is text (`"true"` for `cache`), `null` for a token or an engine that is not set;
 `masked` is `true` only when `value` is a masked token. As
 in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 
@@ -289,7 +298,8 @@ Image
 ```
 
 - `status` always exits 0. `problem` says why no engine can be used: `reason` is
-  `insideContainer` (then `inside: true`), `noEngine`, `notRunning` or `noPermission`;
+  `insideContainer` (then `inside: true`), `noEngine`, `notRunning`, `noPermission`, or another one: more may
+  come, so treat one you do not know like `notRunning` and show `message`;
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
 - `other_engine` is installed too, and not looked at. `address` may be another machine's

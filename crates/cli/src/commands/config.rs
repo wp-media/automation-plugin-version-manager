@@ -44,19 +44,22 @@ pub struct ConfigArgs {
 pub enum ConfigAction {
     /// Get a configuration value
     Get {
-        /// Configuration key: "token", "cache-dir", or "cache"
+        /// Configuration key: "token", "cache-dir", "cache", "container", or
+        /// "container-engine"
         key: String,
     },
     /// Set a configuration value
     Set {
-        /// Configuration key: "token", "cache-dir", or "cache"
+        /// Configuration key: "token", "cache-dir", "cache", "container", or
+        /// "container-engine"
         key: String,
         /// Value to set
         value: String,
     },
     /// Remove a configuration value (reverts to default)
     Unset {
-        /// Configuration key: "token", "cache-dir", or "cache"
+        /// Configuration key: "token", "cache-dir", "cache", "container", or
+        /// "container-engine"
         key: String,
     },
     /// Show the config file path
@@ -206,7 +209,7 @@ fn show_all(paths: &Paths) -> apvm_core::Result<()> {
         } else {
             "from config file"
         };
-        println!("  {:<14} {} ({})", key, setting, source);
+        println!("  {:<16} {} ({})", key, setting, source);
     }
 
     println!();
@@ -357,12 +360,15 @@ fn validate_key(key: &str) -> apvm_core::Result<()> {
 }
 
 /// The value a key has when the config file does not set it; `None` for the
-/// token, which has none.
+/// token and the container engine, which have none (any engine that answers is
+/// used, Docker first).
 fn default_value(key: ConfigKey) -> Option<String> {
     match key {
         ConfigKey::Token => None,
         ConfigKey::CacheDir => Some(defaults::default_cache_dir().display().to_string()),
         ConfigKey::Cache => Some("true".to_string()),
+        ConfigKey::Container => Some("false".to_string()),
+        ConfigKey::ContainerEngine => None,
     }
 }
 
@@ -492,6 +498,12 @@ mod tests {
     #[test]
     fn default_for_key_cache_is_true() {
         assert_eq!(default_for_key(ConfigKey::Cache), "true");
+    }
+
+    #[test]
+    fn builds_use_no_container_and_no_chosen_engine_by_default() {
+        assert_eq!(default_for_key(ConfigKey::Container), "false");
+        assert_eq!(default_for_key(ConfigKey::ContainerEngine), "(not set)");
     }
 
     #[test]

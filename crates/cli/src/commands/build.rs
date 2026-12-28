@@ -14,11 +14,14 @@
 //! Without the option, a build typed at a terminal uses the default license
 //! ([`default_license`]). What is to know about building on this system, such as
 //! its PHP, is worded in one place ([`advice`]).
+//! `--container` and `--no-container`, or else the config file, decide whether
+//! the plugin's commands run in a container ([`container`]).
 //! Text and `--json` ([`json`]) share the whole run ([`BuildArgs::run`]);
 //! only where it is shown ([`View`]) and what follows it differ.
 
 pub(crate) mod advice;
 pub(crate) mod approval;
+pub(crate) mod container;
 pub(crate) mod default_license;
 pub(crate) mod from_repo;
 pub(crate) mod json;
@@ -32,6 +35,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
+use apvm_core::container::inside_container;
 use apvm_core::git::GitHubRepo;
 use apvm_core::projects::ProjectRegistry;
 use apvm_core::{
@@ -40,6 +44,7 @@ use apvm_core::{
 };
 use apvm_sites::printable;
 
+use super::container::ContainerSettings;
 use super::inventory::{Console, Failure};
 use super::json::Reply;
 use super::license::{self, Typed};
@@ -47,6 +52,7 @@ use crate::color::{self, Color};
 use crate::status;
 
 pub use approval::BuildFailure;
+use container::{BuildContainerArgs, Placed};
 use json::BuildNotes;
 
 /// The longest time limit `--timeout` and `--step-timeout` take, and
@@ -214,7 +220,8 @@ pub struct BuildArgs {
     ///
     /// A step is a lookup on GitHub, opening the `--repo` clone, the clone,
     /// the checkout, each tool install or build command, or the downloads of a
-    /// release. `--timeout` still ends the whole build: raise both for a step
+    /// release; with `--container` also making its image and each copy into it
+    /// or out of it. `--timeout` still ends the whole build: raise both for a step
     /// that needs longer than that.
     #[arg(
         long,
@@ -229,6 +236,20 @@ pub struct BuildArgs {
     /// with `apvm wp install`)
     #[command(flatten)]
     pub origin: OriginArgs,
+
+    /// Where the build commands run (`--container`, `--no-container`)
+    #[command(flatten)]
+    pub container: BuildContainerArgs,
+}
+
+/// What the user set up on this machine that builds use.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildSetup<'a> {
+    /// The license file, read only for `--license` and a default license that
+    /// counts.
+    pub licenses: &'a Path,
+    /// What the config file says about containers.
+    pub containers: &'a ContainerSettings,
 }
 
 /// Read `--timeout` or `--step-timeout` (`apvm wp install`: `--build-timeout`
@@ -277,9 +298,11 @@ pub struct OriginArgs {
     /// asks `[y/N]` before anything is cloned or run (default No); a yes
     /// approves that commit only, for this run. Unless stdin and stderr are
     /// terminals (scripts, CI) nothing is asked, so the build is refused
-    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
-    /// permissions: it runs without well-known credential variables
-    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
+    /// unless this flag is passed. Building runs that code's own npm/composer
+    /// scripts: on the system with your permissions, only without well-known
+    /// credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); with
+    /// `--container` away from your files, keys and token, but not from your
+    /// network.
     #[arg(long = "trust-fork")]
     pub trust_fork: bool,
 
@@ -360,6 +383,9 @@ struct Job {
     /// The stored license for the zip: `--license`'s, or the default one when
     /// it counts. Looked up once, so an approved retry uses the same one.
     license: Option<License>,
+    /// Where it runs: the same for an approved retry, as the question was about
+    /// exactly that.
+    placed: Placed,
 }
 
 /// How a run of `apvm build` is shown.
@@ -642,8 +668,7 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
-    /// * `licenses` - The license file, read only for `--license` and a default
-    ///   license that counts
+    /// * `setup` - The license file and the container settings
     /// * `verbose` - `--verbose`: the build's commands and output on stderr
     /// * `console` - The run's console (`main`'s): notices for the document
     ///
@@ -653,13 +678,13 @@ impl BuildArgs {
     pub async fn reply(
         &self,
         apvm: &Apvm,
-        licenses: &Path,
+        setup: BuildSetup<'_>,
         verbose: bool,
         console: &mut Console<'_>,
     ) -> std::result::Result<Reply, Failure> {
         let ask = &mut approval::ask_on_terminal;
         let terminals = default_license::all_terminals();
-        json::reply(self, apvm, licenses, verbose, terminals, ask, console).await
+        json::reply(self, apvm, setup, verbose, terminals, ask, console).await
     }
 
     /// Execute the build command, for text output: [`run`](Self::run), then
@@ -669,8 +694,7 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
-    /// * `licenses` - The license file, read only for `--license` and a default
-    ///   license that counts
+    /// * `setup` - The license file and the container settings
     /// * `verbose` - `--verbose`: the build's commands and output on stderr
     ///
     /// # Errors
@@ -679,7 +703,7 @@ impl BuildArgs {
     pub async fn execute(
         &self,
         apvm: &Apvm,
-        licenses: &Path,
+        setup: BuildSetup<'_>,
         verbose: bool,
     ) -> std::result::Result<(), BuildFailure> {
         let view = View {
@@ -688,7 +712,7 @@ impl BuildArgs {
             all_terminals: default_license::all_terminals(),
         };
         let (_, result) = self
-            .run(apvm, licenses, &view, &mut approval::ask_on_terminal)
+            .run(apvm, setup, &view, &mut approval::ask_on_terminal)
             .await?;
         if self.warm_cache {
             print!("{}", warm_report(&result, &apvm.config.cache_dir));
@@ -709,8 +733,7 @@ impl BuildArgs {
     /// # Arguments
     ///
     /// * `apvm` - The apvm instance
-    /// * `licenses` - The license file, read only for `--license` and a default
-    ///   license that counts
+    /// * `setup` - The license file and the container settings
     /// * `view` - How it is shown
     /// * `ask` - Asks whether untrusted code may be built
     ///
@@ -724,24 +747,26 @@ impl BuildArgs {
     /// [`BuildFailure::Core`] for any core error (an unusable license, a
     /// value that holds a stored key beside it, an unknown plugin and an
     /// unusable `--repo` before anything but a line about the default license
-    /// is printed).
+    /// is printed; what the config file calls an engine and is none).
     async fn run(
         &self,
         apvm: &Apvm,
-        licenses: &Path,
+        setup: BuildSetup<'_>,
         view: &View,
         ask: approval::Ask<'_>,
     ) -> std::result::Result<(Job, apvm_core::BuildOutput), BuildFailure> {
         // First: the errors of all that follows may repeat what was typed.
-        let license = self.license(&apvm.registry, licenses, view)?;
+        let license = self.license(&apvm.registry, setup.licenses, view)?;
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
+        let placed = self.container.place(setup.containers, inside_container)?;
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).
         let local = local::open_origin(&self.origin, self.limits()).await?;
         let job = Job {
             license,
+            placed,
             ..self.job(builder, local)
         };
         self.announce(builder, &job, view);
@@ -774,6 +799,7 @@ impl BuildArgs {
             timeout: _,
             step_timeout: _,
             origin,
+            container: _,
         } = self;
         let output = vec![("[OUTPUT]", output.into())];
         [source.typed(registry), origin.typed(), output].concat()
@@ -955,8 +981,8 @@ impl BuildArgs {
     /// from "none"), the variants
     /// ([`resolve_variants`](Self::resolve_variants)), the normalized ref,
     /// the absolute output directory (empty when warming), where the code
-    /// comes from and the time limits. No license: [`run`](Self::run) adds
-    /// it.
+    /// comes from and the time limits. No license, and on this system:
+    /// [`run`](Self::run) adds both.
     ///
     /// # Arguments
     ///
@@ -976,6 +1002,7 @@ impl BuildArgs {
             from_repo: self.origin.from_repo.clone(),
             limits: self.limits(),
             license: None,
+            placed: Placed::default(),
         }
     }
 
@@ -1027,6 +1054,7 @@ impl BuildArgs {
         let suffix = reference_suffix(job.local.as_ref(), job.from_repo.as_ref());
         let view = view.clone();
         let plugin = self.plugin.clone();
+        let is_nested = job.placed.is_nested;
         if view.verbose {
             // Verbose mode: print everything, no spinner
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
@@ -1035,6 +1063,8 @@ impl BuildArgs {
                     verbose_event(event, &suffix);
                     let show = |warning: &BuildEvent| verbose_event(warning, "");
                     advice::tell(&plugin, event, view.notes.as_ref(), &show);
+                    let show = |line: &str| status::print_line(line);
+                    container::tell(event, is_nested, view.notes.as_ref(), &show);
                 }
             });
             return self.dispatch(apvm, job, approval, &reporter).await;
@@ -1053,6 +1083,8 @@ impl BuildArgs {
                     });
                     let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
                     advice::tell(&plugin, event, view.notes.as_ref(), &show);
+                    let show = |line: &str| sp.suspend(|| status::print_line(line));
+                    container::tell(event, is_nested, view.notes.as_ref(), &show);
                 }
             }
         });
@@ -1085,8 +1117,8 @@ impl BuildArgs {
         }
     }
 
-    /// The core request of a cache warm: the job's version, variants and time
-    /// limits, and `approval`. It has no output directory and no
+    /// The core request of a cache warm: the job's version, variants, time
+    /// limits and place, and `approval`. It has no output directory and no
     /// `--no-cache`. The system's PHP is checked.
     ///
     /// # Arguments
@@ -1099,14 +1131,15 @@ impl BuildArgs {
             .variants(job.variants.clone())
             .fork_approval(approval)
             .limits(job.limits)
+            .container(job.placed.request.clone())
             .check_php(true)
     }
 
     /// The core request of a build: the job's version, variants (the same
     /// resolved set for registry and `--repo` builds), output and time limits, the
     /// per-invocation cache override, `approval`, the local repository for
-    /// `--repo`, the other repository for `--from-repo` and the license. The
-    /// system's PHP is checked.
+    /// `--repo`, the other repository for `--from-repo`, the license and the
+    /// place. The system's PHP is checked.
     ///
     /// # Arguments
     ///
@@ -1126,6 +1159,7 @@ impl BuildArgs {
         .from_repo(job.from_repo.clone())
         .limits(job.limits)
         .license(job.license.clone())
+        .container(job.placed.request.clone())
         .check_php(true)
     }
 
@@ -1289,8 +1323,9 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
 
 /// The results summary of a normal build: `Build complete: <reference>`
 /// (with ` (local: …)` for a `--repo` build, ` (repo: <owner/repo>)`,
-/// GitHub's canonical name, for `--from-repo`), commit, version, a version
-/// override, the license if there is one, each artifact with its origin, then `Source: <provenance>`
+/// GitHub's canonical name, for `--from-repo`), commit, version, the container
+/// if it ran in one, a version override, the license if there is one, each
+/// artifact with its origin, then `Source: <provenance>`
 /// ([`source_summary`]; `not cached (local build)` for `--repo`, `not
 /// cached (other repository)` for `--from-repo`); one line each.
 ///
@@ -1302,6 +1337,7 @@ pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
     let mut text = format!("Build complete: {}{suffix}\n", summary_description(result));
     text.push_str(&format!("  Commit:  {}\n", result.commit_short));
     text.push_str(&format!("  Version: {}\n", result.result.version));
+    text.push_str(&container::summary_line(result.container.as_ref()));
     if let Some(line) = version_override_line(result) {
         text.push_str(&format!("{line}\n"));
     }
@@ -1346,6 +1382,7 @@ fn warm_report(result: &apvm_core::BuildOutput, cache_dir: &Path) -> String {
     let mut text = format!("{}: {}\n", outcome.title(), summary_description(result));
     text.push_str(&format!("  Commit:  {}\n", result.commit_short));
     text.push_str(&format!("  Version: {}\n", result.result.version));
+    text.push_str(&container::summary_line(result.container.as_ref()));
     if let Some(line) = version_override_line(result) {
         text.push_str(&format!("{line}\n"));
     }
@@ -1617,6 +1654,7 @@ mod tests {
                 uncommitted: false,
                 from_repo: None,
             },
+            container: BuildContainerArgs::default(),
         }
     }
 
@@ -2161,6 +2199,69 @@ mod tests {
         assert!(!parse_build(&[]).expect("valid").no_license);
         let error = parse_build(&["--no-license", "--license", "x"]).expect_err("refused");
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn a_container_combines_with_every_option_but_its_opposite() {
+        for options in [
+            &["out", "--ver", "1.2", "--variants", "free,pro-en"][..],
+            &["--no-cache", "--timeout", "60", "--step-timeout", "30"],
+            &["--warm-cache", "--no-license", "--trust-fork"],
+            &["--license", "reseller"],
+            &["--repo", ".", "--uncommitted", "--trust-fork"],
+            &["--from-repo", "o/r"],
+        ] {
+            for (option, asked) in [
+                (None, (false, false)),
+                (Some("--container"), (true, false)),
+                (Some("--no-container"), (false, true)),
+            ] {
+                let options: Vec<&str> = options.iter().copied().chain(option).collect();
+                let args = parse_build(&options).expect("valid").container;
+                let found = (args.container, args.no_container);
+                assert_eq!(found, asked, "{options:?}");
+            }
+        }
+        let both = parse_build(&["--no-container", "--container"]).expect_err("refused");
+        assert_eq!(both.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn every_attempt_of_a_build_and_a_warm_requests_the_same_container() {
+        let args = build_args("pr:1");
+        let builder = &apvm_core::build::plugins::WpRocketBuilder;
+        let podman = apvm_core::ContainerRequest::new();
+        let podman = podman.engine(Some(apvm_core::container::Kind::Podman));
+        for request in [None, Some(podman)] {
+            let job = Job {
+                placed: Placed {
+                    request: request.clone(),
+                    is_nested: false,
+                },
+                ..args.job(builder, None)
+            };
+            for approval in [ForkApproval::Deny, ForkApproval::Commit("abc".into())] {
+                let build = args.build_request(&job, approval.clone());
+                assert_eq!(build.container, request);
+                assert_eq!(args.warm_request(&job, approval).container, request);
+            }
+        }
+    }
+
+    #[test]
+    fn both_summaries_name_the_container_after_the_version() {
+        let mut built = output(None);
+        let texts = |built: &apvm_core::BuildOutput| {
+            [build_summary(built), warm_report(built, Path::new("/c"))]
+        };
+        let plain = texts(&built);
+        built.container = Some(apvm_core::ContainerOrigin::default());
+        let version = "  Version: 3.20.0\n";
+        let named = format!("{version}  Container: yes\n");
+        for (text, plain) in texts(&built).iter().zip(plain) {
+            assert!(!plain.contains("Container"), "{plain}");
+            assert_eq!(*text, plain.replace(version, &named));
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ const LOCAL: Option<&str> = Some("unix:///var/run/docker.sock");
 
 /// What the image of a test costs.
 const COST: Cost = Cost {
+    engine: Kind::Docker,
     download: 1,
     peak: 2,
     kept: 1,

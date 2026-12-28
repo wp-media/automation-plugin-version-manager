@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use apvm_core::git::UntrustedReason;
 use apvm_sites::printable;
 
-use super::short;
+use super::{short, what_runs};
 
 /// A local repository the core refused: the fields of
 /// [`Error::LocalRepoNotTrusted`](apvm_core::Error::LocalRepoNotTrusted) the
@@ -34,13 +34,19 @@ pub(super) struct LocalRefusal {
 /// * `refusal` - The refused repository
 /// * `commit` - The commit a yes approves (shown shortened)
 /// * `registry` - The plugin's registry repository (`owner/repo`)
-pub(super) fn prompt(refusal: &LocalRefusal, commit: &str, registry: &str) -> String {
+/// * `in_container` - Whether it would be built in a container
+pub(super) fn prompt(
+    refusal: &LocalRefusal,
+    commit: &str,
+    registry: &str,
+    in_container: bool,
+) -> String {
     format!(
         "⚠  {path} {reason}.\n   \
-         Building it runs that code's npm/composer scripts on this machine, with your\n   \
-         permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
+         {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
+        runs = what_runs("that code's", in_container),
         path = path_text(refusal),
         reason = reason_text(&refusal.reason, registry),
         commit = short(commit),
@@ -164,7 +170,7 @@ mod tests {
 
     /// The question's first line for `reason`.
     fn first_line(reason: UntrustedReason) -> String {
-        let question = prompt(&refusal(reason), SHA, REGISTRY);
+        let question = prompt(&refusal(reason), SHA, REGISTRY, false);
         question.lines().next().unwrap_or_default().to_string()
     }
 
@@ -176,6 +182,7 @@ mod tests {
             }),
             SHA,
             REGISTRY,
+            false,
         );
         assert_eq!(
             question,
@@ -232,7 +239,7 @@ mod tests {
             },
         };
         let texts = [
-            prompt(&forged, "\u{1b}abc", REGISTRY),
+            prompt(&forged, "\u{1b}abc", REGISTRY, false),
             non_interactive_message(&forged, REGISTRY),
             declined_message(&forged),
             stale_message(&forged.path, SHA, "\u{202e}def"),

@@ -151,7 +151,8 @@
     ],
     "local": null,
     "from_repo": null,
-    "license": "reseller"
+    "license": "reseller",
+    "container": null
   },
   "notices": [
     {
