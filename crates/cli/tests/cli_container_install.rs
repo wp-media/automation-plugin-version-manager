@@ -64,9 +64,13 @@ impl Shop {
 
     /// `apvm wp install -s lab <args>`, ready to run.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = self.sandbox().command_for(Path::new(APVM));
-        command
-            .env("PATH", placed::path(self.sandbox()))
+        self.prepared(self.sandbox().command_for(Path::new(APVM)), args)
+    }
+
+    /// `apvm`, which finds the tools and engines, with `wp install -s lab` and
+    /// `args`.
+    fn prepared(&self, mut apvm: Command, args: &[&str]) -> Command {
+        apvm.env("PATH", placed::path(self.sandbox()))
             // Nothing listens there: a download fails.
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .args(["wp", "install", "-s", "lab"])
@@ -74,13 +78,18 @@ impl Shop {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command
+        apvm
     }
 
     /// What [`Self::command`] ends with, which is `exit`, with nobody to ask.
     #[track_caller]
     fn run(&self, args: &[&str], exit: i32) -> Output {
-        let mut command = self.command(args);
+        Self::ended(self.command(args), exit)
+    }
+
+    /// What `command` ends with, which is `exit`, with nobody to ask.
+    #[track_caller]
+    fn ended(mut command: Command, exit: i32) -> Output {
         let child = spawn_retrying_busy(|| command.spawn()).expect("apvm starts");
         let out = child.wait_with_output().expect("apvm ends");
         assert_exit(&out, exit);
@@ -153,6 +162,17 @@ fn a_build_in_a_container_is_installed_and_then_one_from_the_cache_without_an_en
     assert!(!errors.contains("image"), "{errors}");
     assert!(build_line(&log).ends_with(" container yes"), "{log}");
     assert_eq!((calls(&docker), shop.places().len()), (asked, 1));
+}
+
+#[test]
+fn an_install_does_not_depend_on_the_stack_the_system_gives() {
+    let Some(shop) = Shop::new() else { return };
+    shop.engine("docker");
+    let apvm = shop.sandbox().command_with_small_stack();
+    let args = [ROCKET, &["-y", "--container"]].concat();
+    Shop::ended(shop.prepared(apvm, &args), 0);
+    assert_eq!(shop.places(), [true]);
+    assert_eq!(shop.lab.wp_plugins(), "wp-rocket inactive\n");
 }
 
 #[test]

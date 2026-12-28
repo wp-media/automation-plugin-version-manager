@@ -13,6 +13,8 @@
 
 use std::io::{self, BufRead, Write};
 use std::os::fd::{AsFd, BorrowedFd};
+use std::thread;
+use std::time::Duration;
 
 use rustix::io::retry_on_intr;
 use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group, kill_process};
@@ -117,11 +119,15 @@ fn text(typed: Typed) -> io::Result<String> {
     }
 }
 
+/// How long to wait for the end by a signal: a system may deliver it to another
+/// thread of apvm, while this one would go on and report an error.
+const DELIVERY: Duration = Duration::from_millis(100);
+
 /// End apvm as a Ctrl-C on `terminal` does when the terminal handles it: the
 /// signal goes to all of its foreground job, so that a script does not go on
 /// with its next command. When `terminal` is not the one that controls apvm,
 /// only to apvm: its process group may hold whoever started it. Returns when
-/// the signal is ignored.
+/// the signal is ignored, after [`DELIVERY`].
 fn interrupt(terminal: BorrowedFd<'_>) {
     let is_job = tcgetpgrp(terminal).is_ok_and(|foreground| foreground == getpgrp());
     // Best effort: the caller then fails with an error of its own.
@@ -130,6 +136,7 @@ fn interrupt(terminal: BorrowedFd<'_>) {
     } else {
         kill_process(getpid(), Signal::INT)
     };
+    thread::sleep(DELIVERY);
 }
 
 /// What [`HiddenMode`] asks of a terminal: a trait only for the tests, which

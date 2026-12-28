@@ -193,7 +193,8 @@ async fn read_kept(
     let Some(stream) = stream else {
         return Ok(false);
     };
-    let mut buffer = [0u8; 8192];
+    // On the heap: an array would be part of every future that awaits this
+    let mut buffer = vec![0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
         if read == 0 {
