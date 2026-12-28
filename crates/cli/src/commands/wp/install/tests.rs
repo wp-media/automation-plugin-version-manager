@@ -87,6 +87,7 @@ fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
         cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
         containers: Box::new(|| Ok(ContainerSettings::default())),
         is_inside: || false,
+        recommend: |_, _| Advisor::warn_only(),
         connect: Box::new(move || {
             made.set(true);
             Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
@@ -844,6 +845,15 @@ fn notes_of(args: &[&str]) -> (RunNotes, Recorder) {
 
 /// [`notes_of`] with a builder for `embedded`, or why it was refused.
 fn prepare_with(builder: EmbeddedBuilder, args: &[&str]) -> (Result<RunNotes, Failure>, Recorder) {
+    prepare_advised(builder, args, Advisor::warn_only())
+}
+
+/// [`prepare_with`] a build that `advisor` tells about.
+fn prepare_advised(
+    builder: EmbeddedBuilder,
+    args: &[&str],
+    advisor: Advisor,
+) -> (Result<RunNotes, Failure>, Recorder) {
     let mut registry = ProjectRegistry::with_known_projects();
     registry.register(apvm_core::projects::Project {
         name: "embedded".into(),
@@ -859,6 +869,12 @@ fn prepare_with(builder: EmbeddedBuilder, args: &[&str]) -> (Result<RunNotes, Fa
     let source = args.build.as_ref().expect("a build");
     let context = context_recording(&Rc::default());
     let packager = ApvmPackager::new(context, source, &args.origin, args.run.json);
+    let packager = packager.placed(Place {
+        placed: Default::default(),
+        advisor,
+        unreadable: None,
+        is_unknown: false,
+    });
     let hints = hints();
     let context = Context {
         inventory: Path::new("unused"),
@@ -892,6 +908,34 @@ fn a_build_this_platform_cannot_do_is_refused_before_anything_is_shown() {
             "{refused}"
         );
         assert_eq!((recorder.out.as_str(), recorder.err.as_str()), ("", ""));
+    }
+}
+
+/// Whole, with `--json` too: the program itself can only show it on Windows.
+#[test]
+fn a_build_this_platform_cannot_do_is_followed_by_how_to_get_a_container() {
+    use apvm_core::container::{Kind, Presence};
+    let error = "Building 'embedded' is not supported on here.\nBuild it elsewhere.";
+    let advice = "Add --container (docker is ready).";
+    for json in [false, true] {
+        let builder = EmbeddedBuilder { is_elsewhere: true };
+        let advisor = Advisor::knowing(Presence::Usable(Kind::Docker));
+        let (refused, _) = prepare_advised(builder, &["embedded", "develop"], advisor);
+        let refused = refused.expect_err("refused");
+        assert_eq!(refused.to_string(), format!("{error}\n{advice}"));
+        let mut recorder = Recorder::new();
+        let failed = recorder.run(None, |console| lifecycle::refuse(refused, json, console));
+        assert_eq!(failed.expect_err("the same").exit_code(), 1);
+        assert_eq!(recorder.err, "", "the error's line is main's");
+        if !json {
+            assert_eq!(recorder.out, "");
+            continue;
+        }
+        let document = recorder.document();
+        assert_eq!(document["error"]["code"], "build_failed");
+        assert_eq!(document["error"]["message"], error);
+        let notice = serde_json::json!([{"kind": "container_advice", "message": advice}]);
+        assert_eq!(document["notices"], notice);
     }
 }
 

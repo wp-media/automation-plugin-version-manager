@@ -55,18 +55,19 @@
 use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildLimits, License, LicenseStore, LocalSource};
+use apvm_core::{Advisor, BuildLimits, License, LicenseStore, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
 use clap::{Args, ValueEnum};
 
-use self::build::{ApvmPackager, BuildContext, BuildEngine};
+use self::build::{ApvmPackager, BuildContext, BuildEngine, Place};
 use self::json::InContainer;
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
-use crate::commands::build::container::{BuildContainerArgs, Placed};
+use crate::commands::build::advice::on_refusal;
+use crate::commands::build::container::BuildContainerArgs;
 use crate::commands::build::default_license::NOT_USED;
 use crate::commands::build::{OriginArgs, SourceArgs, build_limits, limit_parser, local};
 use crate::commands::container::ContainerSettings;
@@ -410,9 +411,9 @@ impl InstallArgs {
     ) -> Result<(Job<'static>, RunNotes, Option<ApvmPackager>), Failure> {
         let license = self.license(registry, build.as_ref())?;
         let default_unused = self.leaves_default_out(registry, build.as_ref());
-        let placed = self.placed(build.as_ref());
+        let place = self.placed(registry, build.as_ref());
         let local = self.local_source().await?;
-        let build = self.packager(build, local, license, placed)?;
+        let build = self.packager(build, local, license, place)?;
         let shown = (build.as_ref()).map(|(source, packager)| (*source, packager));
         let mut terminal = Terminal::new();
         let console = &mut terminal.console();
@@ -460,6 +461,7 @@ impl InstallArgs {
     ///
     /// # Arguments
     ///
+    /// * `registry` - apvm's projects
     /// * `build` - Reads the config file's settings, and tells whether apvm is
     ///   in a container
     ///
@@ -467,21 +469,26 @@ impl InstallArgs {
     ///
     /// The place, and why the config file could not be read: a plan needs none,
     /// so that only stops the build ([`ApvmPackager::placed`]), and is warned
-    /// about before the plan ([`ApvmPackager::config_warning`]). It is not read
-    /// without a build, nor with `--no-container`.
-    fn placed(&self, build: Option<&BuildContext>) -> (Placed, Option<Failure>) {
-        let (Some(_), Some(build)) = (&self.build, build) else {
-            return (Placed::default(), None);
-        };
-        let settings = match self.container.needs_settings() {
-            true => (build.containers)(),
-            false => Ok(ContainerSettings::default()),
-        };
-        let (settings, unreadable) = match settings {
+    /// about before the plan ([`ApvmPackager::config_warning`]). `None` without
+    /// a build: the file is not read then.
+    fn placed(&self, registry: &ProjectRegistry, build: Option<&BuildContext>) -> Option<Place> {
+        let (source, build) = (self.build.as_ref()?, build?);
+        let (settings, unreadable) = match (build.containers)() {
             Ok(settings) => (settings, None),
             Err(failure) => (ContainerSettings::default(), Some(failure)),
         };
-        (self.container.place(&settings, build.is_inside), unreadable)
+        let placed = self.container.place(&settings, build.is_inside);
+        // An unknown plugin is refused later
+        let advisor = registry.get(&source.plugin).map(|project| {
+            let (is_inside, recommend) = (build.is_inside, build.recommend);
+            (self.container).advisor(&placed, project, &settings, is_inside, recommend)
+        });
+        Some(Place {
+            advisor: advisor.unwrap_or_else(|_| Advisor::warn_only()),
+            placed,
+            is_unknown: unreadable.is_some() && self.container.asked().is_none(),
+            unreadable,
+        })
     }
 
     /// Whether a default license is set that the build could take, and nothing
@@ -569,7 +576,7 @@ impl InstallArgs {
     /// * `build` - What the caller made for [`Self::builds`]
     /// * `local` - The opened `--repo` ([`Self::local_source`])
     /// * `license` - The license ([`Self::license`])
-    /// * `(placed, unreadable)` - Where it runs ([`Self::placed`])
+    /// * `place` - Where it runs ([`Self::placed`])
     ///
     /// # Errors
     ///
@@ -579,12 +586,12 @@ impl InstallArgs {
         build: Option<BuildContext>,
         local: Option<LocalSource>,
         license: Option<License>,
-        (placed, unreadable): (Placed, Option<Failure>),
+        place: Option<Place>,
     ) -> Result<Option<(&SourceArgs, ApvmPackager)>, Failure> {
         let Some(source) = &self.build else {
             return Ok(None);
         };
-        let Some(build) = build else {
+        let (Some(build), Some(place)) = (build, place) else {
             return Err(Failure::Sites(apvm_sites::Error::Internal {
                 context: "installing a build",
                 reason: "no apvm instance was given".into(),
@@ -592,7 +599,7 @@ impl InstallArgs {
         };
         let packager = ApvmPackager::new(build, source, &self.origin, self.run.json);
         let packager = packager.local(local).limits(self.limits());
-        let packager = packager.license(license).placed(placed, unreadable);
+        let packager = packager.license(license).placed(place);
         Ok(Some((source, packager)))
     }
 
@@ -635,8 +642,10 @@ impl InstallArgs {
                 build::refuse_release_from_repo(request)?;
                 let declared = build::declared(registry, source)?;
                 // What rules out one place says nothing of the other
-                if packager.in_container() != InContainer::Unknown {
-                    request.check_possible(registry)?;
+                if packager.in_container() != InContainer::Unknown
+                    && let Err(error) = request.check_possible(registry)
+                {
+                    return Err(refused(error, packager.advisor(), &request.project).await);
                 }
                 Some((source, packager, declared))
             }
@@ -712,6 +721,23 @@ impl InstallArgs {
             run: self.run,
             flags: INSTALL_FLAGS,
         }
+    }
+}
+
+/// The refusal of a build that is not possible here, with the advice to use a
+/// container if that can be followed.
+///
+/// # Arguments
+///
+/// * `error` - Why it is not possible
+/// * `advisor` - Whether a container may be recommended, and its engine
+/// * `plugin` - The plugin's name
+async fn refused(error: apvm_core::Error, advisor: &Advisor, plugin: &str) -> Failure {
+    let advice = on_refusal(&error, advisor, |project| project.name == plugin).await;
+    let failure = Failure::from(error);
+    match advice {
+        Some(advice) => failure.advised(advice),
+        None => failure,
     }
 }
 

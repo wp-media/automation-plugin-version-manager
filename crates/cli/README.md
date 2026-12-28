@@ -107,7 +107,8 @@ third text is for one that names a newer PHP than its lowest one. An older PHP o
 system is always told, as it runs the build's scripts.
 
 Only major and minor count (`8.3`). With `--json` it is a notice of kind
-`php_differs`; `apvm wp install` also writes it to its run log (`advice: …`).
+`php_differs`; `apvm wp install` also writes it to its run log (`advice: …`). A line
+may follow that [recommends a container](#when-apvm-recommends-one).
 Nothing is said when nothing is built (cache, release download), the plugin names
 no such version, or `composer --version` (then `php --version`) does not tell
 within 10 s.
@@ -177,11 +178,49 @@ engine, but a build ends when less than 1 GiB is free.
   `apvm config set` or `unset` removes them from the file. The `Container:` line shows how a zip was
   built.
 
+#### When apvm recommends one
+
+Once per build at most, for the first of these reasons. It says so and goes on: it never
+switches, asks or waits.
+
+| A build on the system | Then apvm says |
+|---|---|
+| of [untrusted code](#git-reference-formats) | `Safer: add --container. The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code.` In the question; after the refusal when nobody can be asked; before the build commands with `--trust-fork` |
+| with [another PHP](#the-systems-php) than the plugin's lowest one | `To build with PHP 7.4, add --container (docker is ready).` After the warning |
+| on Windows, of Imagify, which cannot be built there | `Add --container (docker is ready).` After the error |
+| on Windows, of WP Rocket, which is packaged in another way there | `On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and Linux make, add --container (docker is ready).` |
+
+- Of `backwpup`, untrusted code would also get private libraries, so the advice adds `They also get the 3
+  private libraries backwpup needs, with their history, and could send them out.`
+- **Without a usable engine** it says instead:
+  - installed, but stopped, slow or not yours to use: `add --container (docker is installed, but gave no usable
+    answer in time: check that it runs)`
+  - none, or a Podman before 4.0: `install Docker, or Podman 4.0 or later, and add --container`
+  - the one in `container-engine` is missing: `install podman 4.0 or later, or choose no engine (apvm config unset
+    container-engine), and add --container`
+  - `docker` works with another engine: `install Podman 4.0 or later, or let docker work with Docker (DOCKER_HOST,
+    docker context), and add --container`; with `docker` in `container-engine`: `let docker work with Docker (…), or
+    choose no engine (…), and add --container`
+- **The look for an engine** takes at most a second, once per command, and only when there is something to
+  recommend. It asks the engine your settings name (`DOCKER_HOST`, the context, `CONTAINER_HOST`), so it may connect
+  to another machine, or wake an engine that starts on demand (systemd's `docker.socket`, OrbStack).
+- **Of `backwpup` it can recommend what then fails:** if your GitHub token cannot read its private libraries (or there
+  is none), and for versions before 4.1.1, which have no container build. apvm does not check either
+  before it recommends.
+- **Not** with `--no-container`, for a plugin without such a build, where apvm runs in a container
+  itself, or with an unknown `container-engine`. Nor when nothing is built (cache, release), but the
+  question about a fork's PR comes before the look into the cache. About the PHP not
+  if a container had the same one, or if `composer.json` names a newer one for Composer.
+- `--json`: a notice `container_advice`, also of what the question said. `apvm wp install`: also in the
+  run log (`advice: …`), unless it was refused before the plan.
+
+#### In `apvm wp install`, and `--json`
+
 - **`apvm wp install <PLUGIN> <GIT_REF>`** takes both options (refused with `--zip` alone) and follows
   the config. Its `Source` line ends with `; in a container`, for a version that may be a release (`backwpup 5.6.8`)
   `; in a container unless it is a release`; the run log's `build:` line with ` container yes` or
   ` container unless-release`. A config file that cannot be read stops the build, not the plan: a warning
-  before it says why (`--json`: `config_unreadable`), and without either option it says `; not known
+  before it says why, with `--no-container` too (`--json`: `config_unreadable`), and without either option it says `; not known
   whether in a container` (log: ` container unknown`). apvm in a container itself refuses `--container` before any site is
   reached; the engine is asked when the build starts, and without a usable one no site is changed.
 
@@ -1086,7 +1125,8 @@ network-wide`) and leaves other sites' own activations off (note).
 zips): the variant rules are checked before any site from apvm's
 registry alone (`--variants` required for BackWPup; `pro-de,pro-en` is
 `variant_conflict`, as is a `--zip` of a slug the build installs), and so is
-whether this platform can build the plugin (Imagify cannot be built on Windows); the
+whether this platform can build the plugin (Imagify on Windows only [in a
+container](#in-a-container)); the
 output starts with `Source   backwpup pro-en · PR #123 (built after
 confirmation; cache used when possible)`, and the plan installs the slugs
 the builder declares. The build (cache-aware, shown like `apvm build`: header,

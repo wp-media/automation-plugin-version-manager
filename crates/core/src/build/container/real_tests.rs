@@ -110,7 +110,7 @@ async fn build(plugin: &str, kind: Kind) {
         strip_credentials: true,
         step_limit: None,
         token: None,
-        check_php: false,
+        advisor: None,
         place: Place::Container {
             plugin,
             wanted: Some(kind),
@@ -174,7 +174,7 @@ async fn a_package_that_does_not_exist_is_told_by_its_name() {
         strip_credentials: true,
         step_limit: None,
         token: None,
-        check_php: false,
+        advisor: None,
         place: Place::Container {
             plugin: "imagify",
             wanted: Some(kind),

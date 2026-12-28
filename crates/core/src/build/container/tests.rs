@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::sync::Mutex;
 
+use apvm_container::Presence;
 use apvm_container::test_support::{FakeEngine, PODMAN_MOUNTS};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
@@ -16,6 +17,7 @@ use crate::build::plugins::{
 };
 use crate::build::progress::{ClosureReporter, ProgressReporter};
 use crate::build::stand_ins::{StandIns, in_child, in_child_with};
+use crate::commands::Advisor;
 use crate::commands::checked_out::{CheckedOut, Delivery, Place, build_checked_out};
 use crate::deploy::error_code;
 use crate::git::BuildWorkspace;
@@ -263,6 +265,8 @@ struct Setup {
     docker: FakeEngine,
     /// Its folder.
     state: PathBuf,
+    /// Has something to tell, but not of a build in a container.
+    advisor: Advisor,
     /// Where zips are delivered.
     out: TempDir,
     /// The events, in words.
@@ -277,6 +281,7 @@ impl Setup {
         std::fs::create_dir(workspace.repo_path()).unwrap();
         let setup = Self {
             workspace,
+            advisor: Advisor::knowing(Presence::Usable(Kind::Docker)),
             docker,
             state,
             out: TempDir::new().unwrap(),
@@ -307,7 +312,7 @@ impl Setup {
             strip_credentials: false,
             step_limit: None,
             token: None,
-            check_php: true,
+            advisor: Some(&self.advisor),
             place: Place::Container {
                 plugin: "p",
                 wanted: Some(Kind::Docker),

@@ -165,12 +165,29 @@ impl fmt::Display for Kind {
 pub enum Presence {
     /// This engine can be used now.
     Usable(Kind),
-    /// This one is installed, but not usable now: it is stopped, hangs, is
-    /// broken, or this user may not use it.
+    /// This one is installed, but gave no usable answer in time: it is stopped,
+    /// slow, hangs, is broken, or this user may not use it.
     Silent(Kind),
     /// None is installed that a build could use: also when there is only a
-    /// Podman that is too old, or a Docker that works with another engine.
-    Absent,
+    /// Podman that is too old.
+    Absent {
+        /// The engine the user chose: then only that one is missing or too old.
+        wanted: Option<Kind>,
+    },
+    /// Docker's program is there, but works with another engine
+    /// ([`Error::NotDocker`]), and there is no Podman that a build could use.
+    Foreign {
+        /// As for [`Self::Absent`]: then Podman was not looked for.
+        wanted: Option<Kind>,
+    },
+}
+
+impl Presence {
+    /// Whether there is nothing to start or to wait for: another engine is
+    /// needed, or other settings.
+    const fn is_useless(self) -> bool {
+        matches!(self, Self::Absent { .. } | Self::Foreign { .. })
+    }
 }
 
 /// Whether there is an engine, for advice only: it takes at most a second and
@@ -340,18 +357,8 @@ impl Engine {
         let version = self.ask(&["--version"], deadline).await?;
         self.kind = Kind::of(self.kind, &version.stdout);
         match self.kind {
-            Kind::Docker => {
-                // If it fails, so will the next question, which tells why
-                let context = self.ask(&CONTEXT, deadline).await?;
-                if context.status.success() {
-                    let answer = String::from_utf8_lossy(&context.stdout);
-                    (self.context, self.address) = parse_context(&answer);
-                }
-            }
-            Kind::Podman => {
-                refuse_old_podman(&version)?;
-                self.address = podman_address.map(Shown::line);
-            }
+            Kind::Docker => self.set_context(&self.ask(&CONTEXT, deadline).await?),
+            Kind::Podman => self.set_podman(&version, podman_address)?,
         }
         self.answer(&ANSWERS, deadline).await?;
         if self.kind == Kind::Docker {
@@ -359,6 +366,72 @@ impl Engine {
             refuse_other_server(&server)?;
         }
         Ok(self)
+    }
+
+    /// [`Self::probe`] for who cannot wait: the same questions in two rounds
+    /// instead of four, as each may take long to start (Windows with a virus
+    /// scanner). The second one needs the first: which engine it is, and whether
+    /// it may get the SSH agent.
+    ///
+    /// # Arguments, Errors
+    ///
+    /// As for [`Self::probe`]
+    async fn probe_at_once(
+        mut self,
+        podman_address: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        // Only Docker has a context: a program named after it most likely is
+        let context = async {
+            match self.kind {
+                Kind::Docker => Some(self.ask(&CONTEXT, deadline).await),
+                Kind::Podman => None,
+            }
+        };
+        let (version, context) = tokio::join!(self.ask(&["--version"], deadline), context);
+        let version = version?;
+        self.kind = Kind::of(self.kind, &version.stdout);
+        if self.kind == Kind::Podman {
+            self.set_podman(&version, podman_address)?;
+            self.answer(&ANSWERS, deadline).await?;
+            return Ok(self);
+        }
+        let context = match context {
+            Some(context) => context?,
+            None => self.ask(&CONTEXT, deadline).await?,
+        };
+        self.set_context(&context);
+        let (_, server) = tokio::try_join!(
+            self.answer(&ANSWERS, deadline),
+            self.answer(&SERVER, deadline)
+        )?;
+        refuse_other_server(&server)?;
+        Ok(self)
+    }
+
+    /// Takes Docker's context and address from its answer to [`CONTEXT`]. If
+    /// that failed, so will the next question, which tells why.
+    fn set_context(&mut self, answer: &Output) {
+        if answer.status.success() {
+            let answer = String::from_utf8_lossy(&answer.stdout);
+            (self.context, self.address) = parse_context(&answer);
+        }
+    }
+
+    /// Takes the address the environment gives Podman.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - Its answer to `--version`
+    /// * `address` - The address
+    ///
+    /// # Errors
+    ///
+    /// Those of [`refuse_old_podman`].
+    fn set_podman(&mut self, version: &Output, address: Option<&str>) -> Result<()> {
+        refuse_old_podman(version)?;
+        self.address = address.map(Shown::line);
+        Ok(())
     }
 
     /// The stdout of a question that only a running engine can answer.
@@ -485,15 +558,17 @@ impl<'a> Search<'a> {
         let deadline = Instant::now() + self.presence_limit;
         let ask = async |engine: Engine| {
             let named = engine.kind;
-            match engine.probe(self.podman_address.as_deref(), deadline).await {
+            let address = self.podman_address.as_deref();
+            match engine.probe_at_once(address, deadline).await {
                 Ok(engine) => Presence::Usable(engine.kind),
-                Err(Error::NotDocker { .. } | Error::TooOld { .. }) => Presence::Absent,
+                Err(Error::NotDocker { .. }) => Presence::Foreign { wanted },
+                Err(Error::TooOld { .. }) => Presence::Absent { wanted },
                 Err(error) => Presence::Silent(error.engine().unwrap_or(named)),
             }
         };
         let mut candidates = self.candidates(wanted);
         let Some(first) = candidates.next() else {
-            return Presence::Absent;
+            return Presence::Absent { wanted };
         };
         let Some(second) = candidates.next() else {
             return ask(first).await;
@@ -505,7 +580,9 @@ impl<'a> Search<'a> {
             Err(_) => tokio::join!(first, ask(second)),
         };
         match (first, second) {
-            (Presence::Silent(_), Presence::Usable(_)) | (Presence::Absent, _) => second,
+            (Presence::Usable(_), _) => first,
+            (_, Presence::Usable(_)) => second,
+            _ if first.is_useless() && !second.is_useless() => second,
             _ => first,
         }
     }

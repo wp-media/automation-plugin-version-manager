@@ -374,7 +374,11 @@ pub async fn execute_or_refuse_with<E: Engine, W: FnOnce(ManagerEngine) -> E>(
 /// # Errors
 ///
 /// Always `failure`.
-fn refuse(failure: Failure, json: bool, console: &mut Console<'_>) -> Result<(), Failure> {
+pub(super) fn refuse(
+    failure: Failure,
+    json: bool,
+    console: &mut Console<'_>,
+) -> Result<(), Failure> {
     advise(&text::unopened_advice(&failure), console);
     let result = Err(failure);
     print_json_failure(&result, json, console);
@@ -593,7 +597,8 @@ fn failure_note(failure: &Failure) -> String {
     match failure {
         Failure::Refused(inner)
         | Failure::NotRun(inner)
-        | Failure::AfterBuild { failure: inner, .. } => failure_note(inner),
+        | Failure::AfterBuild { failure: inner, .. }
+        | Failure::Advised { failure: inner, .. } => failure_note(inner),
         Failure::Redacted { message, .. } => format!("failed: {}: {message}", failure.code()),
         Failure::Core(error) => format!("failed: {}: {error}", failure.code()),
         _ => format!("failed: {}: {failure}", failure.code()),

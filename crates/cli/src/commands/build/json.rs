@@ -84,14 +84,14 @@ impl BuildNotes {
         }
     }
 
-    /// The messages kept so far with `kind`, in order; they stay kept.
+    /// The messages kept so far with one of `kinds`, in order; they stay kept.
     ///
     /// # Arguments
     ///
-    /// * `kind` - The notice's stable kind
-    pub fn messages(&self, kind: &str) -> Vec<String> {
+    /// * `kinds` - The notices' stable kinds
+    pub fn messages(&self, kinds: &[&str]) -> Vec<String> {
         let list = self.list();
-        let of_kind = list.iter().filter(|note| note.kind == kind);
+        let of_kind = list.iter().filter(|note| kinds.contains(&note.kind));
         of_kind.map(|note| note.message.clone()).collect()
     }
 
@@ -508,6 +508,7 @@ pub(super) async fn reply(
 /// - [`Failure::NotApproved`] (`not_approved`): untrusted code
 /// - [`Failure::Usage`] (`invalid_input`): an argument the build refused
 ///   ([`is_refused_argument`])
+/// - [`Failure::Advised`]: one of these, with the advice to use a container
 /// - [`Failure::command`]'s for anything else (`build_failed` when there is
 ///   no more precise code)
 fn failed(
@@ -518,6 +519,9 @@ fn failed(
 ) -> Failure {
     let error = match failure {
         BuildFailure::NotApproved(message) => return Failure::NotApproved(message),
+        BuildFailure::Advised { failure, advice } => {
+            return failed(source, builder, *failure, console).advised(advice);
+        }
         BuildFailure::Core(error) => error,
     };
     if let Some(advice) = raise_advice(&error, &BUILD_LIMITS) {

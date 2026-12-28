@@ -33,14 +33,16 @@ fail() {
 }
 
 # Make the first of DIR/1, DIR/2, … that is not there, and print its number:
-# calls at the same time each get their own.
+# calls at the same time each get their own. The file DIR/.1 decides whose it
+# is: the `mkdir` of uutils can succeed for two who make the same folder.
 numbered() {
 	mkdir -p "$1"
 	number=1
-	until mkdir "$1/$number" 2>/dev/null; do
-		[ -d "$1/$number" ] || fail "cannot write to $1" 96
+	until (set -C && : >"$1/.$number") 2>/dev/null; do
+		[ -e "$1/.$number" ] || fail "cannot write to $1" 96
 		number=$((number + 1))
 	done
+	mkdir "$1/$number"
 	echo "$number"
 }
 

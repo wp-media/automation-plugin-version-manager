@@ -398,7 +398,14 @@ fn an_install_tells_and_logs_another_php_whether_it_builds_or_not() {
         let advice = format!(" advice: {OTHER_PHP}");
         let lines = log.lines().filter(|line| line.ends_with(&advice));
         assert_eq!(lines.count(), count, "{log}");
-        assert_eq!(log.matches("advice: ").count(), count, "{log}");
+        // Each time with the advice to use a container, the engine being a
+        // stand-in that fails
+        let advice = "To build with PHP 7.4, add --container (docker is installed, but gave \
+            no usable answer in time: check that it runs).";
+        assert_eq!(errors.matches(&format!("⚠ {advice}\n")).count(), count);
+        let ends = |line: &&str| line.ends_with(&format!(" advice: {advice}"));
+        assert_eq!(log.lines().filter(ends).count(), count, "{log}");
+        assert_eq!(log.matches("advice: ").count(), 2 * count, "{log}");
     };
     logged(&[], 0, 1);
     logged(&["--force"], 0, 0); // From the cache.

@@ -37,6 +37,7 @@ use apvm_sites::{Code, EntityKind, Error, INVENTORY_VERSION, Inventory, Problem,
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::commands::build::advice::CONTAINER_ADVICE;
 use crate::commands::build::container::advice;
 use crate::commands::build::json::Built;
 use crate::prompt;
@@ -213,6 +214,15 @@ pub enum Failure {
         /// The build.
         build: Box<Built>,
     },
+    /// A build was refused and a container is recommended: the inner failure,
+    /// as is, with the advice a line after it, or as a notice
+    /// ([`CONTAINER_ADVICE`]) of the `--json` document.
+    Advised {
+        /// Why it was refused.
+        failure: Box<Failure>,
+        /// The advice.
+        advice: String,
+    },
 }
 
 impl Failure {
@@ -221,7 +231,8 @@ impl Failure {
         match self {
             Self::Refused(inner)
             | Self::NotRun(inner)
-            | Self::AfterBuild { failure: inner, .. } => inner.code(),
+            | Self::AfterBuild { failure: inner, .. }
+            | Self::Advised { failure: inner, .. } => inner.code(),
             Self::Passthrough(_) => Code::WpCommandFailed.as_str(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
@@ -250,7 +261,7 @@ impl Failure {
             Self::Unmet { exit, .. } | Self::Passthrough(exit) => *exit,
             Self::Refused(_) => 2,
             Self::NotRun(_) => 255,
-            Self::AfterBuild { failure, .. } => failure.exit_code(),
+            Self::AfterBuild { failure, .. } | Self::Advised { failure, .. } => failure.exit_code(),
             _ => 1,
         }
     }
@@ -267,7 +278,8 @@ impl Failure {
         match self {
             Self::Refused(inner)
             | Self::NotRun(inner)
-            | Self::AfterBuild { failure: inner, .. } => inner.reported(),
+            | Self::AfterBuild { failure: inner, .. }
+            | Self::Advised { failure: inner, .. } => inner.reported(),
             other => matches!(
                 other,
                 Self::TestFailed { .. }
@@ -284,7 +296,8 @@ impl Failure {
         match self {
             Self::Refused(inner)
             | Self::NotRun(inner)
-            | Self::AfterBuild { failure: inner, .. } => inner.problems(),
+            | Self::AfterBuild { failure: inner, .. }
+            | Self::Advised { failure: inner, .. } => inner.problems(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.problems(),
             _ => &[],
         }
@@ -314,7 +327,8 @@ impl Failure {
     pub fn json_error(&self) -> JsonError<'_> {
         if let Self::Refused(inner)
         | Self::NotRun(inner)
-        | Self::AfterBuild { failure: inner, .. } = self
+        | Self::AfterBuild { failure: inner, .. }
+        | Self::Advised { failure: inner, .. } = self
         {
             return inner.json_error();
         }
@@ -356,6 +370,7 @@ impl std::fmt::Display for Failure {
             Self::Refused(inner)
             | Self::NotRun(inner)
             | Self::AfterBuild { failure: inner, .. } => write!(f, "{inner}"),
+            Self::Advised { failure, advice } => write!(f, "{failure}\n{advice}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
             Self::Redacted { error, .. } => write!(f, "{error}"),
             Self::Core(error) => {
@@ -453,7 +468,8 @@ impl Failure {
         match self {
             Self::Refused(inner)
             | Self::NotRun(inner)
-            | Self::AfterBuild { failure: inner, .. } => inner.remedies(),
+            | Self::AfterBuild { failure: inner, .. }
+            | Self::Advised { failure: inner, .. } => inner.remedies(),
             Self::Sites(error) => remedy(error).into_iter().collect(),
             Self::Remedied { error, remedies } => {
                 remedy(error).iter().chain(remedies).cloned().collect()
@@ -484,6 +500,18 @@ impl Failure {
         match self {
             Self::NotRun(_) => self,
             other => Self::NotRun(Box::new(other)),
+        }
+    }
+
+    /// This failure with the `advice` to use a container after it.
+    ///
+    /// # Arguments
+    ///
+    /// * `advice` - From [`on_refusal`](crate::commands::build::advice::on_refusal)
+    pub fn advised(self, advice: String) -> Self {
+        Self::Advised {
+            failure: Box::new(self),
+            advice,
         }
     }
 
@@ -529,6 +557,7 @@ impl From<crate::commands::build::BuildFailure> for Failure {
         match failure {
             BuildFailure::NotApproved(message) => Self::NotApproved(message),
             BuildFailure::Core(error) => error.into(),
+            BuildFailure::Advised { failure, advice } => Self::from(*failure).advised(advice),
         }
     }
 }
@@ -1122,7 +1151,7 @@ pub fn print_json_failure(result: &Result<(), Failure>, json: bool, console: &mu
 }
 
 /// Print the `--json` document of `failure`, with the notices told before it
-/// failed and its remedies as [`HINT`]s, on the output (stderr still gets
+/// failed, its remedies as [`HINT`]s and a [`Failure::Advised`]'s advice, on the output (stderr still gets
 /// the `Error:` line from `main`). A document that cannot be built (not
 /// expected) prints nothing: the failure itself is reported.
 ///
@@ -1136,6 +1165,9 @@ pub fn show_failure(failure: &Failure, console: &mut Console<'_>) {
     };
     for remedy in failure.remedies() {
         console.note_once(HINT, &remedy);
+    }
+    if let Failure::Advised { advice, .. } = failure {
+        console.note_once(CONTAINER_ADVICE, advice);
     }
     console.show(&document, true);
 }

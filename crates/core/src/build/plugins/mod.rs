@@ -572,6 +572,19 @@ pub trait Builder: Send + Sync {
         Ok(())
     }
 
+    /// Whether a build on Windows packages the plugin in another way than one on
+    /// macOS and Linux, so that a container is the way there to the same build.
+    ///
+    /// Asked on every system: whether this one is Windows is the caller's
+    /// question.
+    ///
+    /// # Default
+    ///
+    /// Returns `false`: the same commands everywhere.
+    fn has_windows_way(&self) -> bool {
+        false
+    }
+
     /// Get all tool dependencies for this builder.
     ///
     /// Returns a list of [`ToolDependency`] entries that describe what CLI
@@ -1849,6 +1862,15 @@ mod tests {
             ]
         );
         assert_eq!(Plain.container_artifacts(&context, "1.2", &["free"]), []);
+    }
+
+    /// Imagify cannot be built on Windows at all, and BackWPup's commands are
+    /// the same everywhere.
+    #[test]
+    fn only_wp_rocket_is_packaged_in_another_way_on_windows() {
+        assert!(WpRocketBuilder.has_windows_way());
+        assert!(!ImagifyBuilder.has_windows_way());
+        assert!(!BackWPupBuilder.has_windows_way());
     }
 
     #[test]

@@ -216,6 +216,21 @@ plugin's lowest one, and when build tools are missing.
 - `apvm wp install <PLUGIN> <GIT_REF>` takes both options and the config the same way
   ([details](references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds)): a build that
   is not possible in a container touches no site.
+- **apvm recommends it itself** (`--json`: notice `container_advice`; `wp install`: also `advice: …` in the run
+  log), once per build at most, for the first of: untrusted code (`Safer: add --container. The scripts then
+  run in a container and …`: in the question, after the refusal without a terminal, before the
+  commands with `--trust-fork`); another PHP (`To build with PHP 7.4, add --container (docker is ready).`);
+  WP Rocket on Windows (`On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and
+  Linux make, add --container …`). Imagify cannot be built on Windows itself: after that error `Add --container
+  (docker is ready).` For untrusted `backwpup` code it adds `They also get the 3 private libraries …`. Without a
+  usable engine: `add --container (docker is installed, but gave no usable answer in time: check that it
+  runs)`, `install Docker, or Podman 4.0 or later, and add --container`, or, for an engine chosen in
+  `container-engine`, `install podman 4.0 or later, or choose no engine (apvm config unset
+  container-engine), and add --container`; if `docker` works with another engine, `… let docker work with
+  Docker (DOCKER_HOST, docker context) …`. The look (1 s at most) asks the engine the settings name,
+  also a remote one. Of `backwpup` the advice can fail when followed: a token that cannot read the
+  private libraries, versions before 4.1.1. Never with `--no-container`, inside a container, or with an unknown
+  `container-engine`. It stops nothing: follow it by running the command again with `--container`.
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
@@ -415,8 +430,9 @@ Composer to pick libraries for (`config.platform.php`); building with an older P
 does not help then. One that names its lowest PHP or an older one (BackWPup) gets no
 warning about a newer PHP. Never for the cache, a release download, a plugin without
 that header, or when neither `composer --version` nor `php --version` tells its PHP within 10 s. The
-zip *may* need the newer PHP: check it on a site with the lowest one, or (first text)
-build with that PHP.
+zip *may* need the newer PHP: check it on a site with the lowest one, or (first two texts)
+build with that PHP, which `--container` does: a line after the warning
+[recommends it](#in-a-container---container).
 
 **Git reference formats are extensive** — see
 [references/git-refs.md](references/git-refs.md) for the full guide
@@ -1125,7 +1141,7 @@ identity (see the probe under `apvm site`). Full reference:
   without zips): `--variants` required for a plugin with several
   (`invalid_input` otherwise; `pro-de,pro-en` → `variant_conflict`),
   checked before any site, as is whether this platform can build it (Imagify on
-  Windows: `build_failed`); a `--zip` of a slug the build installs too is
+  Windows without `--container`: `build_failed`); a `--zip` of a slug the build installs too is
   `variant_conflict` before any site; a `<PLUGIN>` ending in `.zip` hints
   `--zip`. Shown as `Source   backwpup pro-en · PR #123 (built after
   confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
@@ -1430,7 +1446,7 @@ token never breaks a public build's clone.
 |------------|---------------|----------------------|------------------|-------------------|---------------------------------------------------------|
 | `backwpup` | Required, defaults to `9.99.99` | `free`, `pro-de`, `pro-en` | `free, pro-en`   | `free` → `backwpup`; `pro-de`, `pro-en` → `backwpup-pro` (marker: `inc/Pro/License/License.php`) | Private. Supports GitHub Release downloads (`release:`). Free and pro form a family (conflict when both active, shared data). |
 | `wp-rocket`| Optional      | _(none)_             | _(all)_          | `wp-rocket`       | Public. `--ver` rewrites source version into the artifact. The only one that takes `--license <NAME>`. |
-| `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. apvm downloads none of its releases (few have a zip) — build from the tag instead of `release:`. Not built on Windows: use macOS, Linux or WSL. |
+| `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. apvm downloads none of its releases (few have a zip) — build from the tag instead of `release:`. On Windows only with `--container` (or in WSL). |
 
 ---
 

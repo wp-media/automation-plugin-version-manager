@@ -1444,7 +1444,10 @@ PLUGINS group): the zips', then the build's.
   `<T>` as in `2 h`, `90 min`, `3 s`; typed text
   quoted, a `'` inside written `'\''`, as for the zip's file), `advice: This
   system builds with PHP …` (or `advice: <plugin> supports PHP …`) when `apvm build`
-  would warn of the system's PHP (it is on stderr too; `--json`: notice `php_differs`), and a run that fails before its report (a refused plan, a
+  would warn of the system's PHP (it is on stderr too; `--json`: notice `php_differs`),
+  `advice: Safer: add --container …`, `advice: To build with PHP …` or `advice: On Windows …` when it
+  [recommends a container](../SKILL.md#in-a-container---container) (notice `container_advice`; what the
+  question said too), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
   private repository (BackWPup) needs a GitHub token (`GITHUB_TOKEN`,
@@ -1510,7 +1513,7 @@ PLUGINS group): the zips', then the build's.
   config `container` and `container-engine` included, read before the plan. An unreadable
   file does not stop the plan or `--dry-run`, but the build (`invalid_input`), with
   `--no-container` too: `warn  the build will be refused until the config file is repaired, …:
-  <why>` comes before the plan (`--json`: `config_unreadable`; not with `--no-container`), and
+  <why>` comes before the plan (`--json`: `config_unreadable`), and
   without either option the `Source` line ends with `; not known whether in a container)`, the
   log's `build:` line with ` container unknown`. Else the
   `Source` line ends with `; in a container)`, or `; in a container unless it is a

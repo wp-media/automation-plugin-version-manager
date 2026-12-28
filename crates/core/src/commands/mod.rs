@@ -1,5 +1,6 @@
 //! Command implementations.
 
+pub(crate) mod advisor;
 mod build;
 mod build_target;
 mod cache;
@@ -13,6 +14,7 @@ mod local_build;
 pub(crate) mod trust;
 mod turn;
 
+pub use advisor::Advisor;
 pub(crate) use build::Produced;
 pub use build::{
     BuildCommand, BuildMetadata, BuildOutput, BuildRequest, SAFE_VERSION_CHARS, SourceArtifact,

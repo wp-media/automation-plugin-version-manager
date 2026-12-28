@@ -9,14 +9,18 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use apvm_config::{ConfigFile, ConfigKey};
-use apvm_core::Config;
 use apvm_core::build::plugins::{BackWPupBuilder, ImagifyBuilder};
+use apvm_core::container::{Kind, Presence};
+use apvm_core::projects::Project;
+use apvm_core::{Advisor, Config};
 
 use super::super::{BuildContainerArgs, OriginArgs};
 use super::*;
+use crate::commands::build::container::Recommend;
 use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::Recorder;
 use crate::commands::json::finish;
+use crate::commands::remote::tests::block_on;
 
 /// The commit of the builds here.
 const SHA: &str = "3fb4102e5967d1a088916fc8f70e8034765b8455";
@@ -539,16 +543,25 @@ fn untrusted(dir: &Path) -> (BuildArgs, Apvm) {
 /// without `--verbose` and its question answered `answer`: what it printed
 /// and what was asked.
 async fn run_untrusted(answer: Option<bool>, verbose: bool) -> (Recorder, Vec<String>) {
-    run_untrusted_with(answer, verbose, &ContainerSettings::default(), || false).await
+    let silent = |_: &Project, _| Advisor::warn_only();
+    run_untrusted_with(
+        answer,
+        verbose,
+        &ContainerSettings::default(),
+        || false,
+        silent,
+    )
+    .await
 }
 
 /// [`run_untrusted`] with these `containers` settings, `is_inside` telling
-/// whether apvm runs in a container.
+/// whether apvm runs in a container and `recommend` what it advises.
 async fn run_untrusted_with(
     answer: Option<bool>,
     verbose: bool,
     containers: &ContainerSettings,
     is_inside: fn() -> bool,
+    recommend: Recommend,
 ) -> (Recorder, Vec<String>) {
     let dir = TempDir::new().expect("temp dir");
     let (args, apvm) = untrusted(dir.path());
@@ -572,6 +585,7 @@ async fn run_untrusted_with(
         licenses: &licenses,
         containers,
         is_inside,
+        recommend,
     };
     let answered = reply(&args, &apvm, setup, verbose, false, &mut ask, &mut console).await;
     finish(answered, &mut console).expect_err("nothing is built");
@@ -602,6 +616,146 @@ async fn code_that_is_not_approved_is_an_error_with_its_reference() {
     }
 }
 
+/// Recommends a container of a Docker that is ready.
+fn ready(_: &Project, _: Option<Kind>) -> Advisor {
+    Advisor::knowing(Presence::Usable(Kind::Docker))
+}
+
+/// The advice to code of others in the document, whoever could be asked, and
+/// once although an approved build runs twice.
+#[tokio::test]
+async fn code_of_others_is_advised_to_use_a_container_and_the_error_stays_as_it_was() {
+    let none = ContainerSettings::default();
+    let advice = json!({"kind": "container_advice", "message": SAFER});
+    for verbose in [false, true] {
+        for answer in [None, Some(false), Some(true)] {
+            let (ran, questions) =
+                run_untrusted_with(answer, verbose, &none, || false, ready).await;
+            let (plain, unadvised) = run_untrusted(answer, verbose).await;
+            let (document, before) = (ran.document(), plain.document());
+            let case = format!("{answer:?} {verbose}: {document}");
+            assert_eq!(document["error"]["code"], before["error"]["code"], "{case}");
+            let message = document["error"]["message"].as_str().expect("text");
+            assert!(!message.contains("--container"), "{case}");
+            assert_eq!(
+                ran.notice_kinds(),
+                ["variants_ignored", "reference", "container_advice"]
+            );
+            assert_eq!(document["notices"][2], advice, "{case}");
+            // Asked as without it, but for the advice, whose sentences have a
+            // line each
+            assert_eq!((questions.len(), unadvised.len()), (1, 1));
+            let lines = format!(
+                "trust this code.\n   {}\n   Commit: ",
+                SAFER.replace(". ", ".\n   ")
+            );
+            assert!(questions[0].contains(&lines), "{case}");
+            assert_eq!(
+                unadvised[0].lines().count() + 3,
+                questions[0].lines().count()
+            );
+        }
+    }
+}
+
+/// What [`ready`] advises about code of others.
+const SAFER: &str = "Safer: add --container. The scripts then run in a container and cannot read \
+    your files, keys or token. They still reach the internet and your network, and the zip still \
+    holds this code.";
+
+/// A builder that refuses this platform, as Imagify does Windows, where alone
+/// the program itself can give this sample of `container_advice`.
+struct Elsewhere;
+
+impl Builder for Elsewhere {
+    fn ensure_platform_supported(&self) -> apvm_core::Result<()> {
+        Err(Error::PlatformUnsupported {
+            project: "elsewhere".into(),
+            platform: "here".into(),
+            reason: "Build it in a container.".into(),
+        })
+    }
+    fn setup_commands(&self) -> Vec<apvm_core::BuildStep> {
+        Vec::new()
+    }
+    fn build_commands(
+        &self,
+        _: &apvm_core::BuildContext,
+        _: &str,
+        _: &[&str],
+    ) -> Vec<apvm_core::BuildStep> {
+        Vec::new()
+    }
+    fn artifacts(
+        &self,
+        _: &apvm_core::BuildContext,
+        _: &str,
+        _: &[&str],
+    ) -> apvm_core::Result<Vec<apvm_core::build::plugins::BuildArtifact>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_platform_that_cannot_build_the_plugin_is_told_how_to_get_a_container() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = Config::new(dir.path().join("cache"));
+    let mut apvm = block_on(async { Apvm::new(config) }).expect("apvm");
+    apvm.register_project(Project {
+        name: "elsewhere".into(),
+        repo_url: "https://example.test/o/elsewhere.git".into(),
+        owner: "o".into(),
+        repo: "elsewhere".into(),
+        default_branch: "develop".into(),
+        is_private: false,
+        has_releases: false,
+        builder: Box::new(Elsewhere),
+    });
+    let licenses = dir.path().join("no-licenses.json");
+    let refusal = "Building 'elsewhere' is not supported on here.\nBuild it in a container.";
+    for (no_container, recommend, advice) in [
+        (
+            false,
+            ready as Recommend,
+            Some("Add --container (docker is ready)."),
+        ),
+        (
+            false,
+            |_, _| Advisor::knowing(Presence::Absent { wanted: None }),
+            Some("Install Docker, or Podman 4.0 or later, and add --container."),
+        ),
+        (true, ready, None),
+    ] {
+        let mut args = args();
+        args.source.plugin = "elsewhere".into();
+        args.output = dir.path().join("out");
+        args.container.no_container = no_container;
+        let setup = BuildSetup {
+            licenses: &licenses,
+            containers: &ContainerSettings::default(),
+            is_inside: || false,
+            recommend,
+        };
+        let mut recorder = Recorder::new();
+        let failure = recorder.run(None, |console| {
+            let mut ask = |_: &str| -> std::io::Result<Option<bool>> { panic!("asked") };
+            let answered = reply(&args, &apvm, setup, false, false, &mut ask, console);
+            finish(block_on(answered), console).expect_err("refused")
+        });
+        let expected = advice.map_or(refusal.to_string(), |it| format!("{refusal}\n{it}"));
+        assert_eq!(failure.to_string(), expected, "after the error on stderr");
+        let told = recorder
+            .notices
+            .iter()
+            .map(|it| (it.kind, it.message.as_str()));
+        let expected = advice.map(|advice| ("container_advice", advice));
+        assert_eq!(told.collect::<Vec<_>>(), Vec::from_iter(expected));
+        let document = recorder.document();
+        assert_eq!(document["error"]["code"], "build_failed");
+        assert_eq!(document["error"]["message"], refusal);
+    }
+}
+
 /// The `container_not_nested` sample of `apvm build`: a run of the program
 /// cannot give one, as no test starts it in a container.
 #[tokio::test]
@@ -612,14 +766,14 @@ async fn a_build_beside_apvm_in_a_container_is_told_once_in_the_document() {
     let note = json!({"kind": "container_not_nested",
                       "message": "apvm runs in a container itself, so it builds here"});
     for verbose in [false, true] {
-        let (ran, _) = run_untrusted_with(Some(true), verbose, &containers, || true).await;
+        let (ran, _) = run_untrusted_with(Some(true), verbose, &containers, || true, ready).await;
         let document = ran.document();
         let notices = document["notices"].as_array().expect("notices");
         let told = notices.iter().filter(|notice| **notice == note).count();
         assert_eq!(told, 1, "{document}");
     }
-    let (ran, _) =
-        run_untrusted_with(Some(true), false, &ContainerSettings::default(), || true).await;
+    let none = ContainerSettings::default();
+    let (ran, _) = run_untrusted_with(Some(true), false, &none, || true, ready).await;
     assert_eq!(ran.notice_kinds(), ["variants_ignored", "reference"]);
 }
 
@@ -667,6 +821,7 @@ async fn the_text_output_has_the_reference_once() {
             licenses: &licenses,
             containers: &ContainerSettings::default(),
             is_inside: || false,
+            recommend: |_, _| Advisor::warn_only(),
         };
         let ran = args.run(&apvm, setup, &view, &mut yes).await;
         assert!(matches!(ran, Err(BuildFailure::Core(_))), "refused");

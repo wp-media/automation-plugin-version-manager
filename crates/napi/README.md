@@ -227,7 +227,7 @@ The CLI's settings (`apvm config set container …`) are not read.
 
 - **Code of others:** an untrusted fork PR, `repoPath` or `fromRepo`.
 - **This system's PHP is not the plugin's lowest** ([why it matters](#the-systems-php)): the container has the lowest PHP the plugin supports, read from `Requires PHP` in its main file at the built commit.
-- **Windows:** `imagify` can only be built this way there. The other plugins are packaged there in a way of their own; in a container as on macOS and Linux.
+- **Windows:** `imagify` can only be built this way there. `wp-rocket` is packaged there in another way; in a container as on macOS and Linux.
 
 **What it protects, and what not.** The scripts cannot read this machine's files, environment and keys, nor apvm's token, licenses and cache: nothing is mounted, and only the sources of the built commit go in. But they **reach the internet, your network and services on this machine**, can send the sources away, on a cloud server probably also reach its metadata service, and see the proxy addresses of the engine's settings, a password in them included. The zip holds what they made: it is only as trustworthy as its code, on every site that gets it. So code of others is refused as on the system until `approvedForkCommit` or `trustFork` approves it. If the engine's own settings give every container something of this machine (Podman's `volumes`, `mounts`, `devices`), such code is not built at all (`hostMounts`).
 

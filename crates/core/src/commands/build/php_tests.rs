@@ -1,10 +1,12 @@
-//! When a build tells that the system's PHP is not the plugin's lowest one
-//! ([`BuildRequest::check_php`]): once, right before its commands, and never
-//! when nothing is built or nobody asked. `composer` is a stand-in.
+//! When a build tells what is to know about this system, such as a PHP that is
+//! not the plugin's lowest one ([`BuildRequest::advisor`]): once, right before its commands, and never
+//! when nothing is built or nobody asked. `composer` and the engine are stand-ins.
 
 use std::sync::Mutex;
 
 use apvm_config::Config;
+use apvm_container::test_support::FakeEngine;
+use apvm_container::{Kind, Presence};
 use tempfile::TempDir;
 
 use super::delivery_tests::{Fixture, RELEASE, SourceBuilder};
@@ -12,9 +14,11 @@ use super::{BuildCommand, BuildOutput, BuildRequest, WarmRequest};
 use crate::build::progress::{BuildEvent, BuildPhase, ClosureReporter, SystemBuild};
 use crate::build::stand_ins::{StandIns, in_child};
 use crate::build::{ArtifactOrigin, PhpDiffers, PhpVersion};
+use crate::commands::Advisor;
 use crate::error::Result;
 use crate::git::testutil::{commit_change, git_stdout};
 use crate::process::test_support;
+use crate::projects::ProjectRegistry;
 
 /// The plugin's main file, with `header` among its headers.
 fn main_file(header: &str) -> String {
@@ -63,7 +67,7 @@ fn run(
 
 /// A build of `git_ref` that checks the PHP, delivering to `out`.
 fn build(git_ref: &str, out: &TempDir) -> BuildRequest {
-    BuildRequest::new("test", git_ref, out.path()).check_php(true)
+    BuildRequest::new("test", git_ref, out.path()).advise(Some(Advisor::warn_only()))
 }
 
 /// What the events tell about the system, checking that it comes right before
@@ -93,6 +97,7 @@ fn instead_of_7_4(used: (u32, u32)) -> [SystemBuild; 1] {
     let php = |(major, minor)| PhpVersion { major, minor };
     [SystemBuild {
         php: PhpDiffers::between(php(used), php((7, 4)), None),
+        ..SystemBuild::default()
     }]
 }
 
@@ -163,6 +168,7 @@ fn a_newer_php_is_told_only_if_composer_picks_for_a_newer_one() {
             let php = |(major, minor)| PhpVersion { major, minor };
             let expected = expected.map(|(used, pinned)| SystemBuild {
                 php: PhpDiffers::between(php(used), php((7, 4)), pinned.map(php)),
+                ..SystemBuild::default()
             });
             assert_eq!(told(&events), Vec::from_iter(expected), "{used} {pin}");
             // No process is started in the checkout for it.
@@ -176,7 +182,7 @@ fn a_warm_that_builds_tells_it_too() {
     let name = "a_warm_that_builds_tells_it_too";
     in_child(module_path!(), name, |tools| {
         tools.composer_with_php("5.6.40");
-        let warm = WarmRequest::new("test", "branch:main").check_php(true);
+        let warm = WarmRequest::new("test", "branch:main").advise(Some(Advisor::warn_only()));
         let (output, events) = run(&fixture(FROM_7_4), warm.into_build_request(), true);
         assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert_eq!(told(&events), instead_of_7_4((5, 6)));
@@ -224,5 +230,71 @@ fn nothing_is_told_of_the_lowest_php_or_an_unknown_one_and_the_build_goes_on() {
         assert_eq!(origin_of(output), ArtifactOrigin::Built);
         assert!(told(&events).is_empty(), "a broken composer");
         assert_eq!(tools.runs("composer").len(), 1, "asked");
+    });
+}
+
+/// An advisor for a plugin with a container build, which looks for Docker.
+fn looking() -> Advisor {
+    let known = ProjectRegistry::with_known_projects();
+    Advisor::recommend(known.get("wp-rocket").unwrap(), Some(Kind::Docker))
+}
+
+#[test]
+fn an_engine_is_asked_once_and_only_when_there_is_a_reason_and_something_to_build() {
+    let name = "an_engine_is_asked_once_and_only_when_there_is_a_reason_and_something_to_build";
+    in_child(module_path!(), name, |tools| {
+        let docker = FakeEngine::install(tools.dir(), "docker");
+        let out = TempDir::new().unwrap();
+        let build = |git_ref: &str| build(git_ref, &out).advise(Some(looking()));
+
+        // The lowest PHP, one it is pinned for, and a pinned higher one, which
+        // holds in a container too
+        for (used, pin) in [
+            ("7.4.3", None),
+            ("8.3.1", Some("7.4")),
+            ("8.3.1", Some("8.1")),
+        ] {
+            tools.composer_with_php(used);
+            let fixture = fixture(FROM_7_4);
+            if let Some(pin) = pin {
+                let origin = fixture.origin.path();
+                let json = format!(r#"{{"config":{{"platform":{{"php":"{pin}"}}}}}}"#);
+                std::fs::write(origin.join("composer.json"), json).unwrap();
+                git_stdout(origin, &["add", "composer.json"]);
+                commit_change(origin, &main_file(FROM_7_4), "2025-03-01T10:00:00");
+            }
+            let (output, events) = run(&fixture, build("branch:main"), false);
+            assert_eq!(origin_of(output), ArtifactOrigin::Built);
+            let presence = told(&events).iter().find_map(|system| system.presence);
+            assert_eq!(presence, None, "{used} {pin:?}");
+            assert!(docker.calls().is_empty(), "{used} {pin:?}: asked");
+        }
+
+        tools.composer_with_php("8.3.38");
+        let fixture = fixture(FROM_7_4);
+        fixture.cache_release();
+        let release = build("release:v1.0.0");
+        let (output, events) = run(&fixture, release, false);
+        assert_eq!(origin_of(output), ArtifactOrigin::Cache);
+        assert!(told(&events).is_empty() && docker.calls().is_empty());
+
+        // Two attempts of one command share its advisor
+        let request = build("branch:main").no_cache(true);
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let (output, events) = run(&fixture, request.clone(), false);
+            assert_eq!(origin_of(output), ArtifactOrigin::Built);
+            let mut expected = instead_of_7_4((8, 3));
+            expected[0].presence = Some(Presence::Usable(Kind::Docker));
+            assert_eq!(told(&events), expected);
+            asked.push(docker.calls().len());
+        }
+        assert!(asked[0] > 0 && asked[0] == asked[1], "{asked:?}");
+
+        // Now it is in the cache
+        let (output, events) = run(&fixture, build("branch:main"), false);
+        assert_eq!(origin_of(output), ArtifactOrigin::Cache);
+        assert!(told(&events).is_empty());
+        assert_eq!(docker.calls().len(), asked[0], "asked for a cache hit");
     });
 }
