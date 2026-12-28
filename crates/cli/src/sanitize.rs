@@ -10,6 +10,7 @@ use apvm_core::git::{KNOWN_TOKEN_PREFIXES, is_valid_token_format};
 use apvm_core::github::token_problem;
 
 use crate::commands::engine_named;
+use crate::usual_path;
 
 /// Result of sanitizing a config value.
 #[derive(Debug)]
@@ -163,11 +164,11 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 /// Resolve a path to an absolute path.
 ///
-/// Uses `std::fs::canonicalize` if the path exists (resolves symlinks, `.`, `..`).
+/// Uses [`usual_path::canonicalize`] if the path exists (resolves symlinks, `.`, `..`).
 /// Falls back to manual resolution against `$PWD` if the path doesn't exist yet.
 fn resolve_path(path: &Path) -> PathBuf {
     // If the path already exists, canonicalize resolves everything
-    if let Ok(canonical) = std::fs::canonicalize(path) {
+    if let Ok(canonical) = usual_path::canonicalize(path) {
         return canonical;
     }
 
@@ -317,6 +318,17 @@ mod tests {
         } else {
             panic!("Expected Ok, got: {result:?}");
         }
+    }
+
+    #[test]
+    fn path_has_the_same_form_whether_it_exists_or_not() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let base = usual_path::canonicalize(dir.path()).expect("its real path");
+        let cache = base.join("cache");
+        let typed = cache.to_str().expect("a path in UTF-8");
+        assert!(matches!(sanitize_path(typed), SanitizeResult::Ok(v) if v == typed));
+        std::fs::create_dir(&cache).expect("cache");
+        assert!(matches!(sanitize_path(typed), SanitizeResult::Ok(v) if v == typed));
     }
 
     #[test]
