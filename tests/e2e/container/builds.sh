@@ -44,16 +44,28 @@ apvm() {
 		"$APVM" "$@"
 }
 
+# is_network — whether the last build failed as a server or the network did, by its words.
+is_network() {
+	grep -qiE 'could not resolve host|temporary failure in name resolution|connection (reset|timed out)|operation timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|curl(:| error) \(?(6|7|18|28|35|52|56|92)[^0-9]|HTTP/[0-9.]+"? (429|50[0-4])|returned error: (429|50[0-4])|npm (error|ERR!) (code E)?(429|50[0-4])|rate limit|toomanyrequests|temporary error \(try again later\)|early EOF|unexpected disconnect' \
+		"$WORK/build.json"
+}
+
 # build PLUGIN REF OPTIONS… — builds, and prints the path of the zip. What apvm says goes
-# to stderr, its JSON to $WORK/build.json.
+# to stderr, its JSON to $WORK/build.json. Once more, and with a warning in the run, if a
+# download failed: a build needs some hundred from GitHub, npm and Packagist.
 build() {
-	local out="$WORK/out" started=$SECONDS
-	rm -rf "$out"
-	apvm build "$1" "$2" "$out" --json "${@:3}" >"$WORK/build.json" || {
+	local out="$WORK/out" started=$SECONDS try
+	for try in 1 2; do
+		rm -rf "$out"
+		apvm build "$1" "$2" "$out" --json "${@:3}" >"$WORK/build.json" && break
 		cat "$WORK/build.json" >&2
-		tell_disk >&2
-		fail "Build failed" "$*"
-	}
+		tell_disk >&2 || true
+		if [ "$try" = 2 ] || ! is_network; then
+			fail "Build failed" "$*"
+		fi
+		echo "::warning title=Built again::a download failed: $*" >&2
+		sleep 30
+	done
 	echo "$*: $((SECONDS - started)) s" >&2
 	# jq on Windows ends lines as Windows does
 	jq -er '.artifacts[0].path' "$WORK/build.json" | tr -d '\r'
@@ -158,10 +170,23 @@ image_composer() {
 	export PATH="$WORK/bin:$PATH"
 }
 
+# both_ways PHP CLONE — builds a clone of WP Rocket in a container and here, and writes
+# what differs to $WORK/diff: nothing, if all is well.
+both_ways() {
+	local zip
+	zip=$(build wp-rocket HEAD --repo "$2" --container)
+	in_container
+	[ "$(jq -r .container.php "$WORK/build.json")" = "$1" ] || fail "Another PHP" "not $1"
+	unpack "$zip" "$WORK/in-container"
+	zip=$(build wp-rocket HEAD --repo "$2" --no-container)
+	unpack "$zip" "$WORK/on-system"
+	diff -r "$WORK/on-system" "$WORK/in-container" >"$WORK/diff" || true
+}
+
 # compare — see the usage. WP Rocket has no lock file: a library that is released between
-# the two builds makes a difference that is nobody's fault.
+# the two builds makes a difference that is nobody's fault, and that is gone the next time.
 compare() {
-	local php zip clone="$WORK/clone-rocket"
+	local php try clone="$WORK/clone-rocket"
 	php=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
 	image_composer
 	cloned wp-rocket "$WP_ROCKET" "$clone"
@@ -169,16 +194,14 @@ compare() {
 	cp "$WORK/main.php" "$clone/wp-rocket.php"
 	grep -F "Requires PHP: $php" "$clone/wp-rocket.php"
 	commit "$clone" "test: need PHP $php"
-	zip=$(build wp-rocket HEAD --repo "$clone" --container)
-	in_container
-	[ "$(jq -r .container.php "$WORK/build.json")" = "$php" ] || fail "Another PHP" "not $php"
-	unpack "$zip" "$WORK/in-container"
-	zip=$(build wp-rocket HEAD --repo "$clone" --no-container)
-	unpack "$zip" "$WORK/on-system"
-	diff -r "$WORK/on-system" "$WORK/in-container" >"$WORK/diff" || {
+	for try in 1 2; do
+		both_ways "$php" "$clone"
+		[ -s "$WORK/diff" ] || break
 		head -c 20000 "$WORK/diff"
-		fail "Two results" "WP Rocket in a container is not what this machine builds"
-	}
+		[ "$try" = 1 ] ||
+			fail "Two results" "WP Rocket in a container is not what this machine builds"
+		echo "::warning title=Compared again::two results: a library released just now?"
+	done
 	echo "PHP $php: the same $(find "$WORK/on-system" -type f | wc -l) files"
 }
 
@@ -285,9 +308,10 @@ disk() {
 	before=$(kept)
 	for n in $(seq "$1"); do
 		start=$(($(stat -f -c '%a * %S' "$WORK")))
-		watch_disk "$WORK/least" &
+		watch_disk "$WORK/least" 2>/dev/null &
 		watcher=$!
-		build imagify HEAD --repo "$WORK/clone-imagify" --container >/dev/null || {
+		# In a shell of its own, as it ends that when it fails
+		(build imagify HEAD --repo "$WORK/clone-imagify" --container >/dev/null) || {
 			kill "$watcher"
 			fail "Build $n of $1 failed" "see above; least free: $(mb "$(cat "$WORK/least")")"
 		}

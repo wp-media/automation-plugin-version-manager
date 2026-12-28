@@ -92,7 +92,8 @@ measure_one() {
 	sync
 	free=$(free_bytes)
 	echo "$free" >"$least"
-	watch_peak "$least" &
+	# What it says when it is stopped in the middle of something is of no interest
+	watch_peak "$least" 2>/dev/null &
 	watcher=$!
 	said=$(APVM_E2E_PHP=$1 cargo test --locked -p apvm-container --test image_e2e -- \
 		--ignored --exact one_maker --nocapture 2>&1) || {

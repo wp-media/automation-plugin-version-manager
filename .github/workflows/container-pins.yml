@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Compiles faster; only the line numbers in a backtrace are lost
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -61,13 +65,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build -p apvm --locked
+      - name: Build apvm and the core's tests
+        run: |
+          cargo build -p apvm --locked
+          cargo test -p apvm-core --lib --locked --no-run
       - name: Prepare the engine
         run: tests/e2e/container/ci.sh prepare 7.4
       - name: Build WP Rocket and Imagify
         run: tests/e2e/container/builds.sh plugins
       - name: Builds in a row
         run: tests/e2e/container/builds.sh disk 12
+      # What the plugins' repositories have now, and a package that does not exist.
+      - name: Build what upstream has today
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/ci.sh core real_tests
       - name: Clean up
         run: tests/e2e/container/builds.sh clean
       - name: Engine logs
@@ -115,67 +126,46 @@ jobs:
         if: failure()
         run: tests/e2e/container/macos.sh logs
 
-  # A try: whether GitHub's Windows runs a Linux machine (WSL2) for Podman.
+  # A try: whether GitHub's Windows runs a Linux machine (WSL2), for Podman or for Docker.
   windows:
-    name: Windows (WSL2, Podman)
+    name: Windows (${{ matrix.engine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [podman, docker]
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      APVM_E2E_CONTAINER: podman
-      PODMAN: 5.8.11
-      PODMAN_SHA256: a88a71df9a02fd1502cac4a251e08a248f8e7a8797b0a0e309e790589aa83422
-      PODMAN_MACHINE: quay.io/podman/machine-os@sha256:2a3824f94f588b6724c3ef5320aca7dcac41876cfee80fc16c9c9621868fcf02
+      APVM_E2E_CONTAINER: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: What this machine is
-        run: |
-          systeminfo | head -40
-          wsl --version || true
-          wsl --status || true
-          wsl --list --verbose || true
-        env:
-          WSL_UTF8: 1
       - run: cargo build -p apvm --locked
-      - name: Install Podman
-        run: |
-          folder=$(cygpath -u "$RUNNER_TEMP")/podman
-          mkdir -p "$folder"
-          curl -fsSL --retry 3 --max-time 600 -o "$folder/podman.zip" "https://github.com/containers/podman/releases/download/v$PODMAN/podman-remote-release-windows_amd64.zip"
-          echo "$PODMAN_SHA256  $folder/podman.zip" | sha256sum -c -
-          unzip -q "$folder/podman.zip" -d "$folder"
-          program=$(find "$folder" -name podman.exe | head -1)
-          ls -la "$(dirname "$program")"
-          cygpath -w "$(dirname "$program")" >>"$GITHUB_PATH"
-      - name: Start its machine
+      - name: Start the engine
+        id: start
         timeout-minutes: 15
-        run: |
-          podman machine init --image "docker://$PODMAN_MACHINE" --log-level debug
-          podman machine start --log-level debug
-          podman info
+        run: tests/e2e/container/windows.sh start
       - name: Build WP Rocket and Imagify
-        timeout-minutes: 20
+        id: plugins
+        timeout-minutes: 25
         run: tests/e2e/container/builds.sh plugins
       - name: Build a hostile repository
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
         timeout-minutes: 5
         run: tests/e2e/container/builds.sh hostile
-      - name: Logs
+      - name: Kill apvm in the middle of a build
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        timeout-minutes: 5
+        run: tests/e2e/container/builds.sh killed
+      - name: Engine logs
         if: failure()
-        run: |
-          podman machine list || true
-          podman machine inspect || true
-          podman ps -a || true
-          wsl --list --verbose || true
-          wsl dmesg | tail -50 || true
-          df -h || true
-        env:
-          WSL_UTF8: 1
+        timeout-minutes: 5
+        run: tests/e2e/container/windows.sh logs
 
   # The only job that may write anything, and only issues. It runs nothing of the others.
   tell:

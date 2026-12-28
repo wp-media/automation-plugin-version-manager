@@ -39,8 +39,10 @@ within() {
 
 # fetch URL SHA256 FILE — downloads FILE and checks it.
 fetch() {
-	curl -fsSL --retry 3 --max-time 600 -o "$3" "$1"
-	echo "$2  $3" | shasum -a 256 -c -
+	local check="sha256sum"
+	command -v "$check" >/dev/null || check="shasum -a 256" # an older macOS
+	curl -fsSL --retry 5 --retry-all-errors --max-time 600 -o "$3" "$1"
+	echo "$2  $3" | $check -c -
 }
 
 # is_linux — whether the engine runs on this machine; on macOS it has one of its own.

@@ -732,6 +732,7 @@ async fn a_docker_that_is_started_anew_leaves_nothing_for_good() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     let Ok(restart) = std::env::var("APVM_E2E_RESTART") else {
+        println!("not tested: no APVM_E2E_RESTART");
         return;
     };
     let mut container = start(&engine).await;

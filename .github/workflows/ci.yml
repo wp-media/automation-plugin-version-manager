@@ -538,6 +538,8 @@ jobs:
       contents: read
     env:
       APVM_E2E_CONTAINER: ${{ matrix.engine }}
+      # Compiles faster; only the line numbers in a backtrace are lost
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v6
         with:
@@ -558,11 +560,12 @@ jobs:
         id: plugins
         run: tests/e2e/container/builds.sh plugins
       # The rest runs even if one of them fails: they need only the image.
-      # The newest commits of both plugins, a package that does not exist, and
-      # Composer with stand-ins for BackWPup's private libraries.
-      - name: Core E2E
+      # Composer with stand-ins for BackWPup's private libraries. The core's builds of
+      # what upstream has today are in container-pins.yml: they would stop a push here
+      # for a change there.
+      - name: Private libraries
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        run: tests/e2e/container/ci.sh core
+        run: tests/e2e/container/ci.sh core composer_finds_them
       # Every file of the zip is what a build on this runner has.
       - name: Compare with a build on the system
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
@@ -575,7 +578,7 @@ jobs:
         run: tests/e2e/container/builds.sh killed
       - name: Builds in a row
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        run: tests/e2e/container/builds.sh disk 3
+        run: tests/e2e/container/builds.sh disk 2
       # Last: it removes the images.
       - name: Clean up
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}

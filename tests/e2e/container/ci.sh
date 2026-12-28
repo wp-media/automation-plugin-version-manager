@@ -11,8 +11,9 @@
 #                 mirror of Docker Hub on this machine that has the images already: Alpine
 #                 and these versions of PHP, such as 7.4.
 #   test NAME     Run crates/container/tests/NAME.rs.
-#   core          Run apvm-core's tests with a real engine: real_tests.rs and
-#                 tests/private_libraries.rs of crates/core/src/build/container.
+#   core NAME     Run apvm-core's tests with a real engine that have NAME in theirs, of
+#                 crates/core/src/build/container: real_tests (they build what upstream
+#                 has now) or composer_finds_them (stand-ins for private libraries).
 #   check         Fail if a test of that folder is not run by the workflow.
 #   logs          Print what helps after a failure.
 #
@@ -208,12 +209,6 @@ run_test() {
 	run_tests -p apvm-container --test "$1"
 }
 
-# run_core — see `core` in the usage.
-run_core() {
-	run_tests -p apvm-core --lib -- container::real_tests:: \
-		composer_finds_them_in_a_real_container
-}
-
 # check — see the usage.
 check() {
 	local file name
@@ -257,7 +252,7 @@ test)
 	;;
 core)
 	only_throwaway
-	run_core
+	run_tests -p apvm-core --lib -- "${2:?is a part of the names of tests}"
 	;;
 logs)
 	only_throwaway
