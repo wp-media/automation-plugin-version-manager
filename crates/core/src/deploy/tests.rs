@@ -769,6 +769,57 @@ fn the_log_line_names_a_license_only_when_set() {
 }
 
 #[test]
+fn a_build_uses_the_container_asked_for_unless_it_is_a_release() {
+    use ContainerUse::{No, UnlessRelease, Yes};
+    let registry = ProjectRegistry::with_known_projects();
+    let clone = || Some(LocalSource::new("/r"));
+    let other = || Some(GitHubRepo::parse("o/r").unwrap());
+    for (project, git_ref, local, repo, expected) in [
+        ("backwpup", "pr:7", None, None, Yes),
+        ("backwpup", "tag:v5.6.8", None, None, Yes),
+        ("backwpup", "release:v5.6.8", None, None, No),
+        ("backwpup", " Release:latest", None, None, No),
+        ("backwpup", "5.6.8", None, None, UnlessRelease),
+        ("backwpup", " v5.6.8 ", None, None, UnlessRelease),
+        // A clone and another repository have none
+        ("backwpup", "5.6.8", clone(), None, Yes),
+        ("backwpup", "5.6.8", None, other(), Yes),
+        // apvm downloads none of theirs
+        ("wp-rocket", "3.24.5", None, None, Yes),
+        ("imagify", "2.2.7", None, None, Yes),
+        ("imagify", "release:v2.2.7", None, None, No),
+        ("of-somebody", "1.2.3", None, None, UnlessRelease),
+    ] {
+        let system = BuildPackageRequest::new(project, git_ref)
+            .local(local)
+            .from_repo(repo);
+        assert_eq!(system.container_use(&registry), No, "{project} {git_ref}");
+        let request = system.clone().container(Some(ContainerRequest::new()));
+        let found = request.container_use(&registry);
+        assert_eq!(found, expected, "{project} {git_ref}");
+        let logged = match expected {
+            No => "",
+            Yes => " container yes",
+            UnlessRelease => " container unless-release",
+        };
+        assert_eq!(
+            request.log_line(),
+            format!("{}{logged}", system.log_line()),
+            "{project} {git_ref}"
+        );
+    }
+    // After every other suffix
+    let full = BuildPackageRequest::new("wp-rocket", "pr:7")
+        .license(Some(reseller()))
+        .container(Some(ContainerRequest::new()));
+    let line = full.log_line();
+    assert!(
+        line.ends_with(" license 'reseller' container yes"),
+        "{line}"
+    );
+}
+
+#[test]
 fn the_log_line_names_another_repository_only_when_set() {
     let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
     let request = |repo: Option<&str>| {

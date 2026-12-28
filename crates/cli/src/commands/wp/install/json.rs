@@ -6,7 +6,8 @@
 
 use std::path::Path;
 
-use apvm_core::{BuildOutput, BuildPackageRequest};
+use apvm_core::projects::ProjectRegistry;
+use apvm_core::{BuildOutput, BuildPackageRequest, ContainerUse};
 use apvm_sites::ops::model::{OperationRequest, PackageSource};
 use apvm_sites::{Error, PluginPackage, VariantDetection};
 use serde::Serialize;
@@ -221,6 +222,8 @@ pub struct Source {
     /// The name of the license to put into the zip; `null` without
     /// `--license`.
     license: Option<String>,
+    /// Whether it is built in a container.
+    container: InContainer,
 }
 
 impl From<&BuildPackageRequest> for Source {
@@ -235,6 +238,7 @@ impl From<&BuildPackageRequest> for Source {
             local: local_origin(request).as_ref().map(Local::from),
             from_repo: request.from_repo.as_ref().map(|repo| repo.full_name()),
             license: (request.license.as_ref()).map(|license| license.name().to_string()),
+            container: InContainer::of(request),
         }
     }
 }
@@ -273,6 +277,43 @@ impl CacheUse {
             Self::WhenPossible => "cache used when possible",
             Self::Bypassed => "cache bypassed",
             Self::Never => "not cached",
+        }
+    }
+}
+
+/// Whether a build runs in a container, as far as that is known before its
+/// reference is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InContainer {
+    /// It does.
+    Yes,
+    /// It does, unless the version given is a release, which is downloaded.
+    UnlessRelease,
+    /// It runs on this system, or a release is downloaded.
+    No,
+}
+
+impl InContainer {
+    /// Where `request` is built, by what apvm knows of its plugins.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The build
+    pub fn of(request: &BuildPackageRequest) -> Self {
+        match request.container_use(&ProjectRegistry::with_known_projects()) {
+            ContainerUse::Yes => Self::Yes,
+            ContainerUse::UnlessRelease => Self::UnlessRelease,
+            ContainerUse::No => Self::No,
+        }
+    }
+
+    /// How the text output's `Source` line ends for it.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Yes => "; in a container",
+            Self::UnlessRelease => "; in a container unless it is a release",
+            Self::No => "",
         }
     }
 }

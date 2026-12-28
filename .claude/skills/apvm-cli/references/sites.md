@@ -1374,7 +1374,8 @@ apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --
                 [--allow-file-mods] RUN
 SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
-                         [--license <NAME> | --no-license] [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
+                         [--license <NAME> | --no-license] [--container | --no-container]
+                         [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
                         [--zip <FILE>]…
 ```
 
@@ -1396,8 +1397,8 @@ PLUGINS group): the zips', then the build's.
   (`…` marks a cut), then escaped; one with `+apvm-` in it, in upper or
   lower case: `--ver '<v>' is reserved: '+apvm-' marks what apvm itself
   keeps in its cache`). These are checked before
-  any site is reached (exit 1), from apvm's registry alone (no config,
-  token, cache or `gh`), as is a `--zip` whose slug the build installs
+  any site is reached (exit 1), from apvm's registry alone (no
+  token, cache or `gh`; of the config only whether to build in a container, below), as is a `--zip` whose slug the build installs
   too (`variant_conflict`, naming the zip and the build); a `<PLUGIN>`
   ending in `.zip` is refused by clap with `did you mean --zip <FILE>?`.
   The output starts with `Source   backwpup free,pro-en · PR #123[ ·
@@ -1408,7 +1409,7 @@ PLUGINS group): the zips', then the build's.
   declares (`install free → …`). The build runs **after the
   confirmation**, and only when some site runs a step: `--dry-run` never
   builds, nor a run whose items are all skipped or blocked (reported as
-  planned); only then are the config loaded, the token resolved and the
+  planned); only then are the token resolved and the
   cache opened. It is shown like `apvm build` (`Building …`, a spinner or,
   with `--verbose`, every command; `Reference: …`; `Build complete: …`,
   `Commit:`, `Version:`, `Artifacts:`, `Source: all from cache | all
@@ -1438,7 +1439,7 @@ PLUGINS group): the zips', then the build's.
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
   <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>'][ build-timeout
-  <T>][ build-step-timeout <T>][ license '<name>']` (a limit only when it is not the default,
+  <T>][ build-step-timeout <T>][ license '<name>'][ container yes|unless-release]` (a limit only when it is not the default,
   `<T>` as in `2 h`, `90 min`, `3 s`; typed text
   quoted, a `'` inside written `'\''`, as for the zip's file), `advice: This
   system builds with PHP …` (or `advice: <plugin> supports PHP …`) when `apvm build`
@@ -1503,6 +1504,19 @@ PLUGINS group): the zips', then the build's.
   checkout without the plugin: `invalid_input` when the build starts.
   Code on another remote: clone it and install with `--repo`
   ([recipe](git-refs.md#building-from-other-sources)).
+  **In a container (`--container`, `--no-container`, need `<PLUGIN>`):** as
+  `apvm build` ([what it does and protects](../SKILL.md#in-a-container---container)),
+  config `container` and `container-engine` included, read before the plan (an unreadable
+  file does not stop the plan or `--dry-run`, but the build: `invalid_input`). The
+  `Source` line ends with `; in a container)`, or `; in a container unless it is a
+  release)` for a version such as `backwpup 5.6.8`, which is only downloaded if it is one;
+  `release:…` says nothing of a container and uses none. The run log's `build:` line ends
+  with ` container yes` or ` container unless-release`. Before any site (exit 1):
+  `backwpup cannot be built in a container yet. …` (`container_failed`), and
+  `--container` where apvm runs in a container itself (`container_unavailable`). Docker or
+  Podman is asked when the build starts, so not for `--dry-run` nor a cached build; when it
+  cannot be used, the texts are `apvm build`'s, the line `Or use --no-container: …` for
+  trusted code included, and no site is locked or changed. Ctrl-C ends the container too.
   **WP Rocket with its license (`--license <NAME>`, needs `<PLUGIN>`):** the
   zip installed has the [stored license](../SKILL.md#apvm-license-subcmd)'s
   email and key, from any source above; the cache never gets them. Before the
@@ -1899,7 +1913,7 @@ which it returns and the remedy apvm prints.
 | Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
 | Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
 | Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
-| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `build_timed_out` (stopped at a time limit: `--build-step-timeout`, default 30 min, or `--build-timeout`, default 1 h in all; no site changed); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `build_timed_out` (stopped at a time limit: `--build-step-timeout`, default 30 min, or `--build-timeout`, default 1 h in all; no site changed); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); `container_unavailable`, `container_failed` ([in a container](json.md#failures-and-refusals)); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
 | Status queries | `expectation_not_met`, `undetermined` |
 | Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
 | Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |

@@ -85,6 +85,7 @@ fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
         licenses: PathBuf::from("no licenses"),
         // Read only for a license.
         cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
+        containers: Box::new(|| Ok(ContainerSettings::default())),
         connect: Box::new(move || {
             made.set(true);
             Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
@@ -545,6 +546,8 @@ fn clap_refuses_a_partial_build_source_and_build_options_without_one() {
         &["-v", "1.0"],
         &["--ver", "1.0"],
         &["--no-cache"],
+        &["--container"],
+        &["--no-container"],
     ] {
         let args: Vec<&str> = ["-s", "shop", "--zip", "a.zip"]
             .into_iter()
@@ -780,6 +783,7 @@ fn trust_forks_help_in_install_names_plugin_and_that_yes_never_approves() {
     );
 }
 
+mod container;
 mod from_repo;
 mod license;
 mod local;

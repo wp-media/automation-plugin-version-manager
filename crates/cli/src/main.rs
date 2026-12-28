@@ -697,8 +697,9 @@ fn plugin_hints() -> apvm_core::Result<PluginHints> {
 
 /// Run an `apvm wp` command; the run logs go to `~/.apvm/logs/sites`. Only
 /// `wp install <PLUGIN> <GIT_REF>` builds, so only it loads the config and
-/// makes an apvm instance, and only once its build runs (its failure is the
-/// command's, `--json` included).
+/// makes an apvm instance: that once its build runs, but what the config says
+/// about containers is read before the plan (a failure of either is the
+/// build's, `--json` included).
 ///
 /// # Arguments
 ///
@@ -728,6 +729,7 @@ async fn wp(
     let build = args.builds().then(|| commands::wp::BuildContext {
         licenses: paths.licenses_file(license::env_override()),
         cache_dir: build_cache_dir(paths.clone()),
+        containers: build_containers(paths.clone()),
         connect: build_connect(paths.clone()),
         verbose,
     });
@@ -758,6 +760,19 @@ fn build_cache_dir(paths: Paths) -> commands::wp::CacheDir {
     Box::new(move || {
         let config = load_config(&paths).map_err(Failure::unusable_config)?;
         Ok(config.cache_dir)
+    })
+}
+
+/// What reads the container settings for `wp install <PLUGIN> <GIT_REF>`: from
+/// the config file, whose failure is [`build_connect`]'s.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+fn build_containers(paths: Paths) -> commands::wp::Containers {
+    Box::new(move || {
+        let (_, containers) = load_settings(&paths).map_err(Failure::unusable_config)?;
+        Ok(containers)
     })
 }
 

@@ -127,8 +127,8 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
-| `container_unavailable` | `build --container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
-| `container_failed` | `build` in a container: the plugin has none, its image or container failed, no space, no usable zip, or its PHP is too new for this apvm. A build command that fails is `build_failed` |
+| `container_unavailable` | `build` and `wp install` with `--container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
+| `container_failed` | `build`, `wp install` in a container: the plugin has none, its image or container failed, no space, no usable zip, or its PHP is too new for this apvm. A build command that fails is `build_failed` |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -146,8 +146,8 @@ The key is absent when there are none.
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
-| `container_image` | `build` | the image for builds in a container is made now, once: what is downloaded, needed and kept, by which engine |
-| `container_not_nested` | `build` | `container` is `true` in config, but apvm runs in a container itself, so it built there |
+| `container_image` | `build`, `wp install` | the image for builds in a container is made now, once: what is downloaded, needed and kept, by which engine |
+| `container_not_nested` | `build`, `wp install` | `container` is `true` in config, but apvm runs in a container itself, so it built there |
 | `license_in_zip` | `build` | the delivered zip holds the key of the license named (`--license`): do not share it |
 | `default_license_not_used` | `build`, `wp install` | a default license is set, but not used: never with `--json`, nor for installs. The zip has no license; `--license <NAME>` puts one into it, `--no-license` silences this |
 | `default_license_unusable` | `license add`, `edit`, `list`, `show`, `remove` | the default license can't be used, and why; or this change dropped one that was not stored any more |
@@ -399,7 +399,7 @@ packages: [{plugin: slug, variant: str|null, variant_known: bool|null, version: 
 source:   {plugin, variants: [id], input, version: str|null,
            cache: "when_possible"|"bypassed"|"never",
            local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null,
-           license: name|null}|null
+           license: name|null, container: "yes"|"unless_release"|"no"}|null
 build:    {…the fields of `build` above, without operation and output_dir}|null
 ```
 
@@ -408,6 +408,8 @@ build:    {…the fields of `build` above, without operation and output_dir}|nul
   `cache` `bypassed` with `--no-cache` and `never` with `--repo` or `--from-repo`.
   `license` is the name given to `--license`, once it is found. There is no
   `license_in_zip` notice: the zip is temporary.
+  `container` tells whether its commands are to run in a container; `unless_release`: the
+  version given is only downloaded if it is a release. `build.container` tells what became of it.
 - `build` is `null` until it finished (dry run, no site needs it). An `aborted` or
   `error` document has the key only after it finished. The `path` of its
   artifacts is `null`: the zips are temporary.

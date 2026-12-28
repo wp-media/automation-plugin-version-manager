@@ -95,7 +95,9 @@ pub enum Failure {
     /// apvm itself refused or failed (`wp install <PLUGIN> <GIT_REF>`: the
     /// variant rules, a build that failed or does not match its builder's
     /// declaration, the config file); a sites refusal it carries becomes
-    /// [`Failure::Sites`] ([`From`]). Its code: [`core_code`].
+    /// [`Failure::Sites`] ([`From`]). Its code: [`core_code`]. What helps when
+    /// there was no container is shown after it ([`advice`]), as `apvm build`
+    /// does.
     Core(apvm_core::Error),
     /// Code not trusted by its source (a fork PR) was not built: declined
     /// at the prompt, nobody to ask (no terminal), or changed since it was
@@ -320,7 +322,7 @@ impl Failure {
             Self::Sites(error) | Self::Remedied { error, .. } => error.to_string().into(),
             Self::Redacted { message, .. } => Cow::Borrowed(*message),
             // Without its remedy.
-            Self::Command { error, .. } => error.to_string().into(),
+            Self::Core(error) | Self::Command { error, .. } => error.to_string().into(),
             other => other.to_string().into(),
         };
         let problems = self
@@ -348,7 +350,13 @@ impl std::fmt::Display for Failure {
             | Self::NotRun(inner)
             | Self::AfterBuild { failure: inner, .. } => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
-            Self::Core(error) | Self::Redacted { error, .. } => write!(f, "{error}"),
+            Self::Redacted { error, .. } => write!(f, "{error}"),
+            Self::Core(error) => {
+                write!(f, "{error}")?;
+                advice(error)
+                    .iter()
+                    .try_for_each(|line| write!(f, "\n{line}"))
+            }
             Self::Command { error, .. } => {
                 write!(f, "{error}")?;
                 command_remedies(error)
@@ -443,6 +451,7 @@ impl Failure {
             Self::Remedied { error, remedies } => {
                 remedy(error).iter().chain(remedies).cloned().collect()
             }
+            Self::Core(error) => advice(error).into_iter().map(String::from).collect(),
             Self::Command { error, .. } => command_remedies(error)
                 .into_iter()
                 .map(String::from)
@@ -1421,6 +1430,27 @@ mod tests {
         let sites = Failure::from(BuildFailure::Core(apvm_core::Error::Sites(unknown)));
         assert!(matches!(&sites, Failure::Sites(_)), "{sites:?}");
         assert_eq!(sites.code(), "invalid_input");
+    }
+
+    #[test]
+    fn a_failed_container_says_what_helps_after_the_error_and_as_a_hint() {
+        use apvm_core::container::Error as Container;
+        let failure = |untrusted| {
+            Failure::from(apvm_core::Error::Container {
+                error: Box::new(Container::NoEngine { wanted: None }),
+                untrusted,
+            })
+        };
+        let error = Container::NoEngine { wanted: None }.to_string();
+        let way_out = "Or use --no-container: it builds on this machine, with your permissions";
+        let trusted = failure(false);
+        assert_eq!(trusted.to_string(), format!("{error}\n{way_out}"));
+        assert_eq!(trusted.code(), "container_unavailable");
+        assert_eq!(trusted.json_error().message, error);
+        assert_eq!(trusted.remedies(), [way_out]);
+        let untrusted = failure(true);
+        assert_eq!(untrusted.to_string(), error);
+        assert!(untrusted.remedies().is_empty());
     }
 
     #[test]

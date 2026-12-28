@@ -142,8 +142,8 @@ Build a plugin from a git reference. This is the primary command.
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
 | `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Also in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
 | `--no-license`      | Leave the [default license](#wp-rocket-with-its-license---license) out of the zip, if one is set. Every plugin, `--warm-cache` too; **conflicts with `--license`**. Also in `apvm wp install`. |
-| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Not `backwpup` yet. Not in `apvm wp install` yet. See [below](#in-a-container---container). |
-| `--no-container`    | Build on this system though `container` is `true` in config. **Conflicts with `--container`.** |
+| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Not `backwpup` yet. Also in `apvm wp install`. See [below](#in-a-container---container). |
+| `--no-container`    | Build on this system though `container` is `true` in config. **Conflicts with `--container`.** Also in `apvm wp install`. |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
@@ -201,6 +201,9 @@ plugin's lowest one, and when build tools are missing.
 - An unknown name in config `container-engine` (by hand, or from a newer apvm) stops a build only
   when it needs an engine: not a release, nor one from the cache.
 - `backwpup`: `backwpup cannot be built in a container yet. …` (`container_failed`).
+- `apvm wp install <PLUGIN> <GIT_REF>` takes both options and the config the same way
+  ([details](references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds)): a build that
+  is not possible in a container touches no site.
 - An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
@@ -634,7 +637,7 @@ their source (`(default)` / `(from config file)`).
 | `token`     | string  | _(not set)_      | GitHub PAT. Sanitized; known prefixes accepted (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes warn but are saved; a token that cannot be sent (inner line break, control or non-ASCII character) is refused. |
 | `cache-dir` | path    | `~/.apvm/cache`  | Absolute path, `~` expanded. Overridden by `APVM_CACHE_DIR`.                                |
 | `cache`     | bool    | `true`           | Master switch. `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive). Anything else rejected. |
-| `container` | bool    | `false`          | `true`: `apvm build` runs [in a container](#in-a-container---container) unless `--no-container`. Values as `cache`. |
+| `container` | bool    | `false`          | `true`: `apvm build` and `apvm wp install` build [in a container](#in-a-container---container) unless `--no-container`. Values as `cache`. |
 | `container-engine` | `docker`/`podman` | _(not set)_ | The only engine to use, for builds and `apvm container`. Not set: Docker, or Podman if Docker cannot be used. Anything else rejected. |
 
 #### Token sanitization on display
@@ -1237,6 +1240,7 @@ apvm wp install -g qa backwpup 123 --variants pro-en --build-step-timeout 7200 -
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket --uncommitted   # local clone
 apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repo
 apvm wp install -s shop wp-rocket pr:12 --license reseller --activate   # with a stored license
+apvm wp install -s shop wp-rocket pr:12 --container                 # built in a container, then installed
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files
 apvm wp ownership -g qa --project backwpup      # report only

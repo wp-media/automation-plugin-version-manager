@@ -581,8 +581,9 @@ fn advise(advice: &[text::Advice], console: &mut Console<'_>) {
 /// The run log's last line for a run that failed before its report (a
 /// refused plan, a failed build, no confirmation): `failed:
 /// <code>: <message>` (the log escapes it, so a multi-line message stays
-/// one line). The message is the terminal's, but the fixed one of a
-/// [`Failure::Redacted`]: the log is kept, and its error may quote a token.
+/// one line). The message is the terminal's without what the user can do next,
+/// but the fixed one of a [`Failure::Redacted`]: the log is kept, and its error
+/// may quote a token.
 ///
 /// # Arguments
 ///
@@ -593,6 +594,7 @@ fn failure_note(failure: &Failure) -> String {
         | Failure::NotRun(inner)
         | Failure::AfterBuild { failure: inner, .. } => failure_note(inner),
         Failure::Redacted { message, .. } => format!("failed: {}: {message}", failure.code()),
+        Failure::Core(error) => format!("failed: {}: {error}", failure.code()),
         _ => format!("failed: {}: {failure}", failure.code()),
     }
 }

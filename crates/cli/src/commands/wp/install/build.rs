@@ -10,7 +10,7 @@
 //!     repository; private temp dir; code its source does not trust, such
 //!     as a fork PR, a clone of another origin or another owner's
 //!     repository, asks [y/N] first unless --trust-fork:
-//!     [`build_approved`]) → bind
+//!     [`build_approved`]; in a container with --container or by config) → bind
 //!   → a reason binding added: ask again (lifecycle) → apply → temp dir removed
 //! ```
 //!
@@ -43,16 +43,19 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
-use super::json::{BuildRecord, CacheUse, Finished, without_directory};
+use super::json::{BuildRecord, CacheUse, Finished, InContainer, without_directory};
 use crate::commands::build::advice;
 use crate::commands::build::approval::{self, Ask};
+use crate::commands::build::container::{self, Placed};
 use crate::commands::build::json::BuildNotes;
 use crate::commands::build::{
     OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, shows_event,
     spinner_event, spinner_reference, verbose_event,
 };
+use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::Failure;
 use crate::commands::wp::lifecycle::Engine;
+use crate::status;
 
 /// Makes the apvm instance a build needs (loads the config, resolves the
 /// GitHub token, opens the cache): called only once a build runs, so a
@@ -63,6 +66,12 @@ pub type Connect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Apvm, Fail
 /// `--license`, as a plan needs no config otherwise.
 pub type CacheDir = Box<dyn Fn() -> Result<PathBuf, Failure>>;
 
+/// Reads from the config file whether builds run in a container, and with which
+/// engine: called before the plan, which shows it, for every build without
+/// `--no-container`. Its failure stops the build, not the plan
+/// ([`ApvmPackager::placed`]).
+pub type Containers = Box<dyn Fn() -> Result<ContainerSettings, Failure>>;
+
 /// What `apvm wp install <PLUGIN> <GIT_REF>` needs besides the sites.
 pub struct BuildContext {
     /// The license file, read only for `--license`. A default license beside
@@ -70,6 +79,8 @@ pub struct BuildContext {
     pub licenses: PathBuf,
     /// Where builds are cached, which must hold no license.
     pub cache_dir: CacheDir,
+    /// What the config file says about containers.
+    pub containers: Containers,
     /// Makes the apvm instance (its failure is the command's, `--json`
     /// included: [`Failure::unusable_config`] for the config file).
     pub connect: Connect,
@@ -219,6 +230,12 @@ pub struct ApvmPackager {
     verbose: bool,
     /// `--json`.
     json: bool,
+    /// Whether it is built here only because apvm runs in a container itself
+    /// ([`Placed::is_nested`]).
+    is_nested: bool,
+    /// Why the config file could not be read when the place was chosen
+    /// ([`Self::placed`]).
+    unreadable: RefCell<Option<Failure>>,
     /// Run log lines of the build ([`Packager::take_log_notes`]).
     notes: RefCell<Vec<String>>,
     /// What the build tells that no field of the document holds.
@@ -247,6 +264,8 @@ impl ApvmPackager {
             request: approved_request(source, origin),
             verbose: context.verbose,
             json,
+            is_nested: false,
+            unreadable: RefCell::new(None),
             notes: RefCell::new(Vec::new()),
             told: BuildNotes::default(),
         }
@@ -290,6 +309,23 @@ impl ApvmPackager {
         self
     }
 
+    /// This packager building where `placed` says: every attempt at the same
+    /// place, as the question about untrusted code was about exactly that.
+    ///
+    /// # Arguments
+    ///
+    /// * `placed` - Where
+    /// * `unreadable` - Why the config file, which may ask for a container,
+    ///   could not be read. [`Packager::make`] then fails with it, even if the
+    ///   file can be read by then: nothing is built where nobody wanted it
+    #[must_use]
+    pub fn placed(mut self, placed: Placed, unreadable: Option<Failure>) -> Self {
+        self.request = self.request.container(placed.request);
+        self.is_nested = placed.is_nested;
+        self.unreadable = RefCell::new(unreadable);
+        self
+    }
+
     /// What it builds: the request the plan's `Source` line and the run
     /// log show ([`source_text`], [`BuildPackageRequest::log_line`]).
     pub fn request(&self) -> &BuildPackageRequest {
@@ -322,6 +358,7 @@ impl ApvmPackager {
         let suffix = reference_suffix(&self.request);
         let told = self.told.clone();
         let plugin = self.request.project.clone();
+        let is_nested = self.is_nested;
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
@@ -329,6 +366,8 @@ impl ApvmPackager {
                     verbose_event(event, &suffix);
                     let show = |warning: &BuildEvent| verbose_event(warning, "");
                     advice::tell(&plugin, event, Some(&told), &show);
+                    let show = |line: &str| status::print_line(line);
+                    container::tell(event, is_nested, Some(&told), &show);
                 }
             });
             return apvm.build_package(request, &reporter).await;
@@ -344,6 +383,8 @@ impl ApvmPackager {
                     spinner_event(&sp, event, &reference);
                     let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
                     advice::tell(&plugin, event, Some(&told), &show);
+                    let show = |line: &str| sp.suspend(|| status::print_line(line));
+                    container::tell(event, is_nested, Some(&told), &show);
                 }
             }
         });
@@ -428,6 +469,9 @@ impl Packager for ApvmPackager {
     type Built = BuiltPackages;
 
     async fn make(&self) -> Result<BuiltPackages, Failure> {
+        if let Some(failure) = self.unreadable.take() {
+            return Err(failure);
+        }
         let apvm = (self.connect)().await?;
         let project = apvm.registry.get(&self.request.project)?;
         let registry = approval::registry_name(project);
@@ -636,8 +680,9 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 /// `--repo` clone `… (local: <root>[, + uncommitted changes]; built after
 /// confirmation; not cached)`, or from another repository `… (repo:
 /// <owner/repo>; built after confirmation; not cached)` (`--no-cache`
-/// changes nothing for either); with a license the parentheses end `;
-/// license <name>`. Then a blank line. Everything typed is escaped.
+/// changes nothing for either); with a license `; license <name>` follows, and
+/// for a build in a container `; in a container` ([`InContainer::text`]). Then
+/// a blank line. Everything typed is escaped.
 ///
 /// # Arguments
 ///
@@ -653,7 +698,10 @@ pub fn source_text(request: &BuildPackageRequest) -> String {
     let license = (request.license.as_ref())
         .map(|license| format!("; license {}", license.name()))
         .unwrap_or_default();
-    format!("Source   {subject} ({origin}built after confirmation; {cache}{license})\n\n")
+    let container = InContainer::of(request).text();
+    format!(
+        "Source   {subject} ({origin}built after confirmation; {cache}{license}{container})\n\n"
+    )
 }
 
 /// `Building <plugin> [<variants>] · <ref>[ · version <v>]`, the line that

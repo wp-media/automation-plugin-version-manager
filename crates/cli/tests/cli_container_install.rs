@@ -1,0 +1,447 @@
+//! `apvm wp install --container`, with the real binary: the site gets a zip
+//! that was built in a container, or is not touched. `apvm build --container`:
+//! `cli_container_build.rs`; the `--json` documents: `cli_json/wp.rs`.
+//!
+//! The engine, the plugin and its tools are the stand-ins of
+//! [`common::placed`], the server is `fake-ssh` ([`lab`]); no network.
+#![cfg(unix)]
+
+mod common;
+#[path = "common/lab.rs"]
+mod lab;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use apvm_container::test_support::FakeEngine;
+use serde_json::{Value, json};
+
+use common::placed::{self, COST, WAY_OUT, calls, is_idle, until};
+use common::rocket::EMPTY_LICENSE;
+use common::terminal::{Streams, Terminal};
+use common::{APVM, Sandbox, assert_exit, git, spawn_retrying_busy, stderr, stdout};
+use lab::Lab;
+
+/// Installing the plugin from GitHub, as git here has it. 1.0 is the only
+/// version the fake WP-CLI installs.
+const ROCKET: &[&str] = &["wp-rocket", "branch:develop", "--ver", "1.0"];
+
+/// How the `Source` line of a build in a container ends.
+const IN_CONTAINER: &str = "; in a container)\n\n";
+
+/// A server with its site `lab`, and the plugin's repository.
+struct Shop {
+    lab: Lab,
+    repo: PathBuf,
+}
+
+impl Shop {
+    /// `None` when this machine lacks a tool.
+    fn new() -> Option<Self> {
+        let lab = Lab::new()?;
+        lab.lifecycle_site("");
+        let main = "<?php\n/*\nPlugin Name: WP Rocket\nVersion: 1.0\n*/\n";
+        let files = [("wp-rocket.php", main), ("licence-data.php", EMPTY_LICENSE)];
+        let repo = placed::add_build(&lab.sandbox, &lab::zip_of("wp-rocket", &files));
+        Some(Self { lab, repo })
+    }
+
+    /// Where everything of apvm's is.
+    fn sandbox(&self) -> &Sandbox {
+        &self.lab.sandbox
+    }
+
+    /// Install an engine that builds.
+    fn engine(&self, name: &str) -> FakeEngine {
+        placed::add_engine(self.sandbox(), name)
+    }
+
+    /// Whether each build so far ran in a container.
+    fn places(&self) -> Vec<bool> {
+        placed::places(self.sandbox())
+    }
+
+    /// `apvm wp install -s lab <args>`, ready to run.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.sandbox().command_for(Path::new(APVM));
+        command
+            .env("PATH", placed::path(self.sandbox()))
+            // Nothing listens there: a download fails.
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .args(["wp", "install", "-s", "lab"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// What [`Self::command`] ends with, which is `exit`, with nobody to ask.
+    #[track_caller]
+    fn run(&self, args: &[&str], exit: i32) -> Output {
+        let mut command = self.command(args);
+        let child = spawn_retrying_busy(|| command.spawn()).expect("apvm starts");
+        let out = child.wait_with_output().expect("apvm ends");
+        assert_exit(&out, exit);
+        out
+    }
+
+    /// The texts of installing [`ROCKET`], whatever is there, with `more`; and
+    /// the run log.
+    #[track_caller]
+    fn install(&self, more: &[&str]) -> (String, String, String) {
+        let before = self.lab.run_logs();
+        let out = self.run(&[ROCKET, &["--force", "-y"], more].concat(), 0);
+        let log = fs::read_to_string(self.lab.new_log(&before)).expect("the log");
+        (stdout(&out), stderr(&out), log)
+    }
+
+    /// Set `key` in the config file.
+    #[track_caller]
+    fn set(&self, key: &str, value: &str) {
+        let out = self.sandbox().run(&["config", "set", key, value]);
+        assert_exit(&out, 0);
+    }
+
+    /// Check that no run changed the site, or left a lock or a file there.
+    #[track_caller]
+    fn assert_site_untouched(&self) {
+        let changes = self.lab.wp_changes();
+        assert!(changes.is_empty(), "the site was changed: {changes:?}");
+        assert!(!self.lab.lock_dir().exists(), "the site is locked");
+        assert_eq!(self.lab.tmp_entries(), [""; 0], "left on the server");
+    }
+}
+
+/// The `build:` line of a run log.
+#[track_caller]
+fn build_line(log: &str) -> &str {
+    let mut lines = log.lines().filter(|line| line.contains(" build: "));
+    let line = lines.next().expect("a build line");
+    assert_eq!(lines.next(), None, "{log}");
+    line
+}
+
+#[test]
+fn a_build_in_a_container_is_installed_and_then_one_from_the_cache_without_an_engine() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let (text, errors, log) = shop.install(&["--container"]);
+    let source = "Source   wp-rocket · branch:develop · version 1.0 (built after confirmation; \
+                  cache used when possible; in a container)\n\n";
+    assert!(text.starts_with(source), "{text}");
+    assert!(
+        text.contains("\n  Version: 1.0\n  Container: PHP 7.4 (docker)\n"),
+        "{text}"
+    );
+    assert_eq!(errors.matches(COST).count(), 1, "{errors}");
+    assert!(build_line(&log).ends_with(" container yes"), "{log}");
+    assert_eq!(shop.lab.wp_plugins(), "wp-rocket inactive\n");
+    assert_eq!(shop.places(), [true]);
+    assert!(is_idle(&docker), "no container is left");
+
+    // The cache needs no engine
+    docker.forbid();
+    let asked = calls(&docker);
+    let (text, errors, log) = shop.install(&["--container"]);
+    assert!(text.starts_with(source), "{text}");
+    assert!(
+        text.contains("\n  Version: 1.0\n  Container: yes\n"),
+        "{text}"
+    );
+    assert!(!errors.contains("image"), "{errors}");
+    assert!(build_line(&log).ends_with(" container yes"), "{log}");
+    assert_eq!((calls(&docker), shop.places().len()), (asked, 1));
+}
+
+#[test]
+fn the_config_file_makes_containers_the_default_and_an_option_comes_before_it() {
+    let Some(shop) = Shop::new() else { return };
+    let (docker, podman) = (shop.engine("docker"), shop.engine("podman"));
+    // Without either, all is as ever
+    let (plain, _, log) = shop.install(&["--no-cache"]);
+    assert!(!plain.contains("ontainer"), "{plain}");
+    assert!(!log.contains("container"), "{log}");
+
+    shop.set("container", "true");
+    let (text, _, log) = shop.install(&["--no-cache"]);
+    assert!(text.contains(IN_CONTAINER), "{text}");
+    assert!(text.contains("  Container: PHP 7.4 (docker)\n"), "{text}");
+    assert!(build_line(&log).ends_with(" container yes"), "{log}");
+
+    shop.set("container-engine", "podman");
+    let asked = calls(&docker);
+    let (text, errors, _) = shop.install(&["--no-cache"]);
+    assert!(text.contains("  Container: PHP 7.4 (podman)\n"), "{text}");
+    assert!(errors.contains(" kept by podman ("), "{errors}");
+
+    // Once on the system
+    let calls_before = calls(&podman);
+    let (text, _, log) = shop.install(&["--no-cache", "--no-container"]);
+    assert!(!text.contains("ontainer"), "{text}");
+    assert!(!log.contains("container"), "{log}");
+    assert_eq!(calls(&podman), calls_before);
+
+    // The engine counts for the option too
+    shop.set("container", "false");
+    let (text, _, _) = shop.install(&["--no-cache", "--container"]);
+    assert!(text.contains("  Container: PHP 7.4 (podman)\n"), "{text}");
+    assert_eq!(calls(&docker), asked, "Docker is left alone");
+    assert_eq!(shop.places(), [false, true, true, false, true]);
+}
+
+#[test]
+fn without_an_engine_no_site_is_touched_and_nothing_is_built_here_instead() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    docker.answer("ps", "echo 'Cannot connect to the daemon' >&2; exit 1");
+    // The same words as from `apvm build`
+    let build = [&["build"], ROCKET, &["--container"]].concat();
+    let mut command = shop.sandbox().command_for(Path::new(APVM));
+    let path = placed::path(shop.sandbox());
+    let built = command.args(build).env("PATH", path).output();
+    let built = stderr(&built.expect("apvm runs"));
+    let error = &built[built.find("Error: ").expect("an error")..];
+    assert!(error.contains("docker is installed but does not answer"));
+    assert!(error.ends_with(&format!("\n{WAY_OUT}\n")), "{error}");
+
+    let mut asked = &["--container"][..];
+    // By default: the same, never silently on the system
+    for _ in 0..2 {
+        let before = shop.lab.run_logs();
+        let args = [ROCKET, asked].concat();
+        let out = shop.run(&args, 1);
+        assert!(stderr(&out).ends_with(error), "{}", stderr(&out));
+        assert!(stdout(&out).contains(IN_CONTAINER), "{}", stdout(&out));
+        let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+        let last = log.lines().last().expect("a line");
+        assert!(
+            last.contains("failed: container_unavailable: docker is installed but "),
+            "{log}"
+        );
+        assert!(!log.contains("no-container"), "no advice in a log: {log}");
+
+        let out = shop.run(&[&args[..], &["--json"]].concat(), 1);
+        assert_eq!(stderr(&out).matches(WAY_OUT).count(), 1);
+        let document = lab::json(&out);
+        assert_eq!(document["error"]["code"], "container_unavailable");
+        let hint = json!({"kind": "hint", "message": WAY_OUT});
+        let notices = document["notices"].as_array().expect("notices");
+        assert!(notices.contains(&hint), "{document}");
+
+        shop.set("container", "true");
+        asked = &[];
+    }
+    assert_eq!(shop.places(), [false; 0]);
+    shop.assert_site_untouched();
+}
+
+#[test]
+fn what_has_no_container_build_is_refused_before_any_site_but_for_its_releases() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let pro = |git_ref| ["backwpup", git_ref, "--variants", "pro-en"];
+    let not_supported = "Error: backwpup cannot be built in a container yet. Leaving out the \
+        container builds it on this machine, with your permissions: only for code you trust\n";
+    let refused = |more: &[&str]| {
+        for dry in [&[][..], &["--dry-run"]] {
+            let out = shop.run(&[&pro("branch:develop"), more, dry].concat(), 1);
+            assert_eq!(stderr(&out), not_supported);
+            assert_eq!(stdout(&out), "");
+        }
+    };
+    refused(&["--container"]);
+    shop.set("container", "true");
+    refused(&[]);
+    assert_eq!(shop.lab.wp_calls(), [""; 0], "a site was reached");
+    assert!(shop.lab.run_logs().is_empty(), "a run was logged");
+
+    // A release is only downloaded, and only the lookup tells what a version is
+    let rocket = |git_ref| ["wp-rocket", git_ref, "--ver", "1.0"];
+    let version = "; in a container unless it is a release)\n\n";
+    for (args, more, source, logged) in [
+        (pro("release:v5.6.8"), &[][..], ")\n\n", "no-cache no"),
+        (pro("release:latest"), &["--container"], ")\n\n", "no"),
+        (pro("5.6.8"), &[], version, " container unless-release"),
+        // apvm downloads no release of WP Rocket
+        (rocket("v3.20.1"), &[], IN_CONTAINER, " container yes"),
+    ] {
+        let before = shop.lab.run_logs();
+        let out = shop.run(&[&args[..], &["--dry-run"], more].concat(), 0);
+        let text = stdout(&out);
+        let first = text.split_inclusive("\n\n").next().expect("a source");
+        assert!(
+            first.starts_with("Source ") && first.ends_with(source),
+            "{text}"
+        );
+        let says = first.contains("container");
+        assert_eq!(says, source.contains("container"), "{args:?}: {first}");
+        let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+        let line = build_line(&log);
+        assert!(line.ends_with(logged), "{line}");
+        assert_eq!(line.contains("container"), says, "{line}");
+    }
+    assert_eq!(calls(&docker), 0);
+}
+
+#[test]
+fn a_config_file_that_can_not_be_read_stops_the_build_and_not_the_plan() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let file = shop.sandbox().config_file();
+    fs::create_dir_all(file.parent().expect("a directory")).expect("its directory");
+    fs::write(&file, r#"{"container": "ghp_FAKESECRET"}"#).expect("config");
+    shop.run(&[ROCKET, &["--dry-run"]].concat(), 0);
+    for option in [&[][..], &["--container"], &["--no-container"]] {
+        let out = shop.run(&[ROCKET, &["--json"], option].concat(), 1);
+        let document = lab::json(&out);
+        assert_eq!(document["error"]["code"], "invalid_input", "{option:?}");
+        assert!(!stdout(&out).contains("SECRET"), "{document}");
+    }
+    assert_eq!((shop.places(), calls(&docker)), (vec![], 0));
+    shop.assert_site_untouched();
+}
+
+#[test]
+fn code_of_others_is_asked_about_as_for_a_container_and_yes_to_the_plan_is_no_answer() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let origin = "https://github.com/jay/wp-rocket";
+    git(&shop.repo, &["remote", "add", "origin", origin]);
+    let repo = shop.repo.to_str().expect("UTF-8");
+    let clone = ["wp-rocket", "HEAD", "--ver", "1.0", "--repo", repo, "-y"];
+    let clone = [&clone[..], &["--container"]].concat();
+
+    // Nobody to ask
+    let told = stderr(&shop.run(&clone, 1));
+    assert!(told.contains("re-run with --trust-fork"), "{told}");
+    let ask = |answer: &[u8]| {
+        let terminal = Terminal::with(b"").then_at("[y/N]", answer);
+        let out = terminal.run_on(shop.command(&clone), Streams::ALL);
+        (out.status.code(), terminal.told().replace("\r\n", "\n"))
+    };
+    let question = "   Building it runs that code's npm/composer scripts in a container: they \
+        cannot read your files,\n";
+    let (exit, told) = ask(b"n\n");
+    assert_eq!(exit, Some(1), "{told}");
+    assert!(told.contains(question), "{told}");
+    assert_eq!(calls(&docker), 0, "no engine before a yes");
+    shop.assert_site_untouched();
+
+    // Approved up front, and no engine: nobody is sent to the system
+    docker.answer("ps", "exit 1");
+    for json in [&[][..], &["--json"]] {
+        let out = shop.run(&[&clone[..], &["--trust-fork"], json].concat(), 1);
+        let told = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(told.contains("docker is installed but does not answer"));
+        assert!(!told.contains("no-container"), "{told}");
+    }
+    shop.assert_site_untouched();
+    docker.builds();
+    docker.answer("ps", "exit 0");
+
+    let (exit, told) = ask(b"y\n");
+    assert_eq!(exit, Some(0), "{told}");
+    assert!(told.contains(question), "{told}");
+    assert_eq!(told.matches(COST).count(), 1, "{told}");
+    assert!(told.contains("; not cached; in a container)"), "{told}");
+    assert_eq!(shop.places(), [true]);
+    assert_eq!(shop.lab.wp_plugins(), "wp-rocket inactive\n");
+}
+
+#[test]
+fn a_plugin_that_does_not_say_its_php_is_built_with_the_oldest_and_told_so() {
+    let Some(shop) = Shop::new() else { return };
+    shop.engine("docker");
+    let main = shop.repo.join("wp-rocket.php");
+    let source = fs::read_to_string(&main).expect("the plugin");
+    fs::write(main, source.replace(" * Requires PHP: 7.4\n", "")).expect("the plugin");
+    git(&shop.repo, &["commit", "-q", "-a", "-m", "Any PHP"]);
+    let warning = "wp-rocket does not say which PHP it needs (no usable 'Requires PHP' in \
+        wp-rocket.php): building with PHP 7.4, the oldest a container can have";
+    let out = shop.run(&[ROCKET, &["--container", "--json"]].concat(), 0);
+    assert_eq!(stderr(&out).matches(&format!("⚠ {warning}\n")).count(), 1);
+    let document = lab::json(&out);
+    let notices = document["notices"].as_array().expect("notices");
+    let count = |kind: &str, message: &str| {
+        let notice = json!({"kind": kind, "message": message});
+        notices.iter().filter(|it| **it == notice).count()
+    };
+    assert_eq!(count("build", warning), 1, "{document}");
+    assert_eq!(count("container_image", COST.trim_end()), 1, "{document}");
+    assert_eq!(document["source"]["container"], "yes");
+    let container = json!({"php": "7.4", "engine": "docker"});
+    assert_eq!(document["build"]["container"], container);
+}
+
+#[test]
+fn a_build_that_fails_or_takes_too_long_ends_its_container_and_touches_no_site() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let fail = placed::mark(shop.sandbox(), "fail");
+    let container = [ROCKET, &["--container"]].concat();
+    let told = stderr(&shop.run(&container, 1));
+    assert!(
+        told.contains("Error: Build error: ") && told.contains("no such package"),
+        "{told}"
+    );
+    assert!(!told.contains(WAY_OUT), "its own fault: {told}");
+    assert!(is_idle(&docker));
+
+    fs::remove_file(fail).expect("the mark");
+    placed::mark(shop.sandbox(), "stall");
+    let limit = "--build-step-timeout";
+    let told = stderr(&shop.run(&[&container[..], &[limit, "5"]].concat(), 1));
+    assert!(told.contains(&format!("raise the limit with {limit}")));
+    until("the container was let go", || is_idle(&docker));
+    shop.assert_site_untouched();
+}
+
+#[test]
+fn an_interrupted_build_leaves_no_container_and_no_lock() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    let stall = placed::mark(shop.sandbox(), "stall");
+    let mut command = shop.command(&[ROCKET, &["--container"]].concat());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut apvm = spawn_retrying_busy(|| command.spawn()).expect("apvm starts");
+    until("Composer runs in the container", || shop.places() == [true]);
+    assert!(!is_idle(&docker), "the container runs");
+    // What Ctrl-C sends
+    let sent = Command::new("kill")
+        .args(["-INT", &apvm.id().to_string()])
+        .status();
+    assert!(sent.expect("kill runs").success());
+    let ended = apvm.wait().expect("ended");
+    assert!(!ended.success(), "{ended}");
+    until("the container was let go", || is_idle(&docker));
+    fs::remove_file(stall).expect("the mark");
+    shop.assert_site_untouched();
+}
+
+#[test]
+fn nothing_is_asked_of_an_engine_when_no_site_needs_the_build() {
+    let Some(shop) = Shop::new() else { return };
+    let docker = shop.engine("docker");
+    shop.install(&["--no-container"]);
+    docker.forbid();
+    let skip = ["--container", "--if-installed", "skip", "--json"];
+    let document = lab::json(&shop.run(&[ROCKET, &skip].concat(), 0));
+    assert_eq!(document["build"], Value::Null);
+    assert_eq!(document["source"]["container"], "yes");
+    let planned = [ROCKET, &["--container", "--force", "--dry-run"]].concat();
+    shop.run(&planned, 0);
+    assert_eq!(calls(&docker), 0);
+}
+
+#[test]
+fn verbose_tells_the_cost_of_the_image_once_among_the_steps() {
+    let Some(shop) = Shop::new() else { return };
+    shop.engine("docker");
+    let (_, errors, _) = shop.install(&["--container", "--verbose"]);
+    let (before, after) = errors.split_once(COST).expect("the cost");
+    assert!(before.contains("Preparing the container (docker, PHP 7.4)\n"));
+    assert!(after.contains("  > Making the container image (docker, PHP 7.4)\n"));
+    assert!(!after.contains(COST), "{errors}");
+}

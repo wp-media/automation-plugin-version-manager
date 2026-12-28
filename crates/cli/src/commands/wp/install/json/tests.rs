@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use apvm_core::build::BuildResult;
 use apvm_core::git::GitHubRepo;
-use apvm_core::{ArtifactOrigin, LocalSource, ProducedArtifact, RefSource, ResolvedRef};
+use apvm_core::{
+    ArtifactOrigin, ContainerRequest, LocalSource, ProducedArtifact, RefSource, ResolvedRef,
+};
 use apvm_sites::ops::model::IfInstalled;
 use apvm_sites::ops::staging;
 use serde_json::{Value, json};
@@ -245,7 +247,8 @@ fn the_source_is_what_was_asked_for() {
     };
     let expected = |cache: &str| {
         json!({"plugin": "backwpup", "variants": [], "input": "123", "version": null,
-               "cache": cache, "local": null, "from_repo": null, "license": null})
+               "cache": cache, "local": null, "from_repo": null, "license": null,
+               "container": "no"})
     };
     assert_eq!(source(&request()), expected("when_possible"));
 
@@ -273,5 +276,29 @@ fn the_source_is_what_was_asked_for() {
         let mut other = expected("never");
         other["from_repo"] = json!("someone/backwpup");
         assert_eq!(source(&request_of.from_repo(Some(repo))), other);
+    }
+}
+
+#[test]
+fn a_container_is_said_as_far_as_the_reference_tells() {
+    let in_container = ContainerRequest::new();
+    for (plugin, git_ref, name, text) in [
+        ("wp-rocket", "develop", "yes", "; in a container"),
+        (
+            "backwpup",
+            "5.6.8",
+            "unless_release",
+            "; in a container unless it is a release",
+        ),
+        ("wp-rocket", "release:latest", "no", ""),
+        // apvm downloads no release of it
+        ("wp-rocket", "3.20.1", "yes", "; in a container"),
+    ] {
+        let request = BuildPackageRequest::new(plugin, git_ref);
+        assert_eq!(InContainer::of(&request), InContainer::No, "{git_ref}");
+        let request = request.container(Some(in_container.clone()));
+        assert_eq!(InContainer::of(&request).text(), text, "{git_ref}");
+        let source = serde_json::to_value(Source::from(&request)).expect("serializes");
+        assert_eq!(source["container"], name, "{git_ref}");
     }
 }

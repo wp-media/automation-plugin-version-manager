@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "container_unavailable",
+    "message": "docker is installed but does not answer: Cannot connect to the daemon\nStart it (Docker Desktop, OrbStack or Colima: open or start it; Linux: sudo systemctl start docker; Podman on macOS or Windows: podman machine start) and try again",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ 1026a75"
+    },
+    {
+      "kind": "build",
+      "message": "Overrode imagify.php version 1.2.3 → 1.0 (Version: header, IMAGIFY_VERSION) to match the requested --ver"
+    },
+    {
+      "kind": "build",
+      "message": "imagify does not say which PHP it needs (no usable 'Requires PHP' in imagify.php): building with PHP 7.4, the oldest a container can have"
+    },
+    {
+      "kind": "run_log",
+      "message": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log"
+    },
+    {
+      "kind": "hint",
+      "message": "Or use --no-container: it builds on this machine, with your permissions"
+    }
+  ]
+}

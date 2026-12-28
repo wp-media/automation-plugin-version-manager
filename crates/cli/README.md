@@ -42,8 +42,8 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
-`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--license`, `--no-license`, `--trust-fork`, `--repo`,
-`--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--license`, `--no-license`, `--trust-fork`,
+`--container`, `--no-container`, `--repo`, `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default). `--timeout` and `--step-timeout` are
 `--build-timeout` and `--build-step-timeout` there.
 
@@ -168,6 +168,12 @@ engine, but a build ends when less than 1 GiB is free.
 - **An apvm before 3.10** does not know the two keys: it builds on the system, and its
   `apvm config set` or `unset` removes them from the file. The `Container:` line shows how a zip was
   built.
+
+- **`apvm wp install <PLUGIN> <GIT_REF>`** takes both options (refused with `--zip` alone) and follows
+  the config. Its `Source` line ends with `; in a container`, for a version that may be a release (`backwpup 5.6.8`)
+  `; in a container unless it is a release`; the run log's `build:` line with ` container yes` or
+  ` container unless-release`. What has no container build is refused before any site is reached;
+  the engine is asked when the build starts, and without a usable one no site is changed.
 
 With `--json`: `container` is `{"php": "7.4", "engine": "docker"}`, both `null` from the cache, or
 `null` for a build on the system; the notices are `container_image` and `container_not_nested`; errors
@@ -635,7 +641,7 @@ apvm config path
 | `token`     | GitHub Personal Access Token                                                            |
 | `cache-dir` | Base directory of the artifact cache                                                    |
 | `cache`     | Whether the artifact cache is active — `true`/`false` (default `true`)                  |
-| `container` | Whether `apvm build` runs the build commands [in a container](#in-a-container) unless `--no-container` is passed — `true`/`false` (default `false`). An apvm before 3.10 drops it, and the next one, when it saves the file |
+| `container` | Whether `apvm build` and `apvm wp install` run the build commands [in a container](#in-a-container) unless `--no-container` is passed — `true`/`false` (default `false`). An apvm before 3.10 drops it, and the next one, when it saves the file |
 | `container-engine` | The only engine to use, for builds and `apvm container` — `docker`/`podman` (default: Docker, or Podman if Docker cannot be used) |
 
 Input values are sanitized before storage:
@@ -931,6 +937,7 @@ apvm wp install -s shop wp-rocket pr:9172 --trust-fork -y          # a fork PR, 
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket       # a local clone (never cached)
 apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repository (never cached)
 apvm wp install -s shop wp-rocket pr:12 --license reseller --activate   # with a stored license
+apvm wp install -s shop wp-rocket pr:12 --container                 # built in a container
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -943,7 +950,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing; not with `--json`) |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--license <NAME>` or `--no-license`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--license <NAME>` or `--no-license`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--container` or `--no-container`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
