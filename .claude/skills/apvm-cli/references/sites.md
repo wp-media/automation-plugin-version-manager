@@ -1393,8 +1393,9 @@ PLUGINS group): the zips', then the build's.
   for a plugin without them, is `invalid_input`, as is a `--ver` the
   build would refuse (`--ver '<v>' must use letters, digits, '.', '_',
   '+' or '-' (max 64 characters)`; `<v>` cut to its first 64 characters
-  (`…` marks a cut), then escaped; also for one with `+apvm-` in it, in
-  upper or lower case: reserved for apvm's cache). These are checked before
+  (`…` marks a cut), then escaped; one with `+apvm-` in it, in upper or
+  lower case: `--ver '<v>' is reserved: '+apvm-' marks what apvm itself
+  keeps in its cache`). These are checked before
   any site is reached (exit 1), from apvm's registry alone (no config,
   token, cache or `gh`), as is a `--zip` whose slug the build installs
   too (`variant_conflict`, naming the zip and the build); a `<PLUGIN>`

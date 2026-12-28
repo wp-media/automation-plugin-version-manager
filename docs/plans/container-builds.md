@@ -84,7 +84,8 @@ apvm container clean [--dry-run]               # remove apvm's images and leftov
 ```
 
 - Every other option works as today: they act on the host side or are part of the command that runs inside. Making the image is a step (`Making the container image`) and counts for both time limits.
-- A cache hit and a release download need no engine: they work with Docker stopped.
+- A cache hit needs no engine: it works with Docker stopped.
+- **A release that is downloaded is no build** (decided by the user): with a container asked for or configured it is downloaded as always, for every plugin, inside a container too. No E1, E12 or engine, its usual cache entry, no "in a container" in any text. `release:…` always is one; `5.6.8` or `v5.6.8` only if the project has that release, else it is a build with all that applies to one; `tag:…` always builds.
 - Summary, after `Version:`: `  Container: PHP 7.4 (docker)`; from the cache `  Container: yes` (the PHP is not recorded). System builds: unchanged. `--json`: `build.container` = `{"php": "7.4", "engine": "docker"}`, from the cache both `null`; `null` for a system build. Phase: `Preparing the container (docker, PHP 7.4)`, with the engine's context if it is not `default` (`docker, context prod`): a remote engine then gets the sources.
 - `wp install`: the plan's `Source` line ends with `; in a container`, the run log's `build:` line with ` container yes`.
 
@@ -493,8 +494,8 @@ Order, at most three workers:
 - Real engine: `core/src/build/container/real_tests.rs` builds both plugins, with `APVM_E2E_SYSTEM=1` also on the system, and prints what differs; for P6.1 too. In the lab with PHP 8.4 on both sides (Docker rootless, Podman): all 1 983 files of WP Rocket equal; Imagify's 887 equal but for the autoloader's class name in three of them (F2, F4). Times with the image there / on the system: Imagify 40 to 86 s / 38 to 44 s; WP Rocket with the image made first 30 to 35 s / 5 to 15 s. With PHP 7.4 both ask for 7.4 (`platform_check.php`), also with the filter and image that came with P2.3's audit: WP Rocket 25 to 32 s, Imagify 116 s on a busy machine. One of three Imagify builds failed there with `No space left on device` from the step while the disk had 17 GB free (btrfs, other builds at once); not seen again.
 
 ### P4.1 — Requests, with the cache mark · done · ∥ P2.4
-- `core/src/commands/container.rs` has the API for front ends: `ContainerRequest`, `ContainerOrigin` (`engine` is a `Kind`), `Placement::choose`, `container_possible`; `.container(…)` on `BuildRequest`, `WarmRequest`, `BuildPackageRequest`. Tests of whole builds: `core/src/commands/build/container_tests.rs`, where the two kinds leave different files.
-- E1 and E12 come first in `produce_plain`, so also for a release download and a cached build. They say `untrusted: true`, as nobody knows yet whose code it is. For P5.1 to decide: with `container true` configured, `apvm build backwpup release:…` is refused (E12) until P7.2, although nothing would be built.
+- `core/src/commands/container.rs` has the API for front ends: `ContainerRequest`, `ContainerOrigin` (`engine` is a `Kind`), `Placement::choose`, `may_download_release`; `.container(…)` on `BuildRequest`, `WarmRequest`, `BuildPackageRequest`. Tests of whole builds: `core/src/commands/build/container_tests.rs`, where the two kinds leave different files.
+- E1 and E12 come first in `produce_plain`, so also for a cached build. They say `untrusted: true`, as nobody knows yet whose code it is. **Not for a release (§2.1):** what may be a download (`may_download_release`) is checked again once the lookup found no release, before anything else is fetched. `BuildPackageRequest::check_container` is the check for front ends with work before the build; it lets a bare version through, so for one without a release the refusal comes from the build: after the plan and its confirmation, before any site is changed.
 - `BuildOutput.container`: `Some` with both `None` from the cache; `None` for a release. Of a partly cached build it tells about the variants built now.
 - For P5.1: the CLI's document leaves the field out (`container: _` in `cli/src/commands/build/json.rs`).
 
@@ -506,10 +507,12 @@ Order, at most three workers:
 ### P5.1 — `apvm build` and the config keys · M · medium · Depends: P2.4, P4.2 · ∥ P5.4, P7.1
 - `config/src/config.rs`: `ConfigKey::{Container, ContainerEngine}` in `ConfigFile` only (the runtime `Config` and napi are untouched). `cli/src/{sanitize.rs,commands/config.rs,commands/config/{json,setting}.rs}`.
 - `cli/src/commands/build.rs` and new `commands/build/container.rs`: `ContainerArgs { container, no_container (conflicts) }`, `Placement::choose`. Summary, JSON, T9, T10, `--help`; `--no-container` sentence of §2.4; T6 for all three questions (`approval{.rs,/local.rs,/source_repo.rs}`); T13. README and skill: §3.4's "What it protects", D13.
+- **Releases:** no T9, no `Container:` line, and no T10 (nothing is made). For a bare version nobody knows before the lookup: say T9 only when `BuildEvent::ReferenceResolved` is there and names no release. Test each with `container true`: `release:…`, a bare version with and without a release, BackWPup, inside a container.
 - Tests: flags × config × inside; CLI test with the fake engine on `PATH` (`cli/tests/cli_container.rs`); `config` output with and without the keys; no error of an untrusted build names `--no-container`; the existing question tests stay.
 
 ### P5.2 — `apvm wp install` · S · medium · Depends: P5.1 · ∥ P5.5
-- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `ContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `container_possible` before any site is reached; the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
+- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `ContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `BuildPackageRequest::check_container` before any site is reached (a bare version without a release is refused later, P4.1); the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
+- **Releases:** nothing of a container in the `Source` line and the log line for `release:…`. For a bare version both are written before the lookup: `; in a container unless it is a release`, and ` container yes` only once the reference is resolved, or worded the same way.
 
 ### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5
 - T3, T4, §3.10. `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/{advice,approval}.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.
@@ -517,6 +520,7 @@ Order, at most three workers:
 
 ### P5.4 — Node.js: builds · M · medium · Depends: P4.2 · ∥ P5.1, P7.1
 - `napi/src/{config.rs,apvm.rs,types.rs,progress.rs,error.rs,sites_install_build.rs}`, `napi/README.md`, `__tests__/container.test.ts` (fake engine; never commit generated files). §2.3 without `containerStatus` and `cleanContainers`. README and type comments: what it protects, and when to use it (untrusted code; a system PHP that is not the plugin's lowest).
+- `downloadRelease*` does not pass the instance's default on. Core ignores a container for a release anyway (P4.1); `installBuild` calls `check_container`, not a check of its own.
 - Tests: each method takes the option; instance default and override by `container: false`; inside a container (facts injected): default builds there, the call's option is E1; error codes and `reason`; cached build without an engine; the `container_image` event; abort closes the container (fake engine records the end of stdin); types.
 
 ### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · XS · easy · Depends: P2.4, P5.4 · ∥ P5.2, P5.3

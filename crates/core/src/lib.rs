@@ -88,8 +88,8 @@ pub use cache_status::CacheStatus;
 pub use commands::{
     BuildLimits, BuildOutput, BuildRequest, ContainerOrigin, ContainerRequest,
     DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin, LocalSource, Placement, SAFE_VERSION_CHARS,
-    WarmRequest, container_possible, ensure_fork_approved, ensure_local_approved, is_release_ref,
-    is_safe_version, release_refusal_text,
+    WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref, is_safe_version,
+    may_download_release, release_refusal_text, version_defect,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{

@@ -509,7 +509,7 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
 /// # Errors
 ///
 /// A message for an empty `project`, `gitRef` or `version`, or a
-/// `version` the build would refuse ([`apvm_core::is_safe_version`]):
+/// `version` the build would refuse ([`apvm_core::version_defect`]):
 /// refused here, before any site is reached, rather than as a failed
 /// build after every site was probed.
 fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
@@ -525,11 +525,10 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
         }
     }
     if let Some(version) = given.version.as_deref()
-        && !apvm_core::is_safe_version(version)
+        && let Some(defect) = apvm_core::version_defect(version)
     {
         return Err(format!(
-            "{INSTALL_BUILD}: `options.version` must use {}, got '{}'",
-            apvm_core::SAFE_VERSION_CHARS,
+            "{INSTALL_BUILD}: `options.version` {defect}, got '{}'",
             apvm_sites::printable_clipped(version)
         ));
     }

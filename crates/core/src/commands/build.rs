@@ -701,7 +701,7 @@ fn version_from_tag(tag: &str) -> String {
 ///
 /// - [`char::is_ascii_digit`](https://doc.rust-lang.org/std/primitive.char.html#method.is_ascii_digit)
 ///   (stable since Rust 1.24).
-fn looks_like_version_tag(input: &str) -> bool {
+pub(super) fn looks_like_version_tag(input: &str) -> bool {
     let version_part = input
         .strip_prefix('v')
         .or_else(|| input.strip_prefix('V'))
@@ -759,12 +759,31 @@ fn is_release_keyword(value: &str) -> bool {
 /// `v5.1.0` keep working; being an allowlist, anything unforeseen is refused
 /// rather than passed through.
 pub fn is_safe_version(version: &str) -> bool {
+    has_safe_form(version) && !is_reserved(version)
+}
+
+/// The part of [`is_safe_version`] that [`SAFE_VERSION_CHARS`] tells.
+fn has_safe_form(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-        && !is_reserved(version)
+}
+
+/// Why [`is_safe_version`] refuses a version, for messages: how a sentence that
+/// starts with the version ends (`must use …`, `is reserved: …`). `None` for
+/// one it accepts.
+///
+/// # Arguments
+///
+/// * `version` - The version
+pub fn version_defect(version: &str) -> Option<String> {
+    if !has_safe_form(version) {
+        return Some(format!("must use {SAFE_VERSION_CHARS}"));
+    }
+    is_reserved(version)
+        .then(|| format!("is reserved: '{RESERVED}' marks what apvm itself keeps in its cache"))
 }
 
 /// What is in a stored version only when apvm put it there.
@@ -798,8 +817,9 @@ fn shown_version(stored: &str) -> &str {
     stored.strip_suffix(CONTAINER_MARK).unwrap_or(stored)
 }
 
-/// What [`is_safe_version`] accepts, for messages (front ends that check a
-/// version before a build: `apvm wp install --ver`, napi's `installBuild`).
+/// What a version may consist of, for messages. Front ends that check one
+/// before a build (`apvm wp install --ver`, napi's `installBuild`) ask
+/// [`version_defect`], which knows what is reserved too.
 pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max 64 characters)";
 
 /// Reject `version` unless [`is_safe_version`] accepts it.
@@ -809,14 +829,13 @@ pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max
 /// is cut to [`apvm_sites::MAX_PRINTED_CHARS`] characters (`…` marks a cut),
 /// then rendered with [`str::escape_debug`].
 pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
-    if is_safe_version(version) {
+    let Some(defect) = version_defect(version) else {
         return Ok(());
-    }
+    };
     let (kept, cut) = apvm_sites::clipped(version);
-    if is_reserved(version) {
+    if has_safe_form(version) {
         return Err(Error::Build(format!(
-            "Version '{}{cut}' for project '{project}' is reserved: '{RESERVED}' marks what \
-             apvm itself keeps in its cache. Use another version.",
+            "Version '{}{cut}' for project '{project}' {defect}. Use another version.",
             kept.escape_debug()
         )));
     }
@@ -1352,8 +1371,9 @@ impl<'a> BuildCommand<'a> {
     /// Execute the build described by `request`, with automatic ref detection.
     ///
     /// Orchestrates the phases and delegates the work (all private helpers):
-    /// 1. Registry lookup + platform-support check (for a container build:
-    ///    [`container_possible`](crate::container_possible)) + private-repo auth check
+    /// 1. Registry lookup + platform-support check (for a build in a
+    ///    container: whether that is possible; after step 3 if it
+    ///    [may be a download](crate::may_download_release)) + private-repo auth check
     ///    (all fail-fast, before any network or git work). Every later step
     ///    reads the repository identity from one `BuildTarget` (the
     ///    project's registry repository, `BuildTarget::registry`).
@@ -1416,7 +1436,8 @@ impl<'a> BuildCommand<'a> {
     /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for an
     /// untrusted fork PR the request does not approve (step 4).
     /// [`Error::Container`] for a build in a container that is not possible
-    /// (before any work), or could not start or gave no usable zip. Local builds: see
+    /// (before any work, or once a version turned out to be no release; never
+    /// for a release), or could not start or gave no usable zip. Local builds: see
     /// `local_build::run_local_build` ([`Error::LocalRepo`],
     /// [`Error::LocalRepoNotTrusted`], …). Another repository:
     /// [`Error::InvalidSourceRepo`], [`Error::SourceRepoNotFound`],
@@ -1504,7 +1525,18 @@ impl<'a> BuildCommand<'a> {
         // BEFORE any network or git work. An unsupported host (e.g. Imagify on
         // Windows, whose packaging script needs a Unix toolchain) gets an
         // instant, actionable error instead of failing deep inside the build.
-        self.ensure_possible(&request, project_info)?;
+        // What a container cannot do only counts for a build: what may be a
+        // download waits until that is known (3c).
+        let checks_later = request.container.is_some()
+            && container::may_download_release(
+                project_info,
+                &request.git_ref,
+                request.local.as_ref(),
+                request.from_repo.as_ref(),
+            );
+        if !checks_later {
+            self.ensure_possible(&request, project_info)?;
+        }
 
         // For most builders the caller's version is spliced into shell-executed
         // build commands, so reject an unsafe one here — before any clone —
@@ -1574,6 +1606,11 @@ impl<'a> BuildCommand<'a> {
             return self
                 .download_release(&request, project_info, &target, tag, reporter, warm_cache)
                 .await;
+        }
+
+        // 3c. No release of that name: it is a build after all.
+        if checks_later {
+            self.ensure_possible(&request, project_info)?;
         }
 
         // 4. Resolve the reference to a concrete commit before cloning, and
@@ -4252,6 +4289,11 @@ mod tests {
                 assert_eq!(is_safe_version(&stored), !container, "{stored}");
             }
         }
+        let defect = |version| version_defect(version).unwrap_or_default();
+        assert_eq!(defect("1.0+apvm"), "");
+        assert!(defect("1+apvm-x").starts_with("is reserved: '+apvm-'"));
+        // What it may hold comes first: that is wrong too
+        assert_eq!(defect("1+apvm-;"), format!("must use {SAFE_VERSION_CHARS}"));
         // For later kinds too
         for version in [
             "1+apvm-",
