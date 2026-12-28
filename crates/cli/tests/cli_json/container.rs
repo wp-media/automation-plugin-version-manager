@@ -1,6 +1,8 @@
 //! Samples of `container`, all with a fake engine.
 
-use crate::common::engine::{engine, engine_at_work, engine_with_images, engine_with_users_copies};
+use crate::common::engine::{
+    engine, engine_at_work, engine_with_images, engine_with_users_copies, the_only_engine,
+};
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::Scene;
 
@@ -22,6 +24,14 @@ pub const ROWS: &[Row] = &[
             Sample {
                 case: "not-running",
                 ..sample(not_running, &[])
+            },
+            Sample {
+                case: "not-docker",
+                ..sample(not_docker, &[])
+            },
+            Sample {
+                case: "too-old",
+                ..sample(too_old, &[])
             },
         ],
     ),
@@ -89,6 +99,25 @@ fn empty() -> Option<Scene> {
 fn no_engine() -> Option<Scene> {
     let scene = Scene::bare()?;
     scene.without_system_tools();
+    Some(scene)
+}
+
+/// Docker's program works with a Podman, whose own is not installed.
+fn not_docker() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    scene.without_system_tools();
+    let fake = the_only_engine(scene.sandbox(), "docker");
+    let parts = "Podman Engine;Conmon;OCI Runtime (crun);Engine;";
+    fake.answer("version", &format!("echo 'apvm-server {parts}'"));
+    Some(scene)
+}
+
+/// Only a Podman that is too old is installed.
+fn too_old() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    scene.without_system_tools();
+    let fake = the_only_engine(scene.sandbox(), "podman");
+    fake.answer("--version", "echo 'podman version 3.4.4'");
     Some(scene)
 }
 

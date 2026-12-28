@@ -127,7 +127,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
-| `container_unavailable` | `build --container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer or refuses the user, or apvm runs in a container |
+| `container_unavailable` | `build --container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
 | `container_failed` | `build` in a container: the plugin has none, its image or container failed, no space, no usable zip, or its PHP is too new for this apvm. A build command that fails is `build_failed` |
 | `internal_error` | should not happen |
 
@@ -298,8 +298,9 @@ Image
 ```
 
 - `status` always exits 0. `problem` says why no engine can be used: `reason` is
-  `insideContainer` (then `inside: true`), `noEngine`, `notRunning`, `noPermission`, or another one: more may
-  come, so treat one you do not know like `notRunning` and show `message`;
+  `insideContainer` (then `inside: true`), `noEngine`, `notRunning`, `noPermission`,
+  `notDocker` (`docker` works with Podman or another engine) or `tooOld` (Podman before 4.0). More may
+  come: `message` says what to do;
   `engine` is then the one the problem is about, if any, and `images` is `[]`. `clean`
   fails instead (`container_unavailable`).
 - `other_engine` is installed too, and not looked at. `address` may be another machine's

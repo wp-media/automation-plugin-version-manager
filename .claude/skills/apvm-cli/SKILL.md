@@ -671,7 +671,8 @@ The images apvm makes in Docker or Podman for builds
   Only that one is looked at (for the other: set `container-engine`, then run it again);
   `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
   `Address:` may be another machine (no user shown): `clean` removes there.
-  Podman before 4.0 is refused when `CONTAINER_HOST` or `CONTAINER_CONNECTION` is set: it ignores them.
+  Never used: a Podman before 4.0, and a `docker` that works with another engine, such as Podman's
+  service (`DOCKER_HOST`, Podman Desktop's Docker compatibility): then Podman's own program is, if installed.
 - `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
   image in use (by any container) and its base, what may just be being made (under 10 minutes
   old). Run `clean` again later. This is no failure (exit 0).
@@ -1106,7 +1107,8 @@ identity (see the probe under `apvm site`). Full reference:
 - **Install a build** (`<PLUGIN> <GIT_REF>`, as `apvm build`; with or
   without zips): `--variants` required for a plugin with several
   (`invalid_input` otherwise; `pro-de,pro-en` → `variant_conflict`),
-  checked before any site; a `--zip` of a slug the build installs too is
+  checked before any site, as is whether this platform can build it (Imagify on
+  Windows: `build_failed`); a `--zip` of a slug the build installs too is
   `variant_conflict` before any site; a `<PLUGIN>` ending in `.zip` hints
   `--zip`. Shown as `Source   backwpup pro-en · PR #123 (built after
   confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
@@ -1410,7 +1412,7 @@ token never breaks a public build's clone.
 |------------|---------------|----------------------|------------------|-------------------|---------------------------------------------------------|
 | `backwpup` | Required, defaults to `9.99.99` | `free`, `pro-de`, `pro-en` | `free, pro-en`   | `free` → `backwpup`; `pro-de`, `pro-en` → `backwpup-pro` (marker: `inc/Pro/License/License.php`) | Private. Supports GitHub Release downloads (`release:`). Free and pro form a family (conflict when both active, shared data). |
 | `wp-rocket`| Optional      | _(none)_             | _(all)_          | `wp-rocket`       | Public. `--ver` rewrites source version into the artifact. The only one that takes `--license <NAME>`. |
-| `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. Imagify publishes git tags but no release assets — build from the tag instead of `release:`. |
+| `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. apvm downloads none of its releases (few have a zip) — build from the tag instead of `release:`. Not built on Windows: use macOS, Linux or WSL. |
 
 ---
 

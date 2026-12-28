@@ -55,6 +55,21 @@ pub enum Error {
         detail: Shown,
     },
 
+    /// Docker's program works with another engine, or does not tell with which:
+    /// then nobody knows what a container gets of the machine.
+    #[error("{}", not_docker(server.as_ref()))]
+    NotDocker {
+        /// What the engine calls itself, such as `Podman Engine`.
+        server: Option<Shown>,
+    },
+
+    /// A Podman without all options that a build needs.
+    #[error("podman {version} is too old: container builds need Podman 4.0 or newer, or Docker")]
+    TooOld {
+        /// Its version.
+        version: Shown,
+    },
+
     /// An image could not be made.
     #[error(
         "the build image could not be made ({engine}, PHP {php}): {detail}{}",
@@ -173,6 +188,8 @@ impl Error {
             Self::NoEngine { .. } => "noEngine",
             Self::NotRunning { .. } => "notRunning",
             Self::NoPermission { .. } => "noPermission",
+            Self::NotDocker { .. } => "notDocker",
+            Self::TooOld { .. } => "tooOld",
             Self::Image { .. } => "image",
             Self::Start { .. } => "start",
             Self::HostMounts { .. } => "hostMounts",
@@ -192,7 +209,9 @@ impl Error {
             Self::InsideContainer
             | Self::NoEngine { .. }
             | Self::NotRunning { .. }
-            | Self::NoPermission { .. } => "container_unavailable",
+            | Self::NoPermission { .. }
+            | Self::NotDocker { .. }
+            | Self::TooOld { .. } => "container_unavailable",
             _ => "container_failed",
         }
     }
@@ -203,7 +222,8 @@ impl Error {
     pub const fn engine(&self) -> Option<Kind> {
         match self {
             Self::NoEngine { wanted } => *wanted,
-            Self::NoPermission { .. } => Some(Kind::Docker),
+            Self::NoPermission { .. } | Self::NotDocker { .. } => Some(Kind::Docker),
+            Self::TooOld { .. } => Some(Kind::Podman),
             Self::NotRunning { engine, .. }
             | Self::Image { engine, .. }
             | Self::Start { engine, .. }
@@ -281,6 +301,31 @@ fn no_engine(wanted: Option<Kind>) -> String {
         Some(engine) => format!(
             "the chosen container engine {engine} is not installed \
              ('{engine}' is not on PATH): install it, or choose no engine"
+        ),
+    }
+}
+
+/// The text of [`Error::NotDocker`].
+///
+/// # Arguments
+///
+/// * `server` - What the engine calls itself
+fn not_docker(server: Option<&Shown>) -> String {
+    const LEAD_BACK: &str = "let docker work with Docker (DOCKER_HOST, docker context)";
+    match server {
+        Some(name) if name.as_str().starts_with("Podman") => format!(
+            "docker works with Podman here, not with Docker, and a container build would lack a \
+             part of what keeps it apart from this machine: use Podman's own program (install \
+             'podman', or choose it), or {LEAD_BACK}"
+        ),
+        Some(name) => format!(
+            "docker works with another engine here, not with Docker ({name}), and a container \
+             build needs Docker or Podman: install one of them, or {LEAD_BACK}"
+        ),
+        None => format!(
+            "docker does not tell which engine it works with (one for Windows containers does \
+             not either), and a container build needs Docker or Podman: install one of them, \
+             or {LEAD_BACK}"
         ),
     }
 }
@@ -487,6 +532,30 @@ mod tests {
                 ),
             ),
             (
+                Error::NotDocker { server: Some(Shown::line("Podman Engine")) },
+                "notDocker",
+                Some(docker),
+                "docker works with Podman here, not with Docker, and a container build would lack a part of what keeps it apart from this machine: use Podman's own program (install 'podman', or choose it), or let docker work with Docker (DOCKER_HOST, docker context)".into(),
+            ),
+            (
+                Error::NotDocker { server: Some(Shown::line("contain\u{7}erd")) },
+                "notDocker",
+                Some(docker),
+                "docker works with another engine here, not with Docker (contain\\u{7}erd), and a container build needs Docker or Podman: install one of them, or let docker work with Docker (DOCKER_HOST, docker context)".into(),
+            ),
+            (
+                Error::NotDocker { server: None },
+                "notDocker",
+                Some(docker),
+                "docker does not tell which engine it works with (one for Windows containers does not either), and a container build needs Docker or Podman: install one of them, or let docker work with Docker (DOCKER_HOST, docker context)".into(),
+            ),
+            (
+                Error::TooOld { version: Shown::line("3.4.4") },
+                "tooOld",
+                Some(podman),
+                "podman 3.4.4 is too old: container builds need Podman 4.0 or newer, or Docker".into(),
+            ),
+            (
                 image(docker, ImageCause::DownloadLimit),
                 "image",
                 Some(docker),
@@ -625,8 +694,15 @@ mod tests {
     #[test]
     fn only_a_missing_engine_is_unavailable() {
         for (error, reason, ..) in every_error() {
-            let unavailable =
-                ["insideContainer", "noEngine", "notRunning", "noPermission"].contains(&reason);
+            let unavailable = [
+                "insideContainer",
+                "noEngine",
+                "notRunning",
+                "noPermission",
+                "notDocker",
+                "tooOld",
+            ]
+            .contains(&reason);
             let code = if unavailable {
                 "container_unavailable"
             } else {

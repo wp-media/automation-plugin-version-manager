@@ -160,7 +160,7 @@ engine, but a build ends when less than 1 GiB is free.
   other. A cached one asks no engine (`Container: yes`: the cache knows no more).
 - **A release is only downloaded:** no container, engine or image for `release:…`, nor for a bare
   version (`5.6.8`) that has a release.
-- **No engine, or it does not answer:** the build fails and says why, also when a container is only
+- **No engine that can be used:** the build fails and says why, also when a container is only
   the default: it is never built on the system instead.
 - **apvm in a container itself** starts no other one: `--container` is refused; with
   `container true` it builds there (`Note: apvm runs in a container itself, so it builds here`).
@@ -670,11 +670,13 @@ apvm container clean              # remove apvm's images, leftover containers an
 ```
 
 **Engine:** the one that [`container-engine`](#config-command) names; else Docker, or Podman if
-Docker is not installed or cannot be used. One engine is looked at, the output names it, and the other one if that is installed too. `status` makes
-nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit 1).
+Docker is not installed or cannot be used. One engine is looked at, the output names it, and the
+other one if that is installed too. `status` makes nothing and exits 0 also without an engine,
+telling why there is none; `clean` fails then (exit 1).
 To clean the other one: `apvm config set container-engine podman`, then `apvm container clean`.
-A Podman before 4.0 ignores `CONTAINER_HOST` and `CONTAINER_CONNECTION`: with one of them set it is
-not used, as it would work with another engine than you named.
+Never used: a Podman before 4.0, which lacks options that keep a build apart from your machine; and a
+`docker` that works with another engine, such as Podman's service (`DOCKER_HOST`, Podman Desktop's
+"Docker compatibility"), as Podman takes those options from its own program only.
 For a remote engine both print its address, without the user: `clean` removes there, without asking.
 An engine that hangs is given up (10 s to answer at all). Inside a container no engine is asked.
 
@@ -1065,7 +1067,8 @@ network-wide`) and leaves other sites' own activations off (note).
 `install <PLUGIN> <GIT_REF>` installs an apvm build (alone or with
 zips): the variant rules are checked before any site from apvm's
 registry alone (`--variants` required for BackWPup; `pro-de,pro-en` is
-`variant_conflict`, as is a `--zip` of a slug the build installs), the
+`variant_conflict`, as is a `--zip` of a slug the build installs), and so is
+whether this platform can build the plugin (Imagify cannot be built on Windows); the
 output starts with `Source   backwpup pro-en · PR #123 (built after
 confirmation; cache used when possible)`, and the plan installs the slugs
 the builder declares. The build (cache-aware, shown like `apvm build`: header,

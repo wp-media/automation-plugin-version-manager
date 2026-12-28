@@ -36,7 +36,7 @@ pub enum ContainerAction {
     /// Show the engine apvm uses, and its images there with their sizes
     ///
     /// The engine is the one that `container-engine` in config names, else
-    /// Docker or, if that does not answer, Podman. Exits 0 also when there is
+    /// Docker or, if that cannot be used, Podman. Exits 0 also when there is
     /// none.
     Status,
     /// Remove apvm's images, and its leftover containers and volumes
@@ -202,10 +202,10 @@ fn engine_lines(used: &Used, wanted: Option<Kind>) -> String {
         let _ = writeln!(text, "  Address: {address}");
     }
     if let Some(other) = used.other {
-        // Docker is asked first: it is the other one only if it cannot be used,
-        // or if the user chose Podman, when nobody asked it
+        // Docker is asked first: it is the other one only if it failed, or if
+        // the user chose Podman, when nobody asked it
         let silent = if other == Kind::Docker && wanted.is_none() {
-            ", but does not answer"
+            ", but cannot be used"
         } else {
             ""
         };

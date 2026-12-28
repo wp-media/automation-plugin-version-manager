@@ -134,10 +134,10 @@ fn the_repository_goes_to_the_build_and_the_run_log() {
     let args = parse(&[
         "-s",
         "shop",
-        "imagify",
+        "wp-rocket",
         "pr:12",
         "--from-repo",
-        "Someone/imagify-plugin",
+        "Someone/wp-rocket",
         "--dry-run",
     ])
     .expect("parses");
@@ -156,12 +156,12 @@ fn the_repository_goes_to_the_build_and_the_run_log() {
     let request = packager.expect("a build").request().clone();
     assert_eq!(
         request.from_repo.as_ref().map(|repo| repo.full_name()),
-        Some("Someone/imagify-plugin".to_string())
+        Some("Someone/wp-rocket".to_string())
     );
     assert_eq!(request.local, None);
     assert_eq!(notes.log, [request.log_line()]);
     assert!(
-        notes.log[0].ends_with(" repo 'Someone/imagify-plugin'"),
+        notes.log[0].ends_with(" repo 'Someone/wp-rocket'"),
         "{}",
         notes.log[0]
     );

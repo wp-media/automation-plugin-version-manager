@@ -19,8 +19,8 @@
 #                    call fails (status 97). It is still recorded: a test
 #                    that wants no call checks that `calls` is empty.
 #
-# Without an answer: `--version`, `context inspect` and `ps` answer as a
-# healthy engine, `run` holds, everything else fails with status 125.
+# Without an answer: `--version`, `context inspect`, `ps` and `version` answer
+# as a healthy engine, `run` holds, everything else fails with status 125.
 #
 # For answers: `hold WORD` prints WORD and reads stdin to its end, as the first
 # process of apvm's containers does.
@@ -84,6 +84,7 @@ case $name in
 	;;
 context-inspect) echo 'apvm-context default unix:///var/run/docker.sock' ;;
 ps) ;;
+version) echo 'apvm-server Engine;containerd;runc;docker-init;' ;;
 run) hold ready ;;
 *) fail "no answer for: $*" 125 ;;
 esac

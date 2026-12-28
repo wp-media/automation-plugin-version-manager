@@ -514,7 +514,7 @@ pub struct BuildPackageRequest {
     /// nothing that is built. Default `false`.
     pub check_php: bool,
     /// Build in a container (as [`BuildRequest::container`]). Default `None`.
-    /// A front end that runs the steps itself calls [`Self::check_container`]
+    /// A front end that runs the steps itself calls [`Self::check_possible`]
     /// before it contacts any site.
     pub container: Option<ContainerRequest>,
 }
@@ -649,12 +649,12 @@ impl BuildPackageRequest {
         refuse_install_in_cache(&std::env::temp_dir(), cache_dir)
     }
 
-    /// Check that a build in a [`container`](Self::container) is possible. A
-    /// front end that runs the steps itself calls this before it contacts any
-    /// site. Does nothing without a container, and for what may be the
-    /// download of a release ([`may_download_release`]): a version without
-    /// one is refused by the build, after the plan but before any site is
-    /// changed.
+    /// Check that the project can be built where this request wants it: on this
+    /// platform, or in a [`container`](Self::container). A front end that runs
+    /// the steps itself calls this before it contacts any site. Does nothing
+    /// for what may be the download of a release ([`may_download_release`]),
+    /// which needs neither: a version without one is refused by the build,
+    /// after the plan but before any site is changed.
     ///
     /// # Arguments
     ///
@@ -662,16 +662,17 @@ impl BuildPackageRequest {
     ///
     /// # Errors
     ///
-    /// [`Error::ProjectNotFound`]; [`Error::Container`] when apvm runs in a
-    /// container itself, or the project has no container build.
-    pub fn check_container(&self, registry: &ProjectRegistry) -> Result<()> {
-        if self.container.is_none() {
-            return Ok(());
-        }
+    /// [`Error::ProjectNotFound`]; without a container
+    /// [`Error::PlatformUnsupported`]; with one [`Error::Container`] when apvm
+    /// runs in a container itself, or the project has no container build.
+    pub fn check_possible(&self, registry: &ProjectRegistry) -> Result<()> {
         let project = registry.get(&self.project)?;
         let (local, other) = (self.local.as_ref(), self.from_repo.as_ref());
         if may_download_release(project, &self.git_ref, local, other) {
             return Ok(());
+        }
+        if self.container.is_none() {
+            return project.builder.ensure_platform_supported();
         }
         container_possible(project)
     }
@@ -1731,7 +1732,7 @@ impl Apvm {
     /// [`Error::Config`] for a time limit of zero
     /// ([`BuildPackageRequest::limits`]),
     /// [`BuildPackageRequest::check_license`]'s,
-    /// [`BuildPackageRequest::check_container`]'s and the variant rules, all before any site is
+    /// [`BuildPackageRequest::check_possible`]'s and the variant rules, all before any site is
     /// contacted; the planner's refusal; the build's errors; `bind`'s refusal;
     /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
     ///
@@ -1749,7 +1750,7 @@ impl Apvm {
         let build = &request.build;
         build.limits.check()?;
         build.check_license(&self.registry, self.cache_dir())?;
-        build.check_container(&self.registry)?;
+        build.check_possible(&self.registry)?;
         let hints = self.plugin_hints()?;
         let selection = self.selection(&build.project, &build.variants, &hints)?;
         let packager = ApvmPackager {

@@ -232,7 +232,7 @@ apvm build backwpup release:previous-latest
 |------------|---------|-------------|
 | `backwpup` | ✅      | ✅ (downloads pre-built assets) |
 | `wp-rocket`| ✅      | ❌ (no pre-built assets published) |
-| `imagify`  | ✅      | ❌ (publishes tags but no downloadable assets — use `tag:` instead) |
+| `imagify`  | ✅      | ❌ (few of its releases have a zip, so apvm downloads none — use `tag:` instead) |
 
 ## How resolution is reported
 

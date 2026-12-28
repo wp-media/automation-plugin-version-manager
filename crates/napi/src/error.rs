@@ -842,6 +842,7 @@ mod tests {
             apvm_core::Error::ReleasesNotAvailable {
                 project: "wp-rocket".to_string(),
                 tag: "v9".to_string(),
+                unsupported: None,
             },
             apvm_core::Error::Storage(apvm_storage::Error::InvalidInput {
                 what: "project",

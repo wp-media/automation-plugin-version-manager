@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "container": {
+    "inside": false,
+    "engine": "docker",
+    "context": null,
+    "address": null,
+    "other_engine": null,
+    "problem": {
+      "reason": "notDocker",
+      "message": "docker works with Podman here, not with Docker, and a container build would lack a part of what keeps it apart from this machine: use Podman's own program (install 'podman', or choose it), or let docker work with Docker (DOCKER_HOST, docker context)"
+    },
+    "images": [],
+    "leftover_containers": 0,
+    "leftover_volumes": 0,
+    "bytes": "<BYTES>"
+  }
+}

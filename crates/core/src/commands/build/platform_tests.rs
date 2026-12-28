@@ -13,7 +13,7 @@ use super::{AssetDownloading, BuildCommand, BuildOutput, BuildRequest};
 use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
 use crate::build::progress::{BuildEvent, BuildStep, ClosureReporter};
 use crate::build::{ArtifactOrigin, BuildContext};
-use crate::commands::LocalSource;
+use crate::commands::{ContainerRequest, LocalSource};
 use crate::error::{Error, Result};
 use crate::git::GitHubRepo;
 use crate::github::ReleaseAsset;
@@ -179,4 +179,14 @@ async fn a_project_without_releases_has_nothing_to_download() {
         matches!(refused, Err(Error::ReleasesNotAvailable { .. })),
         "{refused:?}"
     );
+    // The advice is for where it can be built
+    let text = refused.unwrap_err().to_string();
+    let elsewhere = "Building 'test' is not supported on here.\nBuild it elsewhere.\n\nThere, use";
+    assert!(text.contains(elsewhere), "{text}");
+    // A container needs nothing of the platform
+    let request = setup
+        .at("release:v1.0.0")
+        .container(Some(ContainerRequest::new()));
+    let text = setup.run(request, false).await.unwrap_err().to_string();
+    assert!(text.contains("'test'.\n\nUse a git reference"), "{text}");
 }

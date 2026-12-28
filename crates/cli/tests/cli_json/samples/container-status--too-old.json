@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "container": {
+    "inside": false,
+    "engine": "podman",
+    "context": null,
+    "address": null,
+    "other_engine": null,
+    "problem": {
+      "reason": "tooOld",
+      "message": "podman 3.4.4 is too old: container builds need Podman 4.0 or newer, or Docker"
+    },
+    "images": [],
+    "leftover_containers": 0,
+    "leftover_volumes": 0,
+    "bytes": "<BYTES>"
+  }
+}

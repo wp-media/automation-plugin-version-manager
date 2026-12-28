@@ -34,7 +34,8 @@ pub struct Project {
     /// anonymously, since GitHub refuses a bad token even on a public
     /// repository.
     pub is_private: bool,
-    /// Whether this project publishes GitHub Releases with downloadable assets.
+    /// Whether apvm downloads this project's GitHub Releases: only if each
+    /// carries the zips of a build.
     ///
     /// When `true`, the `release:` prefix and automatic release detection
     /// are enabled for this project. When `false`, `release:` returns a
@@ -96,8 +97,8 @@ impl ProjectRegistry {
 
         // Imagify is a public repository whose version lives in the
         // `imagify.php` plugin header (auto-detected, or overridden into source
-        // when `--ver` is passed). Its GitHub Releases carry no downloadable
-        // assets (distribution goes to WordPress.org SVN), so `has_releases` is
+        // when `--ver` is passed). Only a few of its GitHub Releases carry a
+        // zip (distribution goes to WordPress.org SVN), so `has_releases` is
         // false: a specific released version is built from its tag
         // (e.g. `tag:v2.3.0`) rather than downloaded.
         registry.register(Project {
@@ -299,8 +300,8 @@ mod tests {
         assert_eq!(project.owner, "wp-media");
         assert_eq!(project.default_branch, DEFAULT_BRANCH_NAME);
         // Public repo whose version is in imagify.php (optional: auto-detected,
-        // or overridden into source when --ver is passed), with no downloadable
-        // release assets.
+        // or overridden into source when --ver is passed), whose releases are
+        // not downloaded.
         assert!(!project.is_private);
         assert!(!project.has_releases);
         assert!(

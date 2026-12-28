@@ -604,7 +604,8 @@ const CGROUPNS: &str = "--cgroupns=private";
 /// drops every limit), `env_host`, `env`. `--no-hosts` keeps the names in this
 /// machine's `/etc/hosts` out, and the empty `/run/secrets` what distributions
 /// mount there with `mounts.conf`, such as Red Hat's subscription. For what no
-/// option undoes: [`Container::added_mounts`]. Needs Podman 4.
+/// option undoes: [`Container::added_mounts`]. Needs Podman 4, and Podman's own
+/// program: [`Engine::find`] refuses everything else.
 ///
 /// # Arguments
 ///
