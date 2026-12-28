@@ -183,7 +183,10 @@ did`. Use an `ssh://` address, or run apvm in WSL. Docker Desktop is not affecte
   the default: it is never built on the system instead.
 - **apvm in a container itself** starts no other one: `--container` is refused; with
   `container true` it builds there (`Note: apvm runs in a container itself, so it builds here`).
-- **Ctrl-C, a time limit or a killed apvm** end the container; it leaves nothing but the image.
+- **Ctrl-C, a time limit or a killed apvm** end the container; the engine keeps nothing but images.
+  After Ctrl-C or a kill the build's folder stays on your system, as that of a build without a container
+  does: `<plugin>-…` in the temporary directory, with the checkout and, if it came while they were fetched
+  or packed, the private libraries, which only you can read. Delete it yourself.
 - **An apvm before 3.10** does not know the two keys: it builds on the system, and its
   `apvm config set` or `unset` removes them from the file. The `Container:` line shows how a zip was
   built.
@@ -747,7 +750,9 @@ To clean the other one: `apvm config set container-engine podman`, then `apvm co
 Never used: a Podman before 4.0, which lacks options that keep a build apart from your machine; and a
 `docker` that works with another engine, such as Podman's service (`DOCKER_HOST`, Podman Desktop's
 "Docker compatibility"), as Podman takes those options from its own program only.
-For a remote engine both print its address, without the user: `clean` removes there, without asking.
+For a remote engine both print its address, without the user, or `Address: unknown, it may be another
+machine's` when Podman does not tell for sure: `clean` removes there, without asking. A build tells it
+with `--verbose` (`Preparing the container (podman at ssh://…, PHP 7.4)`): the sources go there.
 An engine that hangs is given up (10 s to answer at all). Inside a container no engine is asked.
 
 **`clean` removes,** and names, every image of apvm's (label `dev.apvm.image`, name
@@ -762,9 +767,9 @@ The next build in a container makes its image again.
 (the user's own too) with its base, and what an apvm may just be making (images without a
 name, or a base alone, younger than 10 minutes); and what the engine did not remove, a volume
 too, with its words. Your own containers, volumes, build cache and images stay, also what you
-made of apvm's with `docker commit`. Two kinds of images cannot be told from apvm's, and go unless a container uses them: **one without a name built `FROM` apvm's, and a
-pinned `alpine` or `php` pulled by its digest and never tagged.** A tag keeps both. A build that
-starts in the same moment may fail for its missing image: run it again.
+made of apvm's with `docker commit` or `FROM` one, with a name or without. One kind cannot be told from
+apvm's, and goes unless a container uses it: **a pinned `alpine` or `php` pulled by its digest and never
+tagged.** A tag keeps it. A build that starts in the same moment may fail for its missing image: run it again.
 
 `apvm uninstall` tells when such images stay (it asks for 5 s at most), with the engine's
 `image rm` command that removes exactly those when apvm is gone.

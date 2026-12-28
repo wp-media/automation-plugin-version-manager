@@ -357,3 +357,57 @@ async fn what_the_user_copies_from_a_container_of_apvms_stays() {
     clean(kind, &[], false).await.expect("the rest goes");
     assert_eq!(all(&engine).await, empty);
 }
+
+/// An image without a name that somebody made of one of apvm's has all of its
+/// labels. Only the history tells them apart.
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn what_the_user_builds_on_an_image_of_apvms_stays_without_a_name() {
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let kind = Some(engine.kind());
+    start_over(&engine).await;
+    let empty = all(&engine).await;
+    let php = format!("docker.io/library/php@{}", Php::V7_4.digest());
+    run(&engine, &["pull", "-q", &php]).await;
+    let committed = async |from: &str, labels: &[&str]| {
+        let container = run(&engine, &["run", "-d", from, "true"]).await;
+        run(&engine, &["wait", &container]).await;
+        let changes = labels.iter().flat_map(|label| ["--change", label]);
+        let commit: Vec<&str> = ["commit"].into_iter().chain(changes).collect();
+        let id = run(&engine, &[&commit[..], &[&container]].concat()).await;
+        run(&engine, &["rm", "-v", &container]).await;
+        id.lines().last().unwrap_or_default().to_string()
+    };
+    // As a making leaves one whose name another apvm took
+    let history = run(&engine, &["image", "history", "-q", &php]).await;
+    let steps = format!("LABEL dev.apvm.history={}", history.lines().count() + 1);
+    let labels = [
+        "LABEL dev.apvm.image=0123",
+        "LABEL dev.apvm.container=",
+        &steps,
+    ];
+    let ours = committed(&php, &labels).await;
+    // One with others on it is not even listed
+    let ground = committed(&php, &labels).await;
+    let users = committed(&ground, &[]).await;
+    let users_label = committed(&ground, &["LABEL its=users"]).await;
+
+    let found = status(kind, &[]).await;
+    println!("{found:#?}");
+    let nameless = found.images.iter();
+    let nameless: Vec<&str> = nameless
+        .filter(|image| image.purpose == Purpose::Nameless)
+        .map(|image| image.name.trim_start_matches("sha256:"))
+        .collect();
+    assert_eq!(nameless, [ours.trim_start_matches("sha256:")]);
+
+    for id in [&users, &users_label, &ours] {
+        run(&engine, &["image", "rm", id]).await;
+    }
+    // Docker removes it with the last one on it, Podman does not
+    let rest = apvm_process::output(engine.command().args(["image", "rm", &ground])).await;
+    rest.expect("the engine's program");
+    clean(kind, &[], false).await.expect("the download goes");
+    assert_eq!(all(&engine).await, empty);
+}

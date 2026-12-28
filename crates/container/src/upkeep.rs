@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use crate::engine::PODMAN_CONNECTION;
 use crate::error::{Error, Result};
 use crate::image::calls::answer;
 use crate::image::tidy;
@@ -44,7 +43,7 @@ const ASK_LIMIT: Duration = Duration::from_secs(30);
 /// * `wanted`, `credentials` - As for [`Engine::find`]
 pub async fn status(wanted: Option<Kind>, credentials: &[&str]) -> Status {
     let found = async {
-        let engine = located(wanted, credentials).await?;
+        let engine = usable(inside_container(), wanted, credentials).await?;
         let contents = Contents::of(&engine).await?;
         Ok((Used::of(&engine), contents))
     };
@@ -109,25 +108,8 @@ async fn stored(engine: &Engine) -> Option<Stored> {
 /// - [`Error::NotRunning`] when the engine stops answering; it says so when
 ///   something may have gone by then
 pub async fn clean(wanted: Option<Kind>, credentials: &[&str], dry_run: bool) -> Result<Cleaned> {
-    let engine = located(wanted, credentials).await?;
+    let engine = usable(inside_container(), wanted, credentials).await?;
     clean_with(&engine, dry_run).await
-}
-
-/// The engine, if apvm may use one here, with the address of a remote Podman:
-/// for who tells the user which engine it is.
-///
-/// # Arguments
-///
-/// * `wanted`, `credentials` - As for [`Engine::find`]
-///
-/// # Errors
-///
-/// Those of [`clean`].
-async fn located(wanted: Option<Kind>, credentials: &[&str]) -> Result<Engine> {
-    let mut engine = usable(inside_container(), wanted, credentials).await?;
-    let connection = std::env::var(PODMAN_CONNECTION).ok();
-    engine.locate(connection.as_deref()).await;
-    Ok(engine)
 }
 
 /// The engine, if apvm may use one here.
@@ -181,6 +163,7 @@ impl Used {
             kind: engine.kind(),
             context: engine.context().cloned(),
             address: engine.address().cloned(),
+            is_elsewhere: engine.is_elsewhere(),
             other,
             other_problem: other.and_then(|_| engine.passed_over().cloned()),
         }

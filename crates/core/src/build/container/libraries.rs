@@ -29,7 +29,7 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::WORK;
-use crate::build::fs::naming;
+use crate::build::fs::{naming, private_dir_in};
 use crate::build::plugins::PrivateLibrary;
 use crate::error::{Error, Result};
 use crate::git::private::{FetchError, History, fetch};
@@ -55,7 +55,8 @@ pub(super) use archives::{Archive, named_by};
 ///
 /// # Returns
 ///
-/// The folder, removed on drop.
+/// The folder, on Unix for its owner only, as the workspace may be one that all
+/// can read. Removed on drop.
 ///
 /// # Errors
 ///
@@ -73,9 +74,7 @@ pub(super) async fn prepare(
         true => History::DefaultBranchAndTags,
         false => History::All,
     };
-    let folder = tempfile::Builder::new()
-        .prefix("private-")
-        .tempdir_in(workspace)
+    let folder = private_dir_in("private-", workspace)
         .map_err(|error| naming("Failed to create a folder in", workspace, &error))?;
     let root = folder.path();
     for library in libraries {

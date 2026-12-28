@@ -12,6 +12,11 @@ use crate::{Kind, Php};
 /// The label of every image apvm makes; its value is [`hash`].
 pub(super) const LABEL: &str = "dev.apvm.image";
 
+/// The label with the number of steps in an image's history
+/// ([`Part::history`]). What somebody makes of the image has this label too,
+/// and a step more.
+pub(super) const HISTORY: &str = "dev.apvm.history";
+
 /// The name of every image apvm makes, before the tag.
 pub(super) const REPOSITORY: &str = "localhost/apvm-build";
 
@@ -43,7 +48,7 @@ pub(super) const HOLD: &str = "echo up; read -t 3600 -r _";
 /// The line [`HOLD`] prints when it is ready.
 pub(super) const READY: &str = "up";
 
-/// What `commit` changes besides [`LABEL`]. The container's label goes, or
+/// What `commit` changes besides [`LABEL`] and [`HISTORY`]. The container's label goes, or
 /// containers of the image would have it.
 const CHANGES: [&str; 2] = ["LABEL dev.apvm.container=", r#"CMD ["sh"]"#];
 
@@ -110,6 +115,15 @@ impl Part {
         }
     }
 
+    /// The number of steps in its history: the two of [`ALPINE`], and one for
+    /// each commit.
+    const fn history(self) -> u8 {
+        match self {
+            Self::Base => 3,
+            Self::Php(_) => 4,
+        }
+    }
+
     /// The pinned image it is taken from.
     pub(super) fn source(self) -> String {
         match self {
@@ -129,9 +143,15 @@ pub(crate) fn sources() -> impl Iterator<Item = String> {
 /// change of it makes new ones.
 pub(crate) fn hash() -> String {
     let sources: Vec<String> = sources().collect();
+    let histories = [Part::Base, Part::Php(Php::ALL[0])].map(history_label);
     let scripts = [BASE, PHP_OUT, PHP_IN];
-    let sources = sources.iter().map(String::as_str);
-    hash_of(scripts.into_iter().chain(CHANGES).chain(sources))
+    let made = sources.iter().chain(&histories).map(String::as_str);
+    hash_of(scripts.into_iter().chain(CHANGES).chain(made))
+}
+
+/// The change that gives an image its label [`HISTORY`].
+fn history_label(part: Part) -> String {
+    format!("LABEL {HISTORY}={}", part.history())
 }
 
 /// The first 12 hexadecimal digits of SHA-256 over texts, each with its
@@ -241,8 +261,8 @@ pub(super) fn commit(engine: Kind, container: &str, part: Part) -> Vec<String> {
         // to read that. Docker has no such option, nor needs it
         args.push("-q".to_string());
     }
-    let label = format!("LABEL {LABEL}={}", hash());
-    for change in std::iter::once(label.as_str()).chain(CHANGES) {
+    let labels = [format!("LABEL {LABEL}={}", hash()), history_label(part)];
+    for change in labels.iter().map(String::as_str).chain(CHANGES) {
         args.extend(["--change".to_string(), change.to_string()]);
     }
     args.extend([container.to_string(), part.name()]);
@@ -292,7 +312,8 @@ mod tests {
         let mut texts = vec![BASE, PHP_OUT, PHP_IN];
         texts.extend(CHANGES);
         texts.extend(sources.iter().map(String::as_str));
-        assert_eq!(texts.len(), 3 + 2 + 1 + Php::ALL.len());
+        texts.extend(["LABEL dev.apvm.history=3", "LABEL dev.apvm.history=4"]);
+        assert_eq!(texts.len(), 3 + 2 + 1 + Php::ALL.len() + 2);
         assert_eq!(hash_of(texts), hash());
     }
 
@@ -392,12 +413,14 @@ mod tests {
     }
 
     #[test]
-    fn an_image_has_apvms_label() {
+    fn an_image_has_apvms_labels() {
         let label = format!("LABEL dev.apvm.image={}", hash());
         let expected = [
             "commit",
             "--change",
             &label,
+            "--change",
+            "LABEL dev.apvm.history=3",
             "--change",
             "LABEL dev.apvm.container=",
             "--change",
@@ -410,5 +433,7 @@ mod tests {
         let podmans = commit(Kind::Podman, name, Part::Base);
         assert_eq!(podmans[..2], ["commit", "-q"]);
         assert_eq!(podmans[2..], expected[1..]);
+        let php = commit(Kind::Docker, name, Part::Php(Php::V8_4));
+        assert!(php.contains(&"LABEL dev.apvm.history=4".to_string()));
     }
 }

@@ -65,7 +65,7 @@ const ANSWERS = {
 
 /** How it answers with a store: the scripts that `FakeEngine::store` uses too. */
 const STORE = Object.fromEntries(
-  ['image-ls', 'image-inspect', 'image-rm', 'ps', 'volume', 'rm'].map((call) => [
+  ['image-ls', 'image-inspect', 'image-history', 'image-rm', 'ps', 'volume', 'rm'].map((call) => [
     call,
     readFileSync(join(ROOT, 'tests/support/fake-engine-store', call), 'utf8'),
   ]),

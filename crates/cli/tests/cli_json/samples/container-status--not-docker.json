@@ -5,6 +5,7 @@
     "engine": "docker",
     "context": null,
     "address": null,
+    "remote": null,
     "other_engine": null,
     "other_problem": null,
     "problem": {

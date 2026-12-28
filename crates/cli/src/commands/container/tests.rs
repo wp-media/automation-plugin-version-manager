@@ -14,6 +14,7 @@ fn used(kind: Kind, other: Option<Kind>) -> Used {
         kind,
         context: Some(Shown::line("prod\nx")),
         address: Some(Shown::line("ssh://qa:pw@example.test")),
+        is_elsewhere: true,
         other,
         other_problem: None,
     }
@@ -66,7 +67,7 @@ fn inside_a_container_status_says_so_and_clean_is_refused() {
         document["container"],
         json!({
             "inside": true, "engine": null, "context": null, "address": null,
-            "other_engine": null, "other_problem": null,
+            "remote": null, "other_engine": null, "other_problem": null,
             "problem": {"reason": "insideContainer", "message": Error::InsideContainer.to_string()},
             "images": [], "leftover_containers": 0, "leftover_volumes": 0, "bytes": 0,
         })
@@ -116,6 +117,21 @@ fn an_engine_elsewhere_is_told_without_its_user() {
     let engine = &document["container"];
     assert_eq!(engine["context"], "prod\\u{a}x");
     assert_eq!(engine["address"], "ssh://[REDACTED]@example.test");
+    assert_eq!(engine["remote"], true);
+}
+
+#[test]
+fn an_engine_at_an_unknown_address_may_be_elsewhere() {
+    let told = |is_elsewhere| {
+        engine_lines(&Used {
+            context: None,
+            address: None,
+            is_elsewhere,
+            ..used(Kind::Podman, None)
+        })
+    };
+    let unknown = "  Address: unknown, it may be another machine's\n";
+    assert_eq!((told(true).as_str(), told(false).as_str()), (unknown, ""));
 }
 
 #[test]

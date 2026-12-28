@@ -238,7 +238,7 @@ The CLI's settings (`apvm config set container …`) are not read.
 - **apvm in a container itself** starts no other one: `container: true` of a call rejects (`insideContainer`), an instance's default builds in the container that is there, with `output.container: null`.
 - **Cache:** kept apart, so a build of one kind is never served for the other. A cached one needs no engine; its `output.container` is `{ php: null, engine: null }`, as the cache does not record them.
 - **A release that is downloaded** is no build: all this changes nothing for it (`output.container: null`).
-- **Aborts, [time limits](#time-limits) and the end of the process** end the container. Making the image and copying in and out are steps too. One that is just starting is given up without waiting; it ends by itself right after.
+- **Aborts, [time limits](#time-limits) and the end of the process** end the container. Making the image and copying in and out are steps too. One that is just starting is given up without waiting; it ends by itself right after. A killed process leaves the build's folder in the temporary directory (`<plugin>-…`: the checkout, maybe the private libraries), as without a container.
 - **`installBuild()`:** only the build runs in the container, not the connections to the sites. What rules it out without an engine rejects before any site is contacted; the engine is looked for after the plan, and no site has changed when that rejects.
 
 Errors have `err.reason` and `err.engine` (`'docker'`, `'podman'`, or `null` when none was asked); the type is `JsContainerError`. Later versions may add reasons: treat one you do not know by its `code`. A build command that fails rejects with `GenericFailure`, as on the system.
@@ -261,8 +261,8 @@ for (const { name, message } of kept) console.log(`${name} stays: ${message}`);
 
 | Method | CLI | Resolves with |
 |---|---|---|
-| `apvm.containerStatus()` | `apvm container status` | `JsContainerStatus`: `{ inside, engine, context, address, otherEngine, otherProblem, problem, images, leftoverContainers, leftoverVolumes, bytes }`. Changes nothing |
-| `apvm.cleanContainers(options?)` | `apvm container clean [--dry-run]` | `JsContainerCleanReport`: `{ dryRun, engine, context, address, otherEngine, otherProblem, imagesRemoved, containersRemoved, volumesRemoved, bytesFreed, kept }`. Removes apvm's images, also those of other versions, and its leftover containers and volumes; the next build makes its image again. No prompt: the call is the consent |
+| `apvm.containerStatus()` | `apvm container status` | `JsContainerStatus`: `{ inside, engine, context, address, remote, otherEngine, otherProblem, problem, images, leftoverContainers, leftoverVolumes, bytes }`. Changes nothing |
+| `apvm.cleanContainers(options?)` | `apvm container clean [--dry-run]` | `JsContainerCleanReport`: `{ dryRun, engine, context, address, remote, otherEngine, otherProblem, imagesRemoved, containersRemoved, volumesRemoved, bytesFreed, kept }`. Removes apvm's images, also those of other versions, and its leftover containers and volumes; the next build makes its image again. No prompt: the call is the consent |
 
 Both look into the engine that the instance's builds would use, whatever its `container`; `otherEngine` is installed too, and left alone; `otherProblem: { reason, message }` says why it cannot be used, or is `null` if it was not asked (only Docker is, when Podman is used and there is no `containerEngine`). Sizes are in bytes.
 

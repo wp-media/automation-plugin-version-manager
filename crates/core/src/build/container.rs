@@ -587,7 +587,7 @@ fn unlimited_text(engine: Kind, unlimited: Unlimited, untrusted: bool) -> String
 fn preparing(engine: &Engine, php: Php) -> String {
     let context = engine.context().map(Shown::as_str);
     let address = engine.address().map(Shown::as_str);
-    let place = place(engine.kind(), context, address);
+    let place = place(engine.kind(), context, address, engine.is_elsewhere());
     format!("Preparing the container ({place}, PHP {php})")
 }
 
@@ -599,14 +599,13 @@ fn preparing(engine: &Engine, php: Php) -> String {
 /// * `kind` - The engine
 /// * `context` - Its context, unless that is the default one
 /// * `address` - Where it listens, without a user
-fn place(kind: Kind, context: Option<&str>, address: Option<&str>) -> String {
-    /// A socket, a pipe or a descriptor of this machine.
-    const LOCAL: [&str; 3] = ["unix:", "npipe:", "fd:"];
-    let is_local = |address: &str| LOCAL.iter().any(|scheme| address.starts_with(scheme));
+/// * `is_elsewhere` - Whether that is, or may be, another machine
+fn place(kind: Kind, context: Option<&str>, address: Option<&str>, is_elsewhere: bool) -> String {
     match (context, address) {
         (Some(context), _) => format!("{kind}, context {context}"),
-        (None, Some(address)) if !is_local(address) => format!("{kind} at {address}"),
-        _ => kind.to_string(),
+        _ if !is_elsewhere => kind.to_string(),
+        (None, Some(address)) => format!("{kind} at {address}"),
+        (None, None) => format!("{kind}, remote, address unknown"),
     }
 }
 

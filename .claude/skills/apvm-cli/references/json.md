@@ -286,11 +286,11 @@ in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
 ```text
 container, container status
   {container: {inside: bool, engine: "docker"|"podman"|null, context: str|null,
-               address: str|null, other_engine: "docker"|"podman"|null,
+               address: str|null, remote: bool|null, other_engine: "docker"|"podman"|null,
                other_problem: {reason, message}|null, problem: {reason, message}|null,
                images: [Image], leftover_containers, leftover_volumes, bytes}}
 container clean
-  {container: {dry_run: bool, engine, context, address, other_engine, other_problem,
+  {container: {dry_run: bool, engine, context, address, remote, other_engine, other_problem,
                images_removed: [Image], containers_removed: [name], volumes_removed: [name],
                bytes_freed,
                kept: [{kind: "image"|"container"|"volume", name, reason, message}]}}
@@ -309,7 +309,10 @@ Image
 - `other_engine` is installed too, and not looked at. `other_problem` says why it cannot be used
   (`notRunning`, `noPermission`, `notDocker`, `tooOld`); `null` if it was not asked: only Docker is, when
   Podman is used and no `container-engine` is set. `address` may be another machine's
-  (`ssh://[REDACTED]@…`); `null` for a Podman on this one.
+  (`ssh://[REDACTED]@…`); `null` for a Podman on this one, or when it is not known for sure.
+- `remote`: whether the engine is, or may be, on another machine, which then gets the sources and is where
+  `clean` removes; `true` with `address: null` when it is not known where. A Podman machine of this
+  computer is none (`ssh://…@127.0.0.1:…`). `null` without a usable engine.
 - `tag` is the full name with its tag; with its digest for a `download` left by an
   interrupted making; the id of a `nameless` image. `current: false`: of another
   apvm version, or `nameless`. `php` is also `null` for a version this apvm does not know.

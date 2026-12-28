@@ -71,11 +71,15 @@ impl Setup {
                     for id; do
                         value=''
                         ! grep -qxF "$id" "$state/copies" 2>/dev/null || value=1
-                        echo "$id [$value]"
+                        echo "$id 0 0 4 [$value]"
                     done
                     exit 0 ;;
                 esac
                 grep -qxF "$5" "$state/pulled" 2>/dev/null || fail "No such image: $5" 1; echo "$5""#,
+            ),
+            (
+                "image-history",
+                "for step in 1 2 3 4; do echo \"apvm-step $step\"; done",
             ),
             (
                 "image-rm",
@@ -136,7 +140,8 @@ impl Setup {
     fn changes(&self) -> Vec<String> {
         let mut steps = self.steps();
         steps.retain(|step| step == NAMELESS || !step.starts_with("image ls"));
-        steps.retain(|step| !step.starts_with("image inspect") && step != "exec env");
+        let asks = ["image inspect", "image history", "exec env"];
+        steps.retain(|step| !asks.iter().any(|ask| step.starts_with(ask)));
         steps
     }
 
@@ -720,6 +725,33 @@ fn images_that_lost_their_name_go_one_by_one() {
     });
 }
 
+/// Only the length of its history tells an image that was built on apvm's, so
+/// one of another length, or of an unknown one, stays.
+#[test]
+fn an_image_without_a_name_with_another_history_stays() {
+    test(|| async {
+        let steps = |count| "echo apvm-step x;".repeat(count);
+        for (history, goes) in [
+            (steps(4), true),
+            (format!("echo a wrapper; {}", steps(4)), true),
+            (steps(5), false),
+            (steps(3), false),
+            ("exit 1".to_string(), false),
+        ] {
+            let setup = Setup::new();
+            std::fs::write(setup.file("nameless"), "sha256:aa\n").expect("written");
+            setup.fake.answer("image-history", &history);
+            tidy::tidy(&setup.engine, &[]).await;
+            let removed = [NAMELESS, "image rm sha256:aa"];
+            assert_eq!(
+                setup.changes(),
+                removed[..1 + usize::from(goes)],
+                "{history}"
+            );
+        }
+    });
+}
+
 /// `docker commit` of a container of apvm's, without a name.
 #[test]
 fn a_copy_of_a_container_without_a_name_is_the_users() {
@@ -729,8 +761,10 @@ fn a_copy_of_a_container_without_a_name_is_the_users() {
         std::fs::write(setup.file("copies"), "sha256:aa\n").expect("written");
         tidy::tidy(&setup.engine, &[]).await;
         assert_eq!(setup.changes(), [NAMELESS, "image rm sha256:bb"]);
-        let whose = r#"image inspect --format {{.ID}} [{{index .Config.Labels "dev.apvm.container"}}] sha256:aa sha256:bb"#;
+        let whose = r#"image inspect --format {{.ID}} {{len .RepoTags}} {{len .RepoDigests}} {{index .Config.Labels "dev.apvm.history"}} [{{index .Config.Labels "dev.apvm.container"}}] sha256:aa sha256:bb"#;
         assert_eq!(setup.fake.calls()[1].join(" "), whose);
+        let history = "image history --format apvm-step {{.ID}} sha256:bb";
+        assert_eq!(setup.fake.calls()[2].join(" "), history);
         // Not known which are copies: none goes
         setup.fake.answer("image-inspect", "exit 1");
         tidy::tidy(&setup.engine, &[]).await;

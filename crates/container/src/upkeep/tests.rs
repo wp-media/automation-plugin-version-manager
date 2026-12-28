@@ -500,6 +500,34 @@ fn a_users_container_with_apvms_label_stays_with_its_image() {
     });
 }
 
+/// An ordinary build cleans up with the same rule. Docker's older store lists an
+/// image without a tag among those without a name.
+#[test]
+fn what_the_user_made_or_pulled_without_a_tag_stays_after_a_build_too() {
+    for kind in Kind::ALL {
+        test(move || async move {
+            let layers = "aaaaaaaaaaaa1,aaaaaaaaaaaa2,aaaaaaaaaaaa3,mine";
+            let nameless =
+                |label: &str, id: &str| format!("<none>|{label}|{OLD}|sha256:{id}|300|{layers}|");
+            let images = [
+                nameless("built", "b1"),
+                nameless("pulled", "b2"),
+                nameless("copy", "b3"),
+                nameless("yes", "0f"),
+            ];
+            let users = ["sha256:b1", "sha256:b2", "sha256:b3"];
+            let setup = Setup::of(kind, &images, &[]);
+            tidy::tidy(&setup.engine, &[]).await;
+            assert_eq!(setup.fake.images(), users);
+
+            let setup = Setup::of(kind, &images, &[]);
+            let (went, kept) = setup.cleaned().await;
+            assert_eq!((went, kept), (vec!["sha256:0f".to_string()], vec![]));
+            assert_eq!(setup.fake.images(), users);
+        });
+    }
+}
+
 /// A remote one before 5.0 takes a filter for a label with its value for one that
 /// no image meets: it would tell of no copy, and the user's would be removed.
 #[test]

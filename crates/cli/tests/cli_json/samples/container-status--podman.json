@@ -4,7 +4,8 @@
     "inside": false,
     "engine": "podman",
     "context": null,
-    "address": "unix:///nonexistent/apvm-tests.sock",
+    "address": null,
+    "remote": false,
     "other_engine": "docker",
     "other_problem": {
       "reason": "notRunning",
