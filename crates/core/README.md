@@ -276,7 +276,7 @@ Built-in implementations:
 - **`ClosureReporter`** — wraps an `Fn(&BuildEvent)` closure (used by CLI)
 - **`NullReporter`** — discards all events (used in tests)
 
-`BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure. `SystemBuild` holds facts about a build on this system, for the consumer to word: `php: Some(PhpDiffers { used, lowest, pinned })` when it runs with another PHP than the plugin's lowest one (`Requires PHP` of `Builder::main_file` in the checkout). `pinned` is the PHP Composer picks libraries for instead of `used`: `config.platform.php` of the plugin's `composer.json`. A newer `used` is not reported when `pinned` is not above `lowest`. It comes at most once, right before the first command, and only for a request with `check_php(true)` (default `false`: no process is started for it).
+`BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure. `SystemBuild` holds facts about a build on this system, for the consumer to word: `untrusted` (code of others, approved), `on_windows` (plugins are packaged in another way there), `presence` (the engine for a container that can be recommended for any of its reasons: usable, silent or absent; `None` when none can, and no engine was asked), and `php: Some(PhpDiffers { used, lowest, pinned, container })` when it runs with another PHP than the plugin's lowest one (`Requires PHP` of `Builder::main_file` in the checkout). `pinned` is the PHP Composer picks libraries for instead of `used`: `config.platform.php` of the plugin's `composer.json`. A newer `used` is not reported when `pinned` is not above `lowest`. `container` is the PHP a container would have, if that helps. The event comes at most once, right before the first command, and only for a request with `advise(Some(Advisor))` (default `None`: no process is started for it). `Advisor::recommend(project, engine)` looks for an engine once for all its clones, for a second at most, and only with a reason; `Advisor::warn_only()` never does: for who declined a container or runs in one.
 
 `BuildPhase` names the phases of the [pipeline](#build-pipeline). It is `#[non_exhaustive]`: a `match` in another crate needs a `_` arm, and `BuildPhase::ALL` lists every phase, to test that none is forgotten.
 
@@ -526,7 +526,7 @@ The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
 override `no_cache`, `fork_approval`, `local: Option<LocalSource>`,
 `from_repo: Option<GitHubRepo>`, the [`limits`](#time-limits-and-cancelling), a
-[`license`](#licensed-builds), [`check_php`](#progress-reporting) and
+[`license`](#licensed-builds), [`advise`](#progress-reporting) and
 [`container`](#builds-in-a-container)). A request with `local` takes the [local pipeline](#local-repository-builds)
 right after the project/platform/version checks; one with `from_repo`
 [builds from that repository](#builds-from-another-github-repository).

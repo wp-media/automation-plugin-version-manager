@@ -40,6 +40,10 @@
     {
       "kind": "build",
       "message": "Building with uncommitted changes: 0 modified (0.0 MB patch), 1 untracked file (0.0 MB); this build is not reproducible and is not cached"
+    },
+    {
+      "kind": "container_advice",
+      "message": "Safer: add --container once docker answers (it is installed, but does not answer now). The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code."
     }
   ]
 }

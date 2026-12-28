@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use apvm_container::Php;
 use apvm_sites::PluginHeaders;
 use apvm_sites::package::HEADER_BYTES;
 use serde_json::Value;
@@ -30,6 +31,14 @@ pub struct PhpVersion {
     pub major: u32,
     /// 3 of `8.3`.
     pub minor: u32,
+}
+
+impl From<Php> for PhpVersion {
+    /// The version of a container's PHP.
+    fn from(php: Php) -> Self {
+        let (major, minor) = php.number();
+        Self { major, minor }
+    }
 }
 
 /// `8.3`
@@ -52,6 +61,11 @@ pub struct PhpDiffers {
     /// The PHP Composer picks libraries for in place of [`Self::used`], when
     /// the plugin's `composer.json` names one (`config.platform.php`).
     pub pinned: Option<PhpVersion>,
+    /// The PHP of a container, where one is a way out: `None` when it would
+    /// have this system's PHP too, when no container has one for the plugin,
+    /// and when Composer picks for a newer PHP than the lowest because of
+    /// [`Self::pinned`], which holds in a container too.
+    pub container: Option<Php>,
 }
 
 impl PhpDiffers {
@@ -77,10 +91,15 @@ impl PhpDiffers {
     ) -> Option<Self> {
         let is_pinned_low = pinned.is_some_and(|pinned| pinned <= lowest);
         let matters = used < lowest || (used > lowest && !is_pinned_low);
+        // A newer PHP that matters with a pin: the pin is what matters
+        let is_pin_to_blame = used > lowest && pinned.is_some();
+        let container = Php::at_least(lowest.major, lowest.minor)
+            .filter(|&php| !is_pin_to_blame && PhpVersion::from(php) != used);
         matters.then_some(Self {
             used,
             lowest,
             pinned,
+            container,
         })
     }
 }
@@ -314,6 +333,7 @@ mod tests {
     #[test]
     fn a_newer_php_matters_unless_the_plugin_pins_its_lowest_one() {
         let lowest = php(8, 0);
+        let in_container = Some(Php::V8_0);
         for (used, pinned, matters) in [
             (php(8, 0), None, false),
             (php(8, 0), Some(php(8, 2)), false),
@@ -328,15 +348,38 @@ mod tests {
             (php(7, 4), Some(php(8, 0)), true),
             (php(7, 4), Some(php(7, 4)), true),
         ] {
+            let is_pinned_high = used > lowest && pinned.is_some();
             let differs = matters.then_some(PhpDiffers {
                 used,
                 lowest,
                 pinned,
+                container: in_container.filter(|_| !is_pinned_high),
             });
             let found = PhpDiffers::between(used, lowest, pinned);
             assert_eq!(found, differs, "{used} {pinned:?}");
         }
         assert_eq!(php(8, 10).to_string(), "8.10");
+    }
+
+    #[test]
+    fn a_container_is_a_way_out_only_with_another_php_than_the_systems() {
+        for (used, lowest, pinned, container) in [
+            (php(8, 3), php(7, 4), None, Some(Php::V7_4)),
+            (php(7, 4), php(8, 1), None, Some(Php::V8_1)),
+            // It has none before 7.4
+            (php(8, 3), php(7, 2), None, Some(Php::V7_4)),
+            (php(7, 4), php(7, 2), None, None),
+            (php(5, 6), php(7, 2), Some(php(7, 2)), Some(Php::V7_4)),
+            // Nor one that new
+            (php(8, 3), php(8, 9), None, None),
+            // The pin holds there too, but does not run the scripts
+            (php(8, 3), php(7, 4), Some(php(8, 2)), None),
+            (php(8, 1), php(7, 4), Some(php(8, 2)), None),
+            (php(7, 4), php(8, 0), Some(php(8, 2)), Some(Php::V8_0)),
+        ] {
+            let found = PhpDiffers::between(used, lowest, pinned).expect("they differ");
+            assert_eq!(found.container, container, "{used} {lowest} {pinned:?}");
+        }
     }
 
     #[test]

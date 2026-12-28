@@ -88,6 +88,10 @@ pub const ROWS: &[Row] = &[runs(
             ..sample(for_older_php, FROM_CACHE)
         },
         Sample {
+            case: "container-advice",
+            ..sample(for_older_php_with_docker, FROM_CACHE)
+        },
+        Sample {
             case: "container",
             ..sample(in_container, IN_CONTAINER)
         },
@@ -300,6 +304,13 @@ fn broken() -> Option<Scene> {
 fn for_older_php() -> Option<Scene> {
     let scene = repository()?;
     use_other_php(&scene);
+    Some(scene)
+}
+
+/// [`for_older_php`], with a Docker that is ready.
+fn for_older_php_with_docker() -> Option<Scene> {
+    let scene = for_older_php()?;
+    FakeEngine::install(&scene.sandbox().scratch().join("bin"), "docker").builds();
     Some(scene)
 }
 

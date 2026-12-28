@@ -33,6 +33,10 @@
     {
       "kind": "php_differs",
       "message": "This system builds with PHP 8.3, and imagify supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one."
+    },
+    {
+      "kind": "container_advice",
+      "message": "To build with PHP 7.4, add --container once docker answers (it is installed, but does not answer now)."
     }
   ]
 }

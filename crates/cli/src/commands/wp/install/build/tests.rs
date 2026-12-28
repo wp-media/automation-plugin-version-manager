@@ -49,8 +49,20 @@ fn context() -> BuildContext {
         cache_dir: Box::new(|| Err(Failure::Usage("no config in tests".into()))),
         containers: Box::new(|| Ok(ContainerSettings::default())),
         is_inside: || false,
+        recommend: |_, _| Advisor::warn_only(),
         connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
         verbose: false,
+    }
+}
+
+/// The place `placed`, with nothing to recommend and a config file that could
+/// be read.
+fn at(placed: Placed) -> Place {
+    Place {
+        placed,
+        advisor: Advisor::warn_only(),
+        unreadable: None,
+        is_unknown: false,
     }
 }
 
@@ -996,6 +1008,17 @@ const SHA: &str = "c45bc8f0123456789abcdef0123456789abcdef0";
 /// The registry repository in these tests.
 const REGISTRY: &str = "wp-media/imagify-plugin";
 
+/// The terms of a build of [`REGISTRY`]'s plugin that recommend nothing.
+fn terms(trust: bool) -> Terms<'static> {
+    const SILENT: &Advisor = &Advisor::warn_only();
+    Terms {
+        trust,
+        registry: REGISTRY,
+        advisor: SILENT,
+        told: None,
+    }
+}
+
 /// The core's refusal of fork PR #9172 at `commit`.
 fn fork_refused(commit: Option<&str>) -> apvm_core::Error {
     apvm_core::Error::ForkNotApproved {
@@ -1038,8 +1061,7 @@ fn approve_with(
     };
     let note = |line: &str| notes.borrow_mut().push(line.to_string());
     let result = block_on(build_approved(
-        trust,
-        REGISTRY,
+        terms(trust),
         &mut ask,
         &note,
         |approval, first| {
@@ -1144,8 +1166,7 @@ fn an_answer_read_from_the_terminal_only_approves_on_y_or_yes() {
         };
         let note = |line: &str| notes.borrow_mut().push(line.to_string());
         let result = block_on(build_approved(
-            false,
-            REGISTRY,
+            terms(false),
             &mut ask,
             &note,
             |approval, _| async move {
@@ -1252,7 +1273,7 @@ impl Packager for ApprovingPackager {
             Ok(self.answer)
         };
         let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
-        build_approved(self.trust, REGISTRY, &mut ask, &note, |approval, _| {
+        build_approved(terms(self.trust), &mut ask, &note, |approval, _| {
             self.calls.borrow_mut().push("build");
             let packages = self.packages.clone();
             async move {
@@ -1508,7 +1529,7 @@ fn where_it_is_built_ends_the_source_line_and_says_whether_a_note_is_due() {
         request: None,
         is_nested: true,
     };
-    let nested = packager().placed(is_nested, None);
+    let nested = packager().placed(at(is_nested));
     assert!(nested.is_nested);
     // It runs here, whatever the default is
     assert_eq!(nested.request(), plain.request());
@@ -1518,7 +1539,7 @@ fn where_it_is_built_ends_the_source_line_and_says_whether_a_note_is_due() {
         is_nested: false,
     };
     let license = License::new("reseller", "qa@example.test", "fakekey1").expect("valid");
-    let request = packager().placed(container, None).license(Some(license));
+    let request = packager().placed(at(container)).license(Some(license));
     let shown = "cache used when possible; license reseller; in a container)\n\n";
     let text = source_text(request.request());
     assert!(text.ends_with(shown), "{text}");

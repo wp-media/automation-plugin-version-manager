@@ -15,6 +15,7 @@ use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
 use crate::build::progress::{BuildEvent, ProgressReporter, SystemBuild};
 use crate::build::{BuildRunner, PhpDiffers, ProducedArtifact, lowest_php, pinned_php};
 use crate::commands::BuildRequest;
+use crate::commands::advisor::Advisor;
 use crate::commands::container::ContainerOrigin;
 use crate::commands::trust;
 use crate::error::{Error, Result};
@@ -41,10 +42,10 @@ pub(crate) struct CheckedOut<'a> {
     /// ([`BuildRunner::hide_token`]) and used to fetch the plugin's private
     /// libraries for a build in a container ([`Builder::private_libraries`]).
     pub(crate) token: Option<&'a str>,
-    /// Tell when the system's PHP is not the plugin's lowest one
-    /// ([`BuildRequest::check_php`](crate::BuildRequest::check_php)). Nothing
-    /// is told of a build in a container.
-    pub(crate) check_php: bool,
+    /// Tell what is to know about a build on this system
+    /// ([`BuildRequest::advisor`](crate::BuildRequest::advisor)). Nothing is
+    /// told of a build in a container.
+    pub(crate) advisor: Option<&'a Advisor>,
     /// Where the build commands run.
     pub(crate) place: Place<'a>,
 }
@@ -108,7 +109,7 @@ pub(crate) struct Built {
 /// no-op for builders without an override or when it already matches;
 /// reported as a [`BuildEvent::Warning`]). The runner then builds (without
 /// the credential variables for untrusted code), and the artifacts are
-/// delivered per `delivery`. With `spec.check_php`, what is to know about this
+/// delivered per `delivery`. With a `spec.advisor`, what is to know about this
 /// system is told right before the runner ([`tell_system`]). In a container
 /// ([`Place::Container`]) all of that but the rewrite and the delivery is
 /// [`InContainer::run`]'s.
@@ -144,8 +145,8 @@ pub(crate) async fn build_checked_out(
     }
     let (built, container) = match spec.place {
         Place::System => {
-            if spec.check_php {
-                tell_system(spec, &runner, reporter).await;
+            if let Some(advisor) = spec.advisor {
+                tell_system(spec, advisor, &runner, reporter).await;
             }
             let built = runner.execute_build(spec.builder, spec.version, variants);
             (built.await?.artifacts, None)
@@ -185,32 +186,60 @@ pub(crate) async fn build_checked_out(
     })
 }
 
-/// Report a [`BuildEvent::SystemBuild`] when the PHP of this system is not the
-/// lowest one the plugin supports at the commit checked out, unless that does
-/// not matter ([`PhpDiffers::between`]). Nothing is asked when the plugin names
-/// none, and nothing here fails the build.
+/// Report a [`BuildEvent::SystemBuild`] when there is something to know about
+/// a build on this system: another PHP than the plugin's lowest one
+/// ([`other_php`]), code of others, or that a container can be recommended.
+/// An engine is only asked if one of these is a reason to recommend it. Nothing
+/// here fails the build.
+///
+/// # Arguments
+///
+/// * `spec` - The checked-out workspace
+/// * `advisor` - Knows whether a container may be recommended, and its engine
+/// * `runner` - Runs the build's commands, so it knows their PHP
+/// * `reporter` - Receives the event
+async fn tell_system(
+    spec: &CheckedOut<'_>,
+    advisor: &Advisor,
+    runner: &BuildRunner<'_>,
+    reporter: &dyn ProgressReporter,
+) {
+    let php = other_php(spec, runner).await;
+    let untrusted = spec.strip_credentials;
+    let on_windows = advisor.is_on_windows();
+    let is_reason = untrusted || on_windows || php.is_some_and(|php| php.container.is_some());
+    let presence = match is_reason {
+        true => advisor.presence().await,
+        false => None,
+    };
+    if php.is_some() || untrusted || presence.is_some() {
+        reporter.report(&BuildEvent::SystemBuild(SystemBuild {
+            php,
+            untrusted,
+            on_windows,
+            presence,
+        }));
+    }
+}
+
+/// The PHP of this system against the lowest one the plugin supports at the
+/// commit checked out.
 ///
 /// # Arguments
 ///
 /// * `spec` - The checked-out workspace
 /// * `runner` - Runs the build's commands, so it knows their PHP
-/// * `reporter` - Receives the event
-async fn tell_system(
-    spec: &CheckedOut<'_>,
-    runner: &BuildRunner<'_>,
-    reporter: &dyn ProgressReporter,
-) {
+///
+/// # Returns
+///
+/// `None` when they are the same, when that they differ does not matter
+/// ([`PhpDiffers::between`]), or when one is not known; no process is started
+/// if the plugin names none.
+async fn other_php(spec: &CheckedOut<'_>, runner: &BuildRunner<'_>) -> Option<PhpDiffers> {
     let checkout = spec.workspace.repo_path();
-    let Some(lowest) = lowest_php(spec.builder, &checkout) else {
-        return;
-    };
-    let Some(used) = runner.used_php().await else {
-        return;
-    };
-    let pinned = pinned_php(spec.builder, &checkout);
-    if let Some(differs) = PhpDiffers::between(used, lowest, pinned) {
-        reporter.report(&BuildEvent::SystemBuild(SystemBuild { php: Some(differs) }));
-    }
+    let lowest = lowest_php(spec.builder, &checkout)?;
+    let used = runner.used_php().await?;
+    PhpDiffers::between(used, lowest, pinned_php(spec.builder, &checkout))
 }
 
 /// When the caller pinned the version, rewrite it into the checked-out
@@ -594,7 +623,7 @@ mod tests {
             strip_credentials: false,
             step_limit: None,
             token: None,
-            check_php: false,
+            advisor: None,
             place: Place::System,
         }
     }
@@ -693,8 +722,9 @@ mod tests {
                     description: id,
                 })
                 .to_vec();
+            let advisor = Advisor::warn_only();
             let mut spec = spec(&workspace, &builder, false);
-            spec.check_php = true;
+            spec.advisor = Some(&advisor);
             let told = Mutex::new(Vec::new());
             let reporter = ClosureReporter::new(|event: &BuildEvent| {
                 if let BuildEvent::SystemBuild(system) = event {
@@ -716,6 +746,69 @@ mod tests {
             assert!(differs.is_some());
             assert_eq!(*told.lock().unwrap(), [differs]);
             assert_eq!(tools.runs("composer").len(), 1);
+        });
+    }
+
+    /// Every reason to tell something, on Windows and elsewhere, with and
+    /// without an engine to recommend.
+    #[cfg(unix)]
+    #[test]
+    fn a_system_build_tells_what_there_is_to_know_and_asks_for_an_engine_with_a_reason() {
+        use crate::build::PhpVersion;
+        use crate::build::progress::ClosureReporter;
+        use crate::build::stand_ins::in_child;
+        use apvm_container::Presence;
+
+        let name =
+            "a_system_build_tells_what_there_is_to_know_and_asks_for_an_engine_with_a_reason";
+        in_child(module_path!(), name, |tools| {
+            let php = |major, minor| PhpVersion { major, minor };
+            let run = |used: &str, untrusted: bool, advisor: &Advisor| {
+                tools.composer_with_php(used);
+                let workspace = workspace_with_source();
+                let main_file = "<?php\n/*\nPlugin Name: P\nRequires PHP: 7.2\n*/\n";
+                std::fs::write(workspace.repo_path().join("f"), main_file).unwrap();
+                let builder = FakeBuilder::new(VersionRequirement::Required);
+                let mut spec = spec(&workspace, &builder, false);
+                spec.strip_credentials = untrusted;
+                spec.advisor = Some(advisor);
+                let told = Mutex::new(Vec::new());
+                let reporter = ClosureReporter::new(|event: &BuildEvent| {
+                    if let BuildEvent::SystemBuild(system) = event {
+                        told.lock().unwrap().push(*system);
+                    }
+                });
+                let work = build_checked_out(&spec, &[], Delivery::KeepInWorkspace, &reporter);
+                crate::process::test_support::runtime()
+                    .block_on(work)
+                    .unwrap();
+                told.into_inner().unwrap()
+            };
+            let usable = Presence::Usable(Kind::Podman);
+            for on_windows in [false, true] {
+                for untrusted in [false, true] {
+                    // The lowest PHP, one that a container has too, another
+                    for (used, minor) in [("7.2.1", 2), ("7.4.1", 4), ("7.3.1", 3)] {
+                        let php = PhpDiffers::between(php(7, minor), php(7, 2), None);
+                        let is_reason = untrusted || on_windows || minor == 3;
+                        for presence in [Some(usable), None] {
+                            let advisor =
+                                presence.map_or_else(Advisor::warn_only, Advisor::knowing);
+                            let told = run(used, untrusted, &advisor.on_windows(on_windows));
+                            let presence = presence.filter(|_| is_reason);
+                            let is_told = php.is_some() || untrusted || presence.is_some();
+                            let expected = is_told.then_some(SystemBuild {
+                                php,
+                                untrusted,
+                                on_windows,
+                                presence,
+                            });
+                            let case = format!("{on_windows} {untrusted} {used} {presence:?}");
+                            assert_eq!(told, Vec::from_iter(expected), "{case}");
+                        }
+                    }
+                }
+            }
         });
     }
 

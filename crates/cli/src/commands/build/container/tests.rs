@@ -6,11 +6,13 @@ use std::cell::{Cell, RefCell};
 use apvm_config::{ConfigFile, ConfigKey};
 use apvm_core::ResolvedRef;
 use apvm_core::container::shown::Shown;
-use apvm_core::container::{Error as Failure, Kind, Php};
+use apvm_core::container::{Error as Failure, Kind, Php, Presence};
+use apvm_core::projects::ProjectRegistry;
 
 use super::*;
 use crate::commands::build::BuildFailure;
 use crate::commands::inventory::Note;
+use crate::commands::remote::tests::block_on;
 
 /// `--container`.
 const CONTAINER: BuildContainerArgs = BuildContainerArgs {
@@ -96,6 +98,46 @@ fn the_engine_of_the_config_file_is_the_only_one_for_a_container_and_no_matter_e
     assert_eq!(place(NOTHING, &[on, none]), unknown);
     assert_eq!(place(NOTHING, &[none]), None);
     assert_eq!(place(NO_CONTAINER, &[on, none]), None);
+}
+
+/// The engine that is recommended as ready, `podman` unless the user chose one,
+/// if a container is recommended at all.
+fn recommended(args: BuildContainerArgs, keys: &[(ConfigKey, &str)], inside: bool) -> Option<Kind> {
+    let settings = settings(keys);
+    let known = ProjectRegistry::with_known_projects();
+    let project = known.get("wp-rocket").expect("known");
+    let placed = args.place(&settings, || inside);
+    let recommend: Recommend =
+        |_, wanted| Advisor::knowing(Presence::Usable(wanted.unwrap_or(Kind::Podman)));
+    let advisor = args.advisor(&placed, project, &settings, || inside, recommend);
+    match block_on(advisor.presence()) {
+        Some(Presence::Usable(engine)) => Some(engine),
+        None => None,
+        other => panic!("not recommended here: {other:?}"),
+    }
+}
+
+#[test]
+fn a_container_is_recommended_only_to_who_can_use_one_and_did_not_decline() {
+    const ON: (ConfigKey, &str) = (ConfigKey::Container, "true");
+    const OFF: (ConfigKey, &str) = (ConfigKey::Container, "false");
+    const DOCKER: (ConfigKey, &str) = (ConfigKey::ContainerEngine, "docker");
+    const UNKNOWN: (ConfigKey, &str) = (ConfigKey::ContainerEngine, "nerdctl");
+    for (args, keys, engine) in [
+        (NOTHING, &[][..], Some(Kind::Podman)),
+        (NOTHING, &[OFF], Some(Kind::Podman)),
+        (NOTHING, &[DOCKER], Some(Kind::Docker)),
+        // It would be refused
+        (NOTHING, &[UNKNOWN], None),
+        (NO_CONTAINER, &[], None),
+        (NO_CONTAINER, &[ON], None),
+        // It is used
+        (CONTAINER, &[], None),
+        (NOTHING, &[ON], None),
+    ] {
+        assert_eq!(recommended(args, keys, false), engine, "{args:?} {keys:?}");
+        assert_eq!(recommended(args, keys, true), None, "{args:?} {keys:?}");
+    }
 }
 
 /// The event of a reference that is `source`.

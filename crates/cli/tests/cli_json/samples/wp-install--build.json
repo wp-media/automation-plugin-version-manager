@@ -245,6 +245,10 @@
       "message": "Overrode imagify.php version 1.2.3 → 1.0 (Version: header, IMAGIFY_VERSION) to match the requested --ver"
     },
     {
+      "kind": "container_advice",
+      "message": "Safer: add --container once docker answers (it is installed, but does not answer now). The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code."
+    },
+    {
       "kind": "hint",
       "message": "Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code."
     }

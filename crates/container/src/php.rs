@@ -81,7 +81,8 @@ impl Php {
     }
 
     /// The version as `(major, minor)`.
-    const fn number(self) -> (u32, u32) {
+    #[must_use]
+    pub const fn number(self) -> (u32, u32) {
         match self {
             Self::V7_4 => (7, 4),
             Self::V8_0 => (8, 0),

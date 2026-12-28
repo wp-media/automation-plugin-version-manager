@@ -149,6 +149,12 @@ fn an_unreadable_config_file_is_warned_about_and_nothing_is_said_that_only_it_te
             InContainer::No,
             "no-cache no",
         ),
+        // Known without the file, which the build needs all the same
+        (
+            &["wp-rocket", "develop", "--no-container"],
+            InContainer::No,
+            "no-cache no",
+        ),
     ] {
         let (packager, notes) = prepared(args, unreadable()).expect("a plan");
         assert_eq!(packager.in_container(), in_container, "{args:?}");
@@ -173,10 +179,6 @@ fn an_unreadable_config_file_is_warned_about_and_nothing_is_said_that_only_it_te
         block_on(packager.make()).expect_err("refused");
         assert_eq!(packager.in_container(), in_container, "{args:?}");
     }
-    let known = &["wp-rocket", "develop", "--no-container"];
-    let (packager, notes) = prepared(known, unreadable()).expect("a plan");
-    assert_eq!(packager.in_container(), InContainer::No);
-    assert!(notes.warnings.is_empty(), "the file is not read");
 }
 
 #[test]
@@ -194,11 +196,7 @@ fn an_unreadable_config_file_stops_the_build_that_would_follow_it_but_no_plan() 
         hints: &hints,
     };
     let registry = ProjectRegistry::with_known_projects();
-    for (option, is_stopped) in [
-        (&[][..], true),
-        (&["--container"], true),
-        (&["--no-container"], false),
-    ] {
+    for option in [&[][..], &["--container"], &["--no-container"]] {
         let args = parse(&[&["-s", "shop", "wp-rocket", "develop"], option].concat());
         let args = args.expect("parses");
         let made = Rc::new(Cell::new(false));
@@ -206,12 +204,35 @@ fn an_unreadable_config_file_stops_the_build_that_would_follow_it_but_no_plan() 
         let (_, _, packager) = prepared.expect("a plan needs no config");
         let failure = block_on(packager.expect("a build").make()).expect_err("no instance");
         let stopped = failure.to_string() == "no config in tests";
-        assert_eq!(stopped, is_stopped, "{option:?}: {failure}");
-        assert_eq!(made.get(), !is_stopped, "{option:?}");
+        assert!(stopped, "{option:?}: {failure}");
+        assert!(!made.get(), "{option:?}");
     }
     // Nor is it read for zips alone
     let zip = parse(&["-s", "shop", "--zip", "a.zip"]).expect("parses");
-    let (placed, failure) = zip.placed(Some(&unreadable(&Rc::default())));
-    assert_eq!(placed, Placed::default());
-    assert!(failure.is_none());
+    let not_read = || BuildContext {
+        containers: Box::new(|| panic!("the config file is read")),
+        ..context_recording(&Rc::default())
+    };
+    assert!(zip.placed(&registry, Some(&not_read())).is_none());
+}
+
+#[test]
+fn a_container_is_recommended_for_a_known_plugin_unless_declined() {
+    use apvm_core::container::Presence;
+    for (args, inside, presence) in [
+        (&["imagify", "develop"][..], false, Some(Presence::Absent)),
+        (&["imagify", "develop"], true, None),
+        (&["imagify", "develop", "--no-container"], false, None),
+        (&["wp-rocket", "develop", "--container"], false, None),
+    ] {
+        let context = BuildContext {
+            is_inside: if inside { || true } else { || false },
+            recommend: |_, _| Advisor::knowing(Presence::Absent),
+            ..context_recording(&Rc::default())
+        };
+        let registry = ProjectRegistry::with_known_projects();
+        let args = parse(&[&["-s", "shop"], args].concat()).expect("parses");
+        let place = args.placed(&registry, Some(&context)).expect("a build");
+        assert_eq!(block_on(place.advisor.presence()), presence, "{args:?}");
+    }
 }

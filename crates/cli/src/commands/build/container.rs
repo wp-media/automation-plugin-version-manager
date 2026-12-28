@@ -2,7 +2,9 @@
 //! tell of it.
 //!
 //! The options ([`BuildContainerArgs`]) and the config file's settings decide
-//! where a build runs ([`BuildContainerArgs::place`]); the core does the rest.
+//! where a build runs ([`BuildContainerArgs::place`]), and whether one may
+//! be recommended for a build that does not use it
+//! ([`BuildContainerArgs::advisor`]); the core does the rest.
 //! What only the CLI can say of it is here: the notes of a build ([`tell`]),
 //! the way out that is an option of the CLI ([`system_advice`]), and the line of
 //! the summary ([`summary_line`]).
@@ -10,9 +12,11 @@
 use clap::Args;
 
 use apvm_core::build::progress::BuildEvent;
+use apvm_core::container::Kind;
 use apvm_core::container::image::Cost;
 use apvm_core::git::RefSource;
-use apvm_core::{ContainerOrigin, ContainerRequest, Error, Placement};
+use apvm_core::projects::Project;
+use apvm_core::{Advisor, ContainerOrigin, ContainerRequest, Error, Placement};
 
 use super::json::BuildNotes;
 use crate::commands::container::{ContainerSettings, engine_advice};
@@ -62,6 +66,11 @@ pub struct BuildContainerArgs {
     pub no_container: bool,
 }
 
+/// Makes an advisor that recommends a container for a project, with the engine
+/// the user chose: [`Advisor::recommend`], but in tests, which ask no engine of
+/// this machine.
+pub type Recommend = fn(&Project, Option<Kind>) -> Advisor;
+
 /// Where a build runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Placed {
@@ -73,14 +82,8 @@ pub struct Placed {
 }
 
 impl BuildContainerArgs {
-    /// Whether the config file has a say in where the build runs, or with which
-    /// engine: not after `--no-container`.
-    pub fn needs_settings(self) -> bool {
-        !self.no_container
-    }
-
     /// What was typed: `None` without either option.
-    fn asked(self) -> Option<bool> {
+    pub fn asked(self) -> Option<bool> {
         (self.container || self.no_container).then_some(self.container)
     }
 
@@ -107,6 +110,33 @@ impl BuildContainerArgs {
         Placed {
             request,
             is_nested: placement == Placement::SystemInsideContainer,
+        }
+    }
+
+    /// What tells about a build on this system. It recommends a container only
+    /// to who can use one and did not decline it: not after `--no-container`,
+    /// not where apvm runs in a container, nor with an engine in the config
+    /// file that nobody knows, which would stop such a build. Asks no engine.
+    ///
+    /// # Arguments
+    ///
+    /// * `placed` - Where the build runs ([`Self::place`]); in a container there
+    ///   is nothing to tell
+    /// * `project` - The project
+    /// * `settings`, `is_inside` - As for [`Self::place`]
+    /// * `recommend` - Makes the one that recommends a container
+    pub fn advisor(
+        self,
+        placed: &Placed,
+        project: &Project,
+        settings: &ContainerSettings,
+        is_inside: impl FnOnce() -> bool,
+        recommend: Recommend,
+    ) -> Advisor {
+        let is_settled = self.no_container || placed.request.is_some() || placed.is_nested;
+        match settings.engine() {
+            Ok(engine) if !is_settled && !is_inside() => recommend(project, engine),
+            _ => Advisor::warn_only(),
         }
     }
 }
