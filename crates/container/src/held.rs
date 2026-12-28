@@ -459,7 +459,9 @@ impl Printed {
     /// Waits for the next piece of either stream; forever if both ended.
     /// Loses nothing when dropped.
     async fn read(&mut self) {
-        let (mut out, mut err) = ([0; PIECE], [0; PIECE]);
+        // On the heap: every future above carries what this one holds, and
+        // threads with a small stack (Windows, Node's workers) run them
+        let (mut out, mut err) = (vec![0; PIECE], vec![0; PIECE]);
         tokio::select! {
             read = next_piece(&mut self.stdout, &mut out) => self.take(&out[..read]),
             read = next_piece(&mut self.stderr, &mut err) => {
