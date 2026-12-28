@@ -2227,6 +2227,8 @@ export interface JsContainerCleanReport {
   context: string | null
   /** As in `JsContainerStatus`. */
   address: string | null
+  /** As in `JsContainerStatus`. */
+  remote: boolean
   /** The other engine, if it is installed too. Nothing is removed from it. */
   otherEngine: 'docker' | 'podman' | null
   /** As in `JsContainerStatus`. */
@@ -2398,6 +2400,12 @@ export interface JsContainerStatus {
    * be another machine's.
    */
   address: string | null
+  /**
+   * Whether the engine is, or may be, on another machine, which then gets
+   * the sources; also when its `address` is not known. A Podman machine of
+   * this computer is none. `null` without an engine.
+   */
+  remote: boolean | null
   /** The other engine, if it is installed too. It is not looked into. */
   otherEngine: 'docker' | 'podman' | null
   /**
