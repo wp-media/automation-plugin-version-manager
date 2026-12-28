@@ -132,7 +132,7 @@ pub fn may_download_release(
 /// Check that a project can be built in a container here. Asks no engine: that
 /// happens when the build has something to run. Not for what is downloaded
 /// ([`may_download_release`]); a front end asks
-/// [`BuildPackageRequest::check_container`](crate::BuildPackageRequest::check_container),
+/// [`BuildPackageRequest::check_possible`](crate::BuildPackageRequest::check_possible),
 /// which knows.
 ///
 /// # Arguments

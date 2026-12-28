@@ -320,22 +320,18 @@ pub enum Error {
         repo: String,
     },
 
-    /// Releases are not available for this project.
-    #[error(
-        "Project '{project}' does not have GitHub Releases with downloadable assets.\n\
-         \n\
-         Use a git reference instead:\n\
-         \n\
-         - tag:{}       → Build from tag\n\
-         - branch:develop  → Build from branch\n\
-         - pr:123          → Build from pull request",
-        crate::git::shown_ref(tag)
-    )]
+    /// apvm downloads no releases of this project: it has none, or only some
+    /// of them have a zip.
+    #[error("{}", releases_text(project, tag, unsupported.as_deref()))]
     ReleasesNotAvailable {
         /// The project name.
         project: String,
         /// The tag that was attempted.
         tag: String,
+        /// Why it cannot be built on this platform either, and where it can
+        /// be: the text of [`Self::PlatformUnsupported`]. `None` if it can be
+        /// built as asked.
+        unsupported: Option<String>,
     },
 
     /// No matching release assets found for the requested variants.
@@ -446,6 +442,31 @@ impl Error {
         }
         self
     }
+}
+
+/// The text of [`Error::ReleasesNotAvailable`].
+///
+/// # Arguments
+///
+/// * `project` - The project
+/// * `tag` - The tag that was asked for
+/// * `unsupported` - Why it cannot be built on this platform, and where it can
+///   be; `None` if it can
+fn releases_text(project: &str, tag: &str, unsupported: Option<&str>) -> String {
+    let (elsewhere, advice) = match unsupported {
+        Some(why) => (format!("\n{why}\n"), "There, use a git reference instead:"),
+        None => (String::new(), "Use a git reference instead:"),
+    };
+    let tag = crate::git::shown_ref(tag);
+    format!(
+        "apvm does not download releases of '{project}'.\n\
+         {elsewhere}\n\
+         {advice}\n\
+         \n\
+         - tag:{tag}       → Build from tag\n\
+         - branch:develop  → Build from branch\n\
+         - pr:123          → Build from pull request"
+    )
 }
 
 /// Where the scripts of code that is not approved would run, and what they
@@ -664,6 +685,7 @@ mod tests {
         let none = Error::ReleasesNotAvailable {
             project: "wp-rocket".into(),
             tag: "v1\u{1b}".into(),
+            unsupported: None,
         };
         assert!(
             none.to_string().contains("- tag:v1\\u{1b}       →"),
@@ -686,6 +708,7 @@ mod tests {
             let none = Error::ReleasesNotAvailable {
                 project: "wp-rocket".into(),
                 tag: tag.clone(),
+                unsupported: None,
             };
             let text = none.to_string();
             assert!(text.contains(&format!("- tag:{shown}       →")), "{text}");
@@ -702,6 +725,41 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Imagify has releases, a few of them with a zip.
+    #[test]
+    fn a_release_that_is_not_downloaded_comes_with_advice_that_works_here() {
+        let text = |unsupported: Option<Error>| {
+            let error = Error::ReleasesNotAvailable {
+                project: "imagify".into(),
+                tag: "v2.3.5".into(),
+                unsupported: unsupported.map(|error| error.to_string()),
+            };
+            error.to_string()
+        };
+        let references = "- tag:v2.3.5       → Build from tag\n\
+             - branch:develop  → Build from branch\n\
+             - pr:123          → Build from pull request";
+        let first = "apvm does not download releases of 'imagify'.";
+        assert_eq!(
+            text(None),
+            format!("{first}\n\nUse a git reference instead:\n\n{references}")
+        );
+        let windows = Error::PlatformUnsupported {
+            project: "imagify".into(),
+            platform: "windows".into(),
+            reason: "Build on macOS or Linux, or use WSL.".into(),
+        };
+        assert_eq!(
+            text(Some(windows)),
+            format!(
+                "{first}\n\n\
+                 Building 'imagify' is not supported on windows.\n\
+                 Build on macOS or Linux, or use WSL.\n\n\
+                 There, use a git reference instead:\n\n{references}"
+            )
+        );
     }
 
     #[test]

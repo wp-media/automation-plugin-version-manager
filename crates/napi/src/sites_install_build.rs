@@ -626,7 +626,7 @@ fn noted(failure: Failure, note: impl Fn(&str)) -> Rejection {
 }
 
 /// The build sources of `request` (plan §6.9's variant rules, from the
-/// builders' hints; no network, no instance state).
+/// builders' hints; no network, no instance state), if it can be built here.
 ///
 /// # Arguments
 ///
@@ -636,14 +636,18 @@ fn noted(failure: Failure, note: impl Fn(&str)) -> Rejection {
 /// # Errors
 ///
 /// `InvalidArg` for an unknown project, a missing, unknown or repeated
-/// variant; `VariantConflict` for two variants installing to one slug.
+/// variant; `VariantConflict` for two variants installing to one slug;
+/// [`BuildPackageRequest::check_possible`]'s.
 fn declared(
     registry: &ProjectRegistry,
     request: &BuildPackageRequest,
 ) -> Result<Vec<PackageSource>, Rejection> {
-    registry
-        .declared_packages(&request.project, &request.variants)
-        .map_err(|error| core(&error))
+    let sources = registry.declared_packages(&request.project, &request.variants);
+    let sources = sources.map_err(|error| core(&error))?;
+    request
+        .check_possible(registry)
+        .map_err(|error| core(&error))?;
+    Ok(sources)
 }
 
 /// `call` with its license, once the project is known to take one, before any

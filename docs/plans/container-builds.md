@@ -517,8 +517,8 @@ Order, at most three workers:
 
 ### P4.1 — Requests, with the cache mark · done · ∥ P2.4
 - `core/src/commands/container.rs` has the API for front ends: `ContainerRequest`, `ContainerOrigin` (`engine` is a `Kind`), `Placement::choose`, `may_download_release`; `.container(…)` on `BuildRequest`, `WarmRequest`, `BuildPackageRequest`. Tests of whole builds: `core/src/commands/build/container_tests.rs`, where the two kinds leave different files.
-- E1 and E12 come first in `produce_plain`, so also for a cached build. They say `untrusted: true`, as nobody knows yet whose code it is. **Not for a release (§2.1):** what may be a download (`may_download_release`) is checked again once the lookup found no release, before anything else is fetched. `BuildPackageRequest::check_container` is the check for front ends with work before the build; it lets a bare version through, so for one without a release the refusal comes from the build: after the plan and its confirmation, before any site is changed.
-- The platform (`ensure_platform_supported`) is checked at the same two places since P4.2: a download needs no toolchain either. Imagify, the only one refused on Windows, has no releases to download (`has_releases: false`), so it is the rule for later plugins. Tests on every system: `core/src/commands/build/platform_tests.rs`.
+- E1 and E12 come first in `produce_plain`, so also for a cached build. They say `untrusted: true`, as nobody knows yet whose code it is. **Not for a release (§2.1):** what may be a download (`may_download_release`) is checked again once the lookup found no release, before anything else is fetched. `BuildPackageRequest::check_possible` is the check for front ends with work before the build; it lets a bare version through, so for one without a release the refusal comes from the build: after the plan and its confirmation, before any site is changed.
+- The platform (`ensure_platform_supported`) is checked at the same two places since P4.2: a download needs no toolchain either. `check_possible` asks for it too, so `wp install` and `installBuild` refuse before any site is contacted. apvm downloads no releases of Imagify, the only one refused on Windows (`has_releases: false`; few have a zip), so the free download is the rule for later plugins; its `release:…` there says where the advised `tag:…` can be built. Tests on every system: `core/src/commands/build/platform_tests.rs`.
 - `BuildOutput.container`: `Some` with both `None` from the cache; `None` for a release. Of a partly cached build it tells about the variants built now.
 - For P5.1: the CLI's document leaves the field out (`container: _` in `cli/src/commands/build/json.rs`).
 
@@ -535,7 +535,7 @@ Order, at most three workers:
 - Tests: flags × config × inside; CLI test with the fake engine on `PATH` (`cli/tests/cli_container.rs`); `config` output with and without the keys; no error of an untrusted build names `--no-container`; the existing question tests stay.
 
 ### P5.2 — `apvm wp install` · S · medium · Depends: P5.1 · ∥ P5.5
-- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `BuildContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `BuildPackageRequest::check_container` before any site is reached (a bare version without a release is refused later, P4.1); the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
+- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`, `BuildPackageRequest::log_line` in `core/src/deploy.rs`: same `BuildContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `BuildPackageRequest::check_possible` before any site is reached (a bare version without a release is refused later, P4.1); the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
 - **Releases:** nothing of a container in the `Source` line and the log line for `release:…`. For a bare version both are written before the lookup: `; in a container unless it is a release`, and ` container yes` only once the reference is resolved, or worded the same way.
 
 ### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5
@@ -544,7 +544,7 @@ Order, at most three workers:
 
 ### P5.4 — Node.js: builds · M · medium · Depends: P4.2 · ∥ P5.1, P7.1
 - `napi/src/{config.rs,apvm.rs,types.rs,progress.rs,error.rs,sites_install_build.rs}`, `napi/README.md`, `__tests__/container.test.ts` (fake engine; never commit generated files). §2.3 without `containerStatus` and `cleanContainers`. README and type comments: what it protects, and when to use it (untrusted code; a system PHP that is not the plugin's lowest).
-- `downloadRelease*` does not pass the instance's default on. Core ignores a container for a release anyway (P4.1); `installBuild` calls `check_container`, not a check of its own.
+- `downloadRelease*` does not pass the instance's default on. Core ignores a container for a release anyway (P4.1); `installBuild` calls `check_possible`, not a check of its own.
 - Tests: each method takes the option; instance default and override by `container: false`; inside a container (facts injected): default builds there, the call's option is E1; error codes and `reason`; cached build without an engine; the `container_image` event; abort closes the container (fake engine records the end of stdin); types.
 
 ### P5.5 — Node.js: `containerStatus()`, `cleanContainers()` · XS · easy · Depends: P2.4, P5.4 · ∥ P5.2, P5.3

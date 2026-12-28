@@ -995,7 +995,8 @@ network-wide`) and leaves other sites' own activations off (note).
 `install <PLUGIN> <GIT_REF>` installs an apvm build (alone or with
 zips): the variant rules are checked before any site from apvm's
 registry alone (`--variants` required for BackWPup; `pro-de,pro-en` is
-`variant_conflict`, as is a `--zip` of a slug the build installs), the
+`variant_conflict`, as is a `--zip` of a slug the build installs), and so is
+whether this platform can build the plugin (Imagify cannot be built on Windows); the
 output starts with `Source   backwpup pro-en · PR #123 (built after
 confirmation; cache used when possible)`, and the plan installs the slugs
 the builder declares. The build (cache-aware, shown like `apvm build`: header,

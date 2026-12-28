@@ -1069,7 +1069,8 @@ identity (see the probe under `apvm site`). Full reference:
 - **Install a build** (`<PLUGIN> <GIT_REF>`, as `apvm build`; with or
   without zips): `--variants` required for a plugin with several
   (`invalid_input` otherwise; `pro-de,pro-en` → `variant_conflict`),
-  checked before any site; a `--zip` of a slug the build installs too is
+  checked before any site, as is whether this platform can build it (Imagify on
+  Windows: `build_failed`); a `--zip` of a slug the build installs too is
   `variant_conflict` before any site; a `<PLUGIN>` ending in `.zip` hints
   `--zip`. Shown as `Source   backwpup pro-en · PR #123 (built after
   confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
@@ -1373,7 +1374,7 @@ token never breaks a public build's clone.
 |------------|---------------|----------------------|------------------|-------------------|---------------------------------------------------------|
 | `backwpup` | Required, defaults to `9.99.99` | `free`, `pro-de`, `pro-en` | `free, pro-en`   | `free` → `backwpup`; `pro-de`, `pro-en` → `backwpup-pro` (marker: `inc/Pro/License/License.php`) | Private. Supports GitHub Release downloads (`release:`). Free and pro form a family (conflict when both active, shared data). |
 | `wp-rocket`| Optional      | _(none)_             | _(all)_          | `wp-rocket`       | Public. `--ver` rewrites source version into the artifact. The only one that takes `--license <NAME>`. |
-| `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. Imagify publishes git tags but no release assets — build from the tag instead of `release:`. |
+| `imagify`  | Optional      | _(none)_             | _(all)_          | `imagify`         | Public. apvm downloads none of its releases (few have a zip) — build from the tag instead of `release:`. Not built on Windows: use macOS, Linux or WSL. |
 
 ---
 

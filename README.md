@@ -55,9 +55,9 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 | WP Rocket | (single)             | Optional | No       | Public     |
 | Imagify   | (single)             | Optional | No¹      | Public     |
 
-¹ Imagify publishes GitHub Releases (git tags), but they carry no downloadable
-build assets — distribution goes to WordPress.org. Build a specific released
-version from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
+¹ apvm does not download Imagify's GitHub Releases: only a few of them carry a
+zip, as distribution goes to WordPress.org. Build a specific released version
+from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
 
 ## Requirements
 
