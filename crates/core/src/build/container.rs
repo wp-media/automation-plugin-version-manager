@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use apvm_container::image::Image;
-use apvm_container::run::{Container, Limits};
+use apvm_container::run::{Container, Limits, Unlimited};
 use apvm_container::shown::{Shown, output};
 use apvm_container::{Engine, Error as Failure, Kind, Php};
 use apvm_sites::ops::staging;
@@ -237,6 +237,8 @@ impl InContainer<'_> {
     /// Somebody may remove the image just before the start (`apvm container
     /// clean`, another clean-up). Then it is made once more, never twice.
     ///
+    /// Warns when it has no limit of what the build uses up.
+    ///
     /// # Arguments
     ///
     /// * `engine` - The engine
@@ -252,7 +254,13 @@ impl InContainer<'_> {
             }
             started => started,
         };
-        started.map_err(|e| self.refused(e))
+        let container = started.map_err(|e| self.refused(e))?;
+        let unlimited = container.unlimited();
+        if !unlimited.is_none() {
+            let text = unlimited_text(engine.kind(), unlimited, self.untrusted);
+            self.runner.reporter.report(&BuildEvent::Warning(text));
+        }
+        Ok(container)
     }
 
     /// The image to build in. One that is missing is made, after its cost was
@@ -548,6 +556,25 @@ fn gets_libraries_text(plugin: &str, count: usize) -> String {
     format!(
         "This code gets the {count} private libraries {plugin} needs, with their history, and \
          could send them out."
+    )
+}
+
+/// The warning when the engine cannot limit what a build uses up.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `unlimited` - What has no limit
+/// * `untrusted` - Whether the code is not trusted
+fn unlimited_text(engine: Kind, unlimited: Unlimited, untrusted: bool) -> String {
+    let who = if untrusted {
+        "This code could use up all of that machine's, by mistake or on purpose"
+    } else {
+        "A build step that runs wild can use up all of that machine's"
+    };
+    format!(
+        "{engine} cannot limit {unlimited} of a build where it runs its containers (it has no \
+         control groups for that). {who}."
     )
 }
 

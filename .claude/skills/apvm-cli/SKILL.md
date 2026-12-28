@@ -195,6 +195,9 @@ plugin's lowest one, and when build tools are missing.
   the internet, your network, services on this machine (on macOS and Windows count on those that listen
   only on `127.0.0.1` too), or from putting anything into the zip. So
   the trust question stays: `Building it runs that fork's npm/composer scripts in a container: …`.
+- `⚠ podman cannot limit memory and processes of a build where it runs its containers …` (`--json`: a
+  `build` notice): normal for a Podman machine on Windows and a rootless Podman without a systemd
+  session. The build goes on; only the limits against accidents are missing (4 GiB, 2 048 processes).
 - No usable engine: exit 1 (`container_unavailable`), **never built on the system instead**, also
   when a container is only the default. Trusted code gets the line `Or use --no-container: it builds
   on this machine, with your permissions`; never suggest that for code of others.
@@ -1478,6 +1481,7 @@ token never breaks a public build's clone.
 | `Error: IO error: Failed to create output directory '<dir>': …` / `… Failed to write artifact '<file>': …` (a release download: `Build error: …`, `Failed to write asset`) | `[OUTPUT]` cannot be used: no permission, a file in its place (or a directory in the zip's), a full disk. Nothing is wrong with the build. Fix the path or pass another one. |
 | `Error: a container build needs Docker or Podman, and neither is installed …` / `docker is installed but does not answer: …` / `your user may not use Docker …` (`container_unavailable`) | `--container` or config `container true` without a usable engine. Install or start one, as the message says; trusted code can use `--no-container`. |
 | `Error: the build image could not be made (docker, PHP 7.4): …` / `the engine's disk has … free …` (`container_failed`) | The first container build downloads from Docker Hub, `dl-cdn.alpinelinux.org` and `getcomposer.org`; the line after the reason says what helps (try later, log in, free space). |
+| `… the connection to the engine ended before the command did …` (`container_failed`) | A relay between apvm and the engine cuts commands off, such as Windows' own from `127.0.0.1` to a Docker in WSL 2 (`DOCKER_HOST=tcp://127.0.0.1:…`). Use an `ssh://` address, or run apvm in WSL. |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |

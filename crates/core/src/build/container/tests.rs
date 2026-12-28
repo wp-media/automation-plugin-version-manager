@@ -56,7 +56,8 @@ cat "$state/images" 2>/dev/null || :"#;
 const EXEC: &str = r##"
 for last; do :; done
 case "$*" in *" apvm-image-"*)
-	if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; fi
+	if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; else echo PATH=/bin; fi
+	echo 'apvm: done' >&2
 	exit 0 ;;
 *mountinfo*) cat "$state/mounts"; exit 0 ;;
 esac
@@ -478,6 +479,8 @@ fn a_whole_build_runs_in_order_and_delivers_the_zip() {
                     "ps",
                     "volume",
                     "run php7.4",
+                    // Which limits it left out
+                    "info",
                     "put",
                     "step cat p.php > ../seen",
                     &format!("step {PACK}"),
@@ -1040,6 +1043,47 @@ fn the_container_outlives_the_limit_of_the_build_by_a_minute() {
 /// A `run` that finds no image, as another apvm removed it since it was seen.
 const REMOVED: &str = r#"rm -f "$state/complete" "$state/images"
 echo 'docker: Error response from daemon: No such image: localhost/apvm-build:x' >&2; exit 125"#;
+
+#[test]
+fn a_limit_the_engine_cannot_set_is_told() {
+    test(
+        "a_limit_the_engine_cannot_set_is_told",
+        async |setup: Setup| {
+            let builder = Scripted::packing();
+            let mut spec = setup.spec(&builder);
+            let of_build = " of a build where it runs its containers (it has no control groups \
+                            for that). ";
+            let wild = "A build step that runs wild can use up all of that machine's.";
+            let others = "This code could use up all of that machine's, by mistake or on purpose.";
+            for (told, untrusted, what, who) in [
+                ("true true", true, "", ""),
+                ("false false", false, "memory and processes", wild),
+                ("false false", true, "memory and processes", others),
+                ("false true", false, "memory", wild),
+            ] {
+                let info = format!("echo apvm-limits {told}");
+                setup.docker.answer("info", &info);
+                spec.strip_credentials = untrusted;
+                setup.told.lock().unwrap().clear();
+                let _ = std::fs::remove_dir_all(setup.work(""));
+
+                setup.build(&spec, &[]).await.unwrap();
+
+                let warnings = setup.told();
+                let warnings: Vec<_> = warnings
+                    .iter()
+                    .filter(|line| line.contains("cannot limit"))
+                    .collect();
+                let wanted = format!("docker cannot limit {what}{of_build}{who}");
+                assert_eq!(warnings.len(), usize::from(!what.is_empty()), "{told}");
+                assert!(
+                    warnings.iter().all(|line| line.ends_with(&wanted)),
+                    "{warnings:?}"
+                );
+            }
+        },
+    );
+}
 
 #[test]
 fn an_image_that_was_just_removed_is_made_once_more() {

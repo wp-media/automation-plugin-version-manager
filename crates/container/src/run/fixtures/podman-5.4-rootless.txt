@@ -34,3 +34,5 @@
 /dev/zero
 /dev/null
 /dev/pts/ptmx
+limit memory.max 4294967296
+limit pids.max 2048

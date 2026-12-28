@@ -126,6 +126,18 @@ const OLDEST_PODMAN: u32 = 4;
 /// answer: no container has this label.
 const ANSWERS: [&str; 4] = ["ps", "-q", "--filter", "label=dev.apvm.none"];
 
+/// Why a command counts as failed whose exit status was 0 but whose last word
+/// did not come.
+///
+/// Docker's program tells the engine the end of a command's stdin by closing
+/// its half of the connection, at once for a command without any. A relay that
+/// then closes the other half too ends the output while the command still runs,
+/// and the program takes the exit status that is not there yet for 0. Seen with
+/// `DOCKER_HOST=tcp://127.0.0.1:…` from Windows to a Docker in WSL 2.
+pub(crate) const CUT_OFF: &str = "the connection to the engine ended before the command did. \
+     A relay in between does that, such as the one of Windows from 127.0.0.1 to WSL 2: \
+     connect without it (an ssh:// address), or run apvm where the engine runs";
+
 /// The two engines apvm works with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {

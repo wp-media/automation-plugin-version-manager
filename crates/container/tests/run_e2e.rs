@@ -405,6 +405,7 @@ async fn a_step_has_no_rights_and_sees_nothing_of_this_machine() {
 async fn has_no_rights(engine: &Engine) {
     let container = start(engine).await;
     assert_eq!(container.added_mounts(), []);
+    assert!(container.unlimited().is_none(), "{}", container.unlimited());
     assert_eq!(does(&container, ATTEMPTS).await, "");
     let none = "0000000000000000";
     let rights = does(&container, RIGHTS).await;

@@ -144,7 +144,7 @@ The key is absent when there are none.
 | `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, `Or use --no-container: …` (only for trusted code), `To choose no engine: apvm config unset container-engine`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
-| `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
+| `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build; in a container also that the engine cannot limit the build's memory or processes (`podman cannot limit memory and processes of a build …`) |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
 | `container_advice` | `build`, `wp install` | a build on this system would better run in a container (`--container`), and whether an engine is ready, silent or missing: for untrusted code (also when the question said it, or the build was refused), after `php_differs`, for WP Rocket and Imagify on Windows. One per build |
 | `container_image` | `build`, `wp install` | the image for builds in a container is made now (once, until an apvm version changes it): what is downloaded, needed and kept, by which engine |

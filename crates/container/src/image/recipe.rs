@@ -37,6 +37,10 @@ pub(super) const PHP_OUT: &str = include_str!("recipe/php-out.sh");
 /// Puts that tar into the base.
 pub(super) const PHP_IN: &str = include_str!("recipe/php-in.sh");
 
+/// The last line each script prints, on stderr. An exit status of 0 alone does
+/// not tell that it ran to its end ([`CUT_OFF`](crate::engine::CUT_OFF)).
+pub(super) const DONE: &str = "apvm: done";
+
 /// What the container of a step runs: it ends with its stdin, and after an
 /// hour in any case.
 pub(super) const HOLD: &str = "echo up; read -t 3600 -r _";
@@ -338,6 +342,9 @@ mod tests {
             let mut lines = script.lines().filter(|line| !line.starts_with('#'));
             assert_eq!(lines.next(), Some("set -eu"));
             assert_eq!(lines.next(), Some("umask 022"));
+            // Only the last word tells that it came to its end
+            assert_eq!(lines.next_back(), Some(&*format!("echo '{DONE}' >&2")));
+            assert_eq!(script.matches(DONE).count(), 1);
         }
     }
 
