@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4 and P6.1a are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3, P4, P6.1a and P7.1 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -337,12 +337,7 @@ The variable `container` is no sign. So GitHub's container jobs, devcontainers a
 
 ### 3.8 Builders
 
-`Builder` has, with defaults, so other implementations compile and answer E12: `supports_container`, `container_commands`, `container_artifacts` (P3.1; `core/src/build/plugins/mod.rs`). P7.1 adds:
-
-```rust
-/// Private Composer libraries it needs (P7.1). Default: none.
-fn private_libraries(&self) -> &'static [PrivateLibrary] { &[] }                                                  // {package, repo: "owner/name"}
-```
+`Builder` has, with defaults, so other implementations compile and answer E12: `supports_container`, `container_commands`, `container_artifacts` (P3.1; `core/src/build/plugins/mod.rs`). P7.1 added `private_libraries() -> &'static [PrivateLibrary { package, repo }]` (`repo`: `owner/name`), default none.
 
 `context` must hold `/work/<repo>` and `/work`; the commands run in `/work/<repo>` and take their paths from it.
 
@@ -374,8 +369,11 @@ Approved by the user for trusted code; for untrusted code a decision of the supe
 
 - **When:** in `build_checked_out`, container builds only, so always after the approval, never for a cache hit.
 - **What:** the builder's fixed list, never `composer.json`: code could name any private repository there. Trusted code: all branches and tags; untrusted code: the default branch and tags only. Never `refs/pull`. With history (F7).
-- **How:** on the host, `git init --bare` in the workspace, then with the token (`git/auth.rs`) `git fetch https://github.com/<repo>.git '+refs/heads/<b>:refs/heads/<b>' '+refs/tags/*:refs/tags/*'` (`<b>`: `*`, or the default branch for untrusted code); the default branch from `git ls-remote --symref <url> HEAD`, and `HEAD` set to it. Only files go in, to `/work/private/<name>.git`; the token stays outside.
-- **In the container:** `/work/home/.gitconfig` with `insteadOf` for its `git@github.com:`, `ssh://git@github.com/` and `https://github.com/` addresses; `/work/composer/config.json` with `{"config":{"preferred-install":{"<each package>":"source","*":"dist"}}}`; all three (`private/`, `home/`, `composer/`) are prepared in a folder of the workspace, `pack`'s `extra`. The builder's step runs `COMPOSER_HOME=/work/composer composer install …` without `--prefer-dist`; afterwards `rm -rf` of those packages' `.git` in `vendor`, so that no history gets into the zip.
+- **How** (`core/src/git/private.rs`): a bare repository made by hand in the workspace; `git ls-remote --symref` gives the default branch and what there is, then `git fetch --stdin` gets those commits with their history, the token as for a clone (`git/auth.rs`). By commit and not by name, as macOS and Windows take branches like `Fix/a` and `fix/b` for one; so apvm itself writes `packed-refs` and `HEAD`. git works in a repository of its own, from which only the packs are moved: with some settings of a user (`fetch.pruneTags`) it also writes tags and a reflog with their name. So no hook, template, alternates, address, token or path can be in the copy. One repository after the other, all within one step limit.
+- **In the container** (`core/src/build/container/libraries.rs`), beside the sources in their tar: `/work/private/<name>.git`; `/work/home/.gitconfig` with `insteadOf` for its `git@github.com:`, `ssh://git@github.com/` and `https://github.com/` addresses, with and without `.git`; `/work/composer/config.json` with `preferred-install`: `source` for each package, `dist` for the rest, `*` last. The builder's step runs `COMPOSER_HOME=/work/composer composer install …` without `--prefer-dist`; afterwards `rm -rf` of those packages' `.git` in `vendor`, so that no history gets into the zip.
+- **Order:** with private libraries the engine is looked for first, then they are fetched and packed with the sources, then the image. So E1–E4, E10 and E12 come before any fetch; E13 cannot (only a container tells its mounts), but nothing was copied in then.
+- **GitHub, seen anonymously:** it gives commits by their name with one more question (30 branches and tags in 1 s), and answers git for a renamed repository without a redirect. Not seen: its words for a token that is valid but may not read the repository.
+- **When it fails** (`Error::Build`): no token, or GitHub refuses it (wrong, expired, no access, single sign-on): `<plugin> needs the private repository <repo>, which apvm's GitHub token cannot read: use a token that can`, then git's words. Anything else (GitHub not reachable, a redirect, git older than 2.31), where another token would not help: `…, which could not be fetched: <git's words>`.
 
 ## 4. Decisions
 
@@ -559,13 +557,15 @@ Order, at most three workers:
 - **macOS with a real engine** (asked for by the user): GitHub's arm64 Macs cannot run a VM within theirs (GitHub's documentation, "Limitations for arm64 macOS runners"), the Intel ones can: a job on `macos-15-intel` with Colima (Docker) and a Podman machine, which runs `run_e2e` and builds WP Rocket and Imagify; versions pinned, no Docker Desktop (a program with windows and a licence). If it is slower than the slowest job of today, only weekly and on demand (`workflow_dispatch`), and before a release.
 - **Windows with a real engine:** GitHub's machines are said not to run Linux containers (sources of 2021 to 2024, none official for `windows-2025`). Try WSL2 with Podman there once; if it does not work, say so here. Else, as for the arm64 Mac: fake engine, arguments and pure parts in CI, and a real build by hand on the user's machines before the release (P8.1).
 
-### P7.1 — Private libraries · S · medium · Depends: P4.2 · ∥ P5.1, P5.4
-- `Builder::private_libraries` (`core/src/build/plugins/mod.rs`), new `core/src/git/private.rs`, `core/src/build/container.rs`, `core/src/commands/checked_out.rs`. §3.11, T8. No plugin has a list yet, so nothing changes for users. A token that cannot read one, or none: `<plugin> needs the private repository <repo>, which apvm's GitHub token cannot read: use a token that can` (`Error::Build`).
-- `CheckedOut.token` and `run_local_build` promise that the token is only kept out of errors: change both comments to "and used to fetch the plugin's private libraries for a container build".
-- Tests with a stand-in builder and local repositories, no network: trusted: branch, tag, lock file; untrusted: only the default branch and tags in the bare repository, T8 before the fetch, once; no `refs/pull`; no fetch on a cache hit, a system build, or before an approval; the token in no argument, file or environment of the engine.
+### P7.1 — Private libraries · done · ∥ P5.1, P5.4
+- §3.11, T8. No plugin has a list yet, so nothing changed for users. The step that is reported and that the limit names: `Fetching the private libraries`.
+- T8's text is in `core/src/build/container.rs` (`gets_libraries_text`).
+- Tests with a stand-in for github.com, a `git` first on `PATH` that sends the real one to local repositories: `core/src/build/container/tests/private_libraries.rs`, whole builds in `core/src/commands/build/container_library_tests.rs`. With Composer itself (`composer_finds_them_in_a_real_container`, ignored): in the lab on Docker 29 and Podman 5.4 with PHP 7.4, by default branch, tag, another branch (trusted code only) and lock file.
 
 ### P7.2 — BackWPup · M · hard · Depends: P5.3, P7.1 · ∥ P6.1b
 - `core/src/build/plugins/bwu.rs`: `supports_container`, the three of F6, `container_commands` (`COMPOSER_HOME=…`, no `--prefer-dist`, `rm` of the packages' `.git`, `npx --no-install gulp …` instead of `gulp` (F39), so the image needs no `gulp-cli`), `container_artifacts`. T7 in `cli/src/commands/build/approval{.rs,/local.rs,/source_repo.rs}`. READMEs, skill.
+- **From P7.1:** T7's number is `private_libraries().len()`. Write each `repo` as in BackWPup's `composer.json` (git compares upper and lower case, GitHub does not). Another repository of `wp-media` whose name starts with a library's, such as `backwpup-shared-x`, is sent to a copy that is not there, unless it is in the list. For a `vcs` repository Composer still asks `api.github.com` first and clones after its 404 or 403; not tried: a `429`. Those questions name the repository, nothing else. A `preferred-install` in BackWPup's `composer.json` does no harm unless it names one of the three packages exactly with `dist` (tried). Do not set `use-github-api: false`: then the other GitHub packages of `repositories` would be cloned too, with their `.git`.
+- Remove the packages' `.git` after the last Composer command: one that changes such a package without it ends with `The .git directory is missing from …` (lab).
 - `dev-master` needs `master` to be `backwpup-shared`'s default branch (untrusted code gets no other): check it first; if it is not, name the branch in the list.
 - **Needs the user's token once, on this machine:** build `free`, `pro-de`, `pro-en` with `--no-container` and `--container`, same PHP, compare file by file. Differences must be explained before `supports_container` returns `true`. Everything else works without this phase.
 - Tests: commands and artifacts per variant; T7 in the three questions for BackWPup, not for WP Rocket; T4 now also for BackWPup.

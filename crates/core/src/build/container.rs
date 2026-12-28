@@ -14,10 +14,14 @@
 //!
 //! What can fail without an engine comes first, and so do the sources: the
 //! container ends when they do not come within 10 minutes, and making an image
-//! can take longer.
+//! can take longer. A plugin's private libraries ([`libraries`]) are fetched
+//! once an engine is there, and packed with the sources: then these come after
+//! the engine, still before the image.
 //!
 //! Dropped at any moment, it leaves nothing: the container ends with its
 //! [`Container`], everything else is in the build's workspace.
+
+mod libraries;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -73,6 +77,9 @@ pub(crate) struct InContainer<'a> {
     /// container that has something of this machine, and [`Error::Container`]
     /// sends nobody to a build on the system.
     pub(crate) untrusted: bool,
+    /// apvm's GitHub token, for the plugin's private libraries only. It never
+    /// gets into the container.
+    pub(crate) token: Option<&'a str>,
 }
 
 impl InContainer<'_> {
@@ -88,7 +95,8 @@ impl InContainer<'_> {
     /// - [`Error::Container`] when there is no container build of the plugin or
     ///   for its PHP, no usable engine, code of others beside something of this
     ///   machine, or it ends without usable zips
-    /// - [`Error::Build`] when a command fails, with its messages
+    /// - [`Error::Build`] when a private library cannot be fetched, or when a
+    ///   command fails, with its messages
     /// - [`Error::BuildTimedOut`] when a step reaches its limit
     /// - what packing the sources can end with ([`pack`])
     pub(crate) async fn run(&self) -> Result<(Vec<ProducedArtifact>, ContainerOrigin)> {
@@ -96,11 +104,19 @@ impl InContainer<'_> {
         let context = context_in_container(self.runner.context.repo_dir());
         let expected = self.expected(&context)?;
         let php = self.php()?;
-        let sources = self.sources().await?;
+        let has_libraries = !self.builder.private_libraries().is_empty();
+        let packed = match has_libraries {
+            true => None,
+            false => Some(self.sources(None).await?),
+        };
 
         let engine = Engine::find(self.wanted, &CREDENTIAL_ENV_VARS).await;
         let engine = engine.map_err(|e| self.refused(e))?;
         self.start_phase(BuildPhase::PrepareContainer, preparing(&engine, php));
+        let sources = match packed {
+            Some(sources) => sources,
+            None => self.sources_with_libraries().await?,
+        };
         let mut container = self.container(&engine, php).await?;
         let built = self
             .build_in(&mut container, sources, &context, &expected)
@@ -157,10 +173,41 @@ impl InContainer<'_> {
     }
 
     /// The checkout as a tar ([`pack`]).
-    async fn sources(&self) -> Result<File> {
+    ///
+    /// # Arguments
+    ///
+    /// * `extra` - A folder whose content goes beside it
+    async fn sources(&self, extra: Option<&Path>) -> Result<File> {
         let context = &self.runner.context;
-        let packed = pack(context.repo_dir(), None, context.workspace_dir());
+        let packed = pack(context.repo_dir(), extra, context.workspace_dir());
         within(self.runner.step_limit, Some(step::PACK), packed).await
+    }
+
+    /// The checkout and the plugin's private libraries as a tar. Fetches them,
+    /// after a warning if the code that gets them is not trusted. They are gone
+    /// from the disk, but for the tar, when this ends.
+    async fn sources_with_libraries(&self) -> Result<File> {
+        let libraries = self.builder.private_libraries();
+        let reporter = self.runner.reporter;
+        if self.untrusted {
+            let text = gets_libraries_text(self.plugin, libraries.len());
+            reporter.report(&BuildEvent::Warning(text));
+        }
+        let repos: Vec<_> = libraries.iter().map(|library| library.repo).collect();
+        let step = BuildStep::new(step::FETCH_LIBRARIES, repos.join(", "));
+        reporter.report(&BuildEvent::StepStarted { step: step.clone() });
+        let workspace = self.runner.context.workspace_dir();
+        let fetched = libraries::prepare(
+            libraries,
+            self.plugin,
+            self.untrusted,
+            self.token,
+            workspace,
+        );
+        let limit = self.runner.step_limit;
+        let fetched = within(limit, Some(step::FETCH_LIBRARIES), fetched).await?;
+        reporter.report(&BuildEvent::StepCompleted { step });
+        self.sources(Some(fetched.path())).await
     }
 
     /// The container to build in, started.
@@ -468,6 +515,20 @@ fn unknown_php_text(plugin: &str, main_file: Option<&str>) -> String {
     format!(
         "{plugin} does not say which PHP it needs (no usable 'Requires PHP' in {file}): building \
          with PHP {PHP_IF_UNKNOWN}, the oldest a container can have"
+    )
+}
+
+/// The warning before code that is not trusted gets the plugin's private
+/// libraries.
+///
+/// # Arguments
+///
+/// * `plugin` - The plugin's name
+/// * `count` - How many there are
+fn gets_libraries_text(plugin: &str, count: usize) -> String {
+    format!(
+        "This code gets the {count} private libraries {plugin} needs, with their history, and \
+         could send them out."
     )
 }
 

@@ -81,8 +81,8 @@ pub struct LocalOrigin {
 ///   `no_cache` is irrelevant: nothing is cached)
 /// * `source` - The local repository
 /// * `project` - The registry project being built
-/// * `token` - apvm's GitHub token, if any: never used, only kept out of
-///   errors
+/// * `token` - apvm's GitHub token, if any: kept out of errors and used to
+///   fetch the plugin's private libraries for a build in a container
 /// * `reporter` - Receives the build events
 /// * `warm_cache` - Must be `false`: a local build can't warm the cache
 ///
@@ -401,7 +401,7 @@ struct LocalCheckout<'a> {
     /// Whether the repository is untrusted (approved): build without
     /// credentials.
     untrusted: bool,
-    /// apvm's GitHub token, if any, to keep out of errors.
+    /// apvm's GitHub token, if any ([`CheckedOut::token`]).
     token: Option<&'a str>,
     /// What the build is built from, for [`BuildOutput::local`].
     origin: LocalOrigin,

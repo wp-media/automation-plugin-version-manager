@@ -37,8 +37,9 @@ pub(crate) struct CheckedOut<'a> {
     /// The longest time for each build command
     /// ([`BuildLimits::step`](crate::BuildLimits::step)).
     pub(crate) step_limit: Option<Duration>,
-    /// apvm's GitHub token, if any: only to keep it out of errors
-    /// ([`BuildRunner::hide_token`]).
+    /// apvm's GitHub token, if any: kept out of errors
+    /// ([`BuildRunner::hide_token`]) and used to fetch the plugin's private
+    /// libraries for a build in a container ([`Builder::private_libraries`]).
     pub(crate) token: Option<&'a str>,
     /// Tell when the system's PHP is not the plugin's lowest one
     /// ([`BuildRequest::check_php`](crate::BuildRequest::check_php)). Nothing
@@ -160,6 +161,7 @@ pub(crate) async fn build_checked_out(
                 wanted,
                 limit,
                 untrusted: spec.strip_credentials,
+                token: spec.token,
             };
             // Boxed, so that builds on the system do not carry its size
             let (zips, origin) = Box::pin(build.run()).await?;
