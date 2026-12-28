@@ -577,6 +577,9 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
         const options = { project: 'wp-rocket', gitRef: 'branch:develop', version: '1.0' };
         const install = (more) => apvm.installBuild(manager, { sites: ['shop'] }, { ...options, ...more });
         const plan = await install({ dryRun: true });
+        // How the run log's line about the build ends
+        const logged = ({ log }) => fs.readFileSync(log, 'utf8').split('\\n')
+          .find((line) => line.includes(' build: ')).endsWith(' no-cache no container yes');
         const asked = docker.calls().length;
         docker.answer('ps', 'echo "Cannot connect" >&2; exit 1');
         const refused = await install({}).catch(({ code, reason, engine, log }) =>
@@ -586,6 +589,7 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
         const again = await install({ container: false, ifInstalled: 'replace' });
         console.log(JSON.stringify({
           plan: plan.dryRun, asked, refused, ok: report.ok, container: build.container,
+          logged: [plan, report, again.report].map(logged),
           again: [again.report.ok, again.build.container], gone: await gone(docker), steps: steps(),
         }));
       `,
@@ -596,6 +600,7 @@ describe.skipIf(!hasStage)('a build in a container (fake engine)', () => {
         refused: { code: 'ContainerUnavailable', reason: 'notRunning', engine: 'docker', log: true },
         ok: true,
         container: { php: '7.4', engine: 'docker' },
+        logged: [true, true, false],
         again: [true, null],
         gone: true,
         steps: ['container', 'system'],

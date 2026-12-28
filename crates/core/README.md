@@ -412,7 +412,8 @@ given, cut at 256 characters, quoted and escaped), then ` repo '<owner/repo>'`
 only for another repository (as typed, quoted), then ` build-timeout <T>`
 and/or ` build-step-timeout <T>` only for a limit other than its default
 (`2 h`, `1500 ms`; `none` for no limit), then ` license '<name>'` only with a
-license (never its email or key).
+license (never its email or key), then ` container yes` or ` container unless-release`
+only with a container asked for (`container_use`).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
