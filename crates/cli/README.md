@@ -756,9 +756,9 @@ The next build in a container makes its image again.
 (the user's own too) with its base, and what an apvm may just be making (images without a
 name, or a base alone, younger than 10 minutes); and what the engine did not remove, a volume
 too, with its words. Your own containers, volumes, build cache and images stay, also what you
-made of apvm's with `docker commit`. Two kinds of images cannot be told from apvm's, and go unless a container uses them: **one without a name built `FROM` apvm's, and a
-pinned `alpine` or `php` pulled by its digest and never tagged.** A tag keeps both. A build that
-starts in the same moment may fail for its missing image: run it again.
+made of apvm's with `docker commit` or `FROM` one, with a name or without. One kind cannot be told from
+apvm's, and goes unless a container uses it: **a pinned `alpine` or `php` pulled by its digest and never
+tagged.** A tag keeps it. A build that starts in the same moment may fail for its missing image: run it again.
 
 `apvm uninstall` tells when such images stay (it asks for 5 s at most), with the engine's
 `image rm` command that removes exactly those when apvm is gone.

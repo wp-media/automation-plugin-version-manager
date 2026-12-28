@@ -81,8 +81,9 @@ impl FakeEngine {
     ///
     /// * `images` - The images, a row for each: `name|label|age|id|size|layers|tags`.
     ///   `name` is `<none>` for one without a name, `label` is `yes` for one
-    ///   with apvm's label, `copy` for one that was committed from a container
-    ///   of apvm's, `age` is in seconds, `layers` and `tags` are separated by
+    ///   with apvm's label; for the user's images without a name that have it
+    ///   too it is `copy` (committed from a container of apvm's), `built` (on
+    ///   an image of apvm's) or `pulled` (by its digest). `age` is in seconds, `layers` and `tags` are separated by
     ///   commas. One with two names has two rows with the same id
     /// * `containers` - The containers: `id|name|label|state|age|image`, with
     ///   the age in the engine's words and the image's id
@@ -246,9 +247,10 @@ const BUILDS: [(&str, &str); 6] = [
 
 /// The answers of an engine with a store: [`FakeEngine::store`]. Files, as the
 /// Node.js tests use them too (`__tests__/container-lab.ts`).
-const STORE: [(&str, &str); 6] = [
+const STORE: [(&str, &str); 7] = [
     ("image-ls", store_answer!("image-ls")),
     ("image-inspect", store_answer!("image-inspect")),
+    ("image-history", store_answer!("image-history")),
     ("image-rm", store_answer!("image-rm")),
     ("ps", store_answer!("ps")),
     ("volume", store_answer!("volume")),

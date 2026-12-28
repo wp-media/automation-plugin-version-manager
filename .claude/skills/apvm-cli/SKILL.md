@@ -714,9 +714,8 @@ The images apvm makes in Docker or Podman for builds
   old), what the engine did not remove (a volume too). Run `clean` again later. This is no failure (exit 0).
 - `(0 B freed)` and `an image of yours has it too: removing it frees nothing`: the user's own tag,
   or an image built on it, keeps the space.
-- The user's containers, volumes, build cache and images stay, but for two kinds of images without a
-  tag and container: one built `FROM` apvm's, and a pinned `alpine`/`php` pulled by its digest.
-  Tag them to keep them. Do not use `docker image prune` or `docker system prune` for apvm's images.
+- The user's containers, volumes, build cache and images stay, also what they built `FROM` apvm's, but for
+  a pinned `alpine`/`php` pulled by its digest, without a tag and a container: tag it to keep it. Do not use `docker image prune` or `docker system prune` for apvm's images.
 
 ```sh
 apvm container status
