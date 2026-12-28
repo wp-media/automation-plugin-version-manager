@@ -247,20 +247,57 @@ async fn without_a_token_nothing_is_asked() {
 }
 
 #[tokio::test]
-async fn a_refused_token_is_no_access_and_not_in_the_error() {
+async fn another_server_that_wants_a_password_is_no_matter_of_access() {
     let library = Library::new();
     let git_dir = library.repo.path().join(".git");
     let server = HttpGitServer::start(&git_dir, Access::Private(header("another-token")));
     let error = library.fetch_from(&server).await.unwrap_err();
-    let FetchError::NoAccess(Some(said)) = error else {
+    let FetchError::Failed(said) = error else {
         panic!("{error:?}");
     };
     assert!(
         said.as_str().contains("terminal prompts disabled"),
         "{said}"
     );
-    assert!(!said.as_str().contains(TOKEN));
-    assert!(!said.as_str().contains(&header(TOKEN)));
+}
+
+#[test]
+fn the_token_is_in_no_error_whatever_git_says() {
+    let mut out = crate::git::command()
+        .arg("no-such-command")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let auth = TokenAuth::new("https://github.com/", TOKEN, None).unwrap();
+    for (words, is_access) in [("Repository not found", true), ("broken", false)] {
+        out.stderr = format!("{words}: {TOKEN}, Authorization: {}", header(TOKEN)).into_bytes();
+        let said = match succeeded(out.clone(), &auth).unwrap_err() {
+            FetchError::NoAccess(Some(said)) if is_access => said,
+            FetchError::Failed(said) if !is_access => said,
+            other => panic!("{other:?}"),
+        };
+        let clean = format!("{words}: [REDACTED], Authorization: Basic [REDACTED]");
+        assert_eq!(said.as_str(), clean);
+    }
+}
+
+/// On a disk that takes two names for one, a name as a file may fail.
+#[tokio::test]
+async fn a_download_makes_no_file_for_a_name_whatever_the_user_configured() {
+    let library = Library::new();
+    let into = library.copy();
+    create(&into).unwrap();
+    let configured = "[fetch]\n\tprune = true\n\tpruneTags = true\n";
+    std::fs::write(into.join("config"), format!("{CONFIG}{configured}")).unwrap();
+    let main = git_stdout(library.repo.path(), &["rev-parse", "main"]);
+    let listed = format!("ref: refs/heads/main\tHEAD\n{main}\trefs/heads/main\n");
+    let refs = Refs::read(listed.as_bytes(), History::All).unwrap();
+    let auth = TokenAuth::new("https://github.com/", TOKEN, None).unwrap();
+    download(&file_url(&library.repo), &refs, &auth, &into)
+        .await
+        .unwrap();
+    assert!(library.has(&main));
+    assert_eq!(library.refs(), [""; 0]);
 }
 
 #[tokio::test]
@@ -337,6 +374,8 @@ fn what_git_says_tells_a_refusal_from_the_rest() {
         "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
         "fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 500",
         "fatal: unable to access 'https://github.com/a/b.git/': CONNECT tunnel failed, response 403",
+        "fatal: could not read Password for 'http://me@proxy.test:3128': terminal prompts disabled",
+        "fatal: could not read Username for 'http://proxy.test:3128': terminal prompts disabled",
         "fatal: write error: No space left on device",
     ] {
         assert!(!is_refusal(said), "{said}");

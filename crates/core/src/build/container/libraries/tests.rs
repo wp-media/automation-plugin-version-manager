@@ -42,11 +42,9 @@ fn every_address_of_a_library_leads_to_its_copy() {
         "ssh://git@github.com/",
     ] {
         for name in ["lib", "lib-more"] {
-            for ending in ["", ".git"] {
-                let address = format!("{host}apvm-stand-in/{name}{ending}");
-                let copy = format!("/work/private/{name}.git");
-                assert_eq!(rewritten(&address), copy, "{address}");
-            }
+            let address = format!("{host}apvm-stand-in/{name}.git");
+            let copy = format!("/work/private/{name}.git");
+            assert_eq!(rewritten(&address), copy, "{address}");
         }
     }
 }
@@ -55,6 +53,9 @@ fn every_address_of_a_library_leads_to_its_copy() {
 fn other_addresses_stay_as_they_are() {
     for address in [
         "https://github.com/apvm-stand-in/other.git",
+        // Its name starts with a library's
+        "https://github.com/apvm-stand-in/lib-other.git",
+        "git@github.com:apvm-stand-in/lib-other.git",
         "https://github.com/other/lib.git",
         "https://example.test/apvm-stand-in/lib.git",
         "git@example.test:apvm-stand-in/lib.git",

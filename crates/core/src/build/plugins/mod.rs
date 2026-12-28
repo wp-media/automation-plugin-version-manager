@@ -980,8 +980,9 @@ pub trait Builder: Send + Sync {
     ///
     /// Only a Composer that runs with `COMPOSER_HOME=/work/composer` and
     /// without `--prefer-dist` finds them. It clones them, so
-    /// [`container_commands`](Self::container_commands) must remove the `.git`
-    /// of each from `vendor` before a zip is made.
+    /// [`container_commands`](Self::container_commands) must replace each in
+    /// `vendor` by its archive (`git archive`) before a zip is made: a clone has
+    /// its `.git` and the files that `export-ignore` keeps out of an archive.
     ///
     /// # Default
     ///

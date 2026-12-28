@@ -214,8 +214,9 @@ fn succeeded(out: std::process::Output, auth: &TokenAuth) -> Result<Vec<u8>> {
 /// repository. GitHub does not tell that apart from one that is not there.
 fn is_refusal(said: &str) -> bool {
     const REFUSALS: [&str; 5] = [
-        // 401: the token is wrong or has expired, and git may not ask
-        "terminal prompts disabled",
+        // 401: the token is wrong or has expired, and git may not ask. With the
+        // host, as git says the same of a proxy that wants a password
+        "could not read Username for 'https://github.com'",
         "Authentication failed",
         "Repository not found",
         // 404, whatever the server says

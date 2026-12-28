@@ -8,8 +8,13 @@
 //! /work/composer/config.json    makes Composer clone them (COMPOSER_HOME)
 //! ```
 //!
-//! Neither the plugin's files nor a file in its zip change by that. No file
-//! holds the token or anything of this machine ([`crate::git::private`]).
+//! The plugin's own files do not change by that, but what Composer installs
+//! does: a clone also has the files that `.gitattributes` leaves out of an
+//! archive (`export-ignore`), and `installed.json` calls it `source`. The
+//! builder's commands have to undo that, or both get into the zip.
+//!
+//! No file holds the token or anything of this machine
+//! ([`crate::git::private`]).
 //!
 //! [`Builder::private_libraries`]: crate::build::plugins::Builder::private_libraries
 
@@ -101,10 +106,9 @@ fn path_of(library: &PrivateLibrary) -> String {
 /// Git's configuration in the container: each library's addresses at
 /// github.com stand for its copy.
 ///
-/// Both with and without `.git`, as git compares only how an address starts,
-/// and the longest match wins. So another repository of the same owner whose
-/// name starts with a library's (`o/lib-more` beside `o/lib`) is found only if
-/// it is in the list too.
+/// Only addresses that end in `.git`, as git compares just how an address
+/// starts: `o/lib` would also stand for `o/lib-more`. For a repository of type
+/// `vcs` Composer adds the ending itself; one of type `git` must have it.
 fn git_config(libraries: &[PrivateLibrary]) -> String {
     const HOSTS: [&str; 3] = [
         "https://github.com/",
@@ -112,10 +116,8 @@ fn git_config(libraries: &[PrivateLibrary]) -> String {
         "ssh://git@github.com/",
     ];
     let section = |library: &PrivateLibrary| {
-        let addresses = HOSTS.iter().flat_map(|host| {
-            let address = format!("\tinsteadOf = {host}{}", library.repo);
-            [format!("{address}.git\n"), format!("{address}\n")]
-        });
+        let address = |host| format!("\tinsteadOf = {host}{}.git\n", library.repo);
+        let addresses = HOSTS.iter().map(address);
         let copy = path_of(library);
         format!("[url \"{WORK}/{copy}\"]\n{}", addresses.collect::<String>())
     };

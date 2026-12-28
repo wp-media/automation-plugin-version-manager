@@ -99,7 +99,7 @@ Automation Plugin Version Manager (APVM) is a Rust-based CLI tool and library fo
 
 ### Key Architectural Components
 - **Core**: The main library which provides most important functionalities like plugin building, version switching and helpers to use other crates in this project. Re-exports `apvm-container` as `apvm_core::container`
-- **Builder**: Per plugin module responsible for building plugins from various sources (GitHub PRs, branches, tags, etc). It also says whether and how the plugin is built in a container (`supports_container`, `container_commands`, `container_artifacts`); core does so for a request with a `ContainerRequest`, which no front end sends yet
+- **Builder**: Per plugin module responsible for building plugins from various sources (GitHub PRs, branches, tags, etc). It also says whether and how the plugin is built in a container (`supports_container`, `container_commands`, `container_artifacts`, `private_libraries`: fetched here with the token, which stays outside); core does so for a request with a `ContainerRequest`, which no front end sends yet
 - **CLI**: Command-line interface built using Clap for user interaction
 - **Config**: Configuration management using Serde for serialization/deserialization of settings
 - **Storage**: Handles local storage of plugin versions and metadata with a specific directory structure

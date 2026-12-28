@@ -57,7 +57,7 @@ impl GitHubStandIn {
         let script = format!(
             r#"case "$*" in *https://github.com/apvm-stand-in/*)
 	echo "$*" >>"$0.asked"
-	env >>"$0.env"
+	if env | grep -qF '{}'; then echo held >>"$0.held"; fi
 	if [ -e "$0.hangs" ]; then echo $$ >>"$0.pids"; exec sleep 60; fi
 	# What a user may have configured
 	set -- -c core.logAllRefUpdates=always -c fetch.prune=true -c fetch.pruneTags=true \
@@ -66,6 +66,7 @@ esac
 PATH=${{PATH#*:}}
 export PATH
 exec git -c "url.file://{}/apvm-stand-in/.insteadOf=https://github.com/apvm-stand-in/" "$@""#,
+            crate::git::credential(TOKEN),
             repos.display()
         );
         tools.put("git", &script);
@@ -272,14 +273,13 @@ fn a_step_finds_them_at_their_usual_address() {
 fn the_token_reaches_only_the_two_gits_and_nothing_of_this_machine_the_container() {
     let name = "the_token_reaches_only_the_two_gits_and_nothing_of_this_machine_the_container";
     test(name, async |setup: Setup, github: GitHubStandIn| {
-        let builder = needing(["env > /work/env", PACK]);
+        let builder = needing([NO_TOKEN, PACK]);
         setup.build(&setup.with_token(&builder), &[]).await.unwrap();
 
         let credential = crate::git::credential(TOKEN);
         // Control: that is how it got to them
-        let env = std::fs::read_to_string(github.file("env")).unwrap();
-        let count = env.matches(&credential).count();
-        assert_eq!(count, GitHubStandIn::ALL.len());
+        let held = lines(&github.file("held")).len();
+        assert_eq!(held, GitHubStandIn::ALL.len());
         let runs = std::fs::read_to_string(github.file("runs")).unwrap();
         let asked = std::fs::read_to_string(github.file("asked")).unwrap();
         for secret in [TOKEN, &credential] {
@@ -287,7 +287,7 @@ fn the_token_reaches_only_the_two_gits_and_nothing_of_this_machine_the_container
             assert!(!setup.told().concat().contains(secret));
             for (n, call) in setup.docker.calls().iter().enumerate() {
                 assert!(!call.concat().contains(secret), "{call:?}");
-                assert!(!setup.docker.env(n + 1).contains(secret), "{call:?}");
+                assert!(!setup.docker.env(n + 1).contains(secret), "call {n}");
             }
             let found = files_containing(&setup.state.join("work"), secret);
             assert!(found.is_empty(), "{found:?}");
@@ -435,7 +435,7 @@ const OTHER_BRANCH: &str = "rm -rf vendor; COMPOSER_HOME=/work/composer composer
                             grep -qx 'not published' vendor/inpsyde/lib/f";
 
 /// Fails if apvm's token is anywhere a step can read.
-const NO_TOKEN: &str = "! env | grep fake-token && ! grep -rlE 'fake-token|eC1hY2Nlc3MtdG9rZW46' \
+const NO_TOKEN: &str = "! env | grep -qE 'fake-token|eC1hY2Nlc3MtdG9rZW46' && ! grep -rlE 'fake-token|eC1hY2Nlc3MtdG9rZW46' \
                         /work";
 
 /// Composer itself, in a real engine: see `build::container::real_tests`. It
