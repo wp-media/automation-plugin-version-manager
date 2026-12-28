@@ -692,7 +692,7 @@ The images apvm makes in Docker or Podman for builds
   service (`DOCKER_HOST`, Podman Desktop's Docker compatibility): then Podman's own program is, if installed.
 - `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
   image in use (by any container) and its base, what may just be being made (under 10 minutes
-  old). Run `clean` again later. This is no failure (exit 0).
+  old), what the engine did not remove (a volume too). Run `clean` again later. This is no failure (exit 0).
 - `(0 B freed)` and `an image of yours has it too: removing it frees nothing`: the user's own tag,
   or an image built on it, keeps the space.
 - The user's containers, volumes, build cache and images stay, but for two kinds of images without a

@@ -29,11 +29,12 @@ use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, check_token_option, resolve_config};
 use crate::container::{BuildFromOptions, ContainerDefaults, ENGINE_OF_INSTANCE};
+use crate::container_upkeep::{self, JsContainerCleanReport, JsContainerStatus};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option, longer_hint};
 use crate::license::{self, Given, StoredLicense, Unquoted};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
-use crate::sites::{Rejection, SiteManager, spawn_until};
+use crate::sites::{Rejection, SiteManager, spawn, spawn_until};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
@@ -441,6 +442,72 @@ impl Apvm {
                 })?;
             Ok(JsCacheStatus::from(&status))
         }))
+    }
+
+    /// The Docker or Podman that this instance's builds in a container use (its
+    /// `containerEngine`, else the first that can be used), and what apvm keeps
+    /// there: `apvm container status`. Changes nothing, and needs no
+    /// `container: true`.
+    ///
+    /// Without a usable engine it resolves too: `problem` says why.
+    /// Takes a second or less; at most a minute with an engine that hangs.
+    ///
+    /// # TypeScript
+    ///
+    /// ```typescript
+    /// const { engine, problem, images, bytes } = await apvm.containerStatus();
+    /// console.log(problem ? problem.message : `${engine}: ${images.length} images, ${bytes} bytes`);
+    /// ```
+    #[napi(ts_return_type = "Promise<JsContainerStatus>")]
+    pub fn container_status<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, JsContainerStatus>> {
+        spawn(env, Ok(container_upkeep::status(self.containers.engine())))
+    }
+
+    /// Remove what apvm keeps in that engine: its images, also those of other
+    /// versions of apvm, and its leftover containers and volumes
+    /// (`apvm container clean`). There is no prompt: the call is the consent.
+    /// With `dryRun: true`, only reports them. The next build in a container
+    /// makes its image again.
+    ///
+    /// Nothing else is touched. What an apvm works with, or any container uses,
+    /// stays, and so does what the engine does not remove: `kept` says why, and
+    /// the call resolves all the same.
+    ///
+    /// Takes seconds; at most about 5 minutes with an engine that hangs.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` for options that are not a plain object, have an
+    /// unknown key, or a `dryRun` that is no boolean (`undefined` and `null`
+    /// too: omit it instead), before any engine is asked;
+    /// `ContainerUnavailable`, with `reason` and `engine`, when there is no
+    /// engine to clean, or it stops answering: the message says so if something
+    /// may be gone by then.
+    ///
+    /// # TypeScript
+    ///
+    /// ```typescript
+    /// const { bytesFreed, kept } = await apvm.cleanContainers();
+    /// for (const { name, message } of kept) console.log(`${name} stays: ${message}`);
+    /// ```
+    #[napi(
+        ts_args_type = "options?: CleanContainersOptions | undefined | null",
+        ts_return_type = "Promise<JsContainerCleanReport>"
+    )]
+    pub fn clean_containers<'env>(
+        &self,
+        env: &'env Env,
+        options: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, JsContainerCleanReport>> {
+        let engine = self.containers.engine();
+        let dry_run = container_upkeep::read_dry_run(options);
+        spawn(
+            env,
+            dry_run.map(|dry_run| container_upkeep::clean(engine, dry_run)),
+        )
     }
 
     /// List all registered project names.

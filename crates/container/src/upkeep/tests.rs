@@ -366,25 +366,27 @@ fn what_the_engine_does_not_remove_is_told_with_its_words() {
         let kept: Vec<_> = done
             .kept
             .iter()
-            .map(|kept| (kept.name.as_str(), kept.is_container, kept.why.to_string()))
+            .map(|kept| (kept.name.as_str(), kept.kind.name(), kept.why.to_string()))
             .collect();
         let plain = "the engine did not remove it".to_string();
         assert_eq!(
             kept,
             [
-                ("apvm-build-1-000000aa", true, plain.clone()),
+                ("apvm-build-1-000000aa", "container", plain.clone()),
+                // It failed without a word about it
+                (&format!("{:064}", 1), "volume", plain.clone()),
                 // Nobody asked the engine for it
                 (
                     &name("aaaaaaaaaaaa-base"),
-                    false,
+                    "image",
                     "an image that stays is built on it".to_string()
                 ),
                 (
                     &name("aaaaaaaaaaaa-php7.4"),
-                    false,
+                    "image",
                     format!("{plain}: no \\u{{1b}}[2J way")
                 ),
-                ("sha256:0f", false, plain),
+                ("sha256:0f", "image", plain),
             ]
         );
     });
@@ -504,6 +506,45 @@ fn an_image_of_the_users_with_a_name_in_apvms_repository_stays() {
         assert_eq!(setup.cleaned().await, (vec![], vec![]));
         setup.engine.remove_old_images().await;
         assert_eq!(setup.fake.images(), odd);
+    });
+}
+
+#[test]
+fn a_volume_that_the_engine_refuses_to_remove_is_told_with_its_words() {
+    test(|| async {
+        let [busy, gone, free] = ["0a1b", "2c3d", "4e5f"].map(|part| part.repeat(16));
+        // One that got a container meanwhile is not listed any more, and is
+        // there all the same
+        for listed in [&[][..], &[&busy]] {
+            let setup = Setup::new(&[], &[]);
+            let list = |names: &[&String]| -> String {
+                let rows = names.iter().map(|name| format!("echo '{name} 5'; "));
+                rows.collect()
+            };
+            // The words are Docker's
+            let script = format!(
+                "if [ \"$2\" = rm ]; then : >\"$state/asked\"
+                    echo 'get {gone}: no such volume' >&2
+                    echo 'remove {busy}: volume is in \u{1b}use' >&2
+                    exit 1
+                 elif [ -e \"$state/asked\" ]; then {after} :
+                 else {all} fi",
+                after = list(listed),
+                all = list(&[&busy, &gone, &free]),
+            );
+            setup.fake.answer("volume", &script);
+            let done = clean_with(&setup.engine, false).await.expect("a result");
+            assert_eq!(done.volumes, [gone.clone(), free.clone()]);
+            let said = Some(Shown::text(&format!(
+                "remove {busy}: volume is in \u{1b}use"
+            )));
+            let kept = Kept {
+                kind: Thing::Volume,
+                name: busy.clone(),
+                why: Why::Refused { said },
+            };
+            assert_eq!(done.kept, [kept]);
+        }
     });
 }
 

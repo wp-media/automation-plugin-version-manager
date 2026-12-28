@@ -630,6 +630,7 @@ describe('editing', () => {
       [new ServerClass(), 'must be a plain object'],
       [new Map([['id', 'x']]), 'must be a plain object'],
       [Object.create({ id: 'x', host: 'h' }), 'must be a plain object'],
+      [Object.create(Object.assign(Object.create(null), { id: 'x', host: 'h' })), 'must be a plain object'],
       [[], 'upsertServer() must be an object, got an array'],
       ['eu-1', 'upsertServer() must be an object, got a string'],
       [undefined, 'upsertServer() must be an object, got undefined'],

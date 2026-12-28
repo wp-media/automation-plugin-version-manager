@@ -8,6 +8,13 @@ use std::time::Duration;
 
 use crate::image::recipe;
 
+/// The script of `tests/support/fake-engine-store` that answers a call.
+macro_rules! store_answer {
+    ($call:literal) => {
+        include_str!(concat!("../../../tests/support/fake-engine-store/", $call))
+    };
+}
+
 /// What a Podman without settings of its own tells of the mounts of apvm's
 /// containers. A line more is a mount or a device that its settings add.
 pub const PODMAN_MOUNTS: &str = include_str!("run/fixtures/podman-5.4-rootless.txt");
@@ -107,6 +114,19 @@ impl FakeEngine {
     /// long ago.
     pub fn lose_volume(&self, name: &str) {
         fs::write(self.state.join("volumes"), format!("{name} 5\n")).expect("its store");
+    }
+
+    /// Makes a store keep its volumes: as an engine whose disk has a fault.
+    pub fn refuse_volumes(&self) {
+        let script = r#"case $2 in
+            ls) cat "$state/volumes" ;;
+            rm) shift 2
+                for name; do
+                    echo "Error response from daemon: remove $name: device or resource busy" >&2
+                done
+                exit 1 ;;
+        esac"#;
+        self.answer("volume", script);
     }
 
     /// Whether the store has a volume left.
@@ -216,88 +236,15 @@ const BUILDS: [(&str, &str); 6] = [
     ),
 ];
 
-/// The answers of an engine with a store: [`FakeEngine::store`].
+/// The answers of an engine with a store: [`FakeEngine::store`]. Files, as the
+/// Node.js tests use them too (`__tests__/container-lab.ts`).
 const STORE: [(&str, &str); 6] = [
-    (
-        "image-ls",
-        r#"nameless='' least=0 of='yes copy'
-        for arg; do case $arg in
-            dangling=true) nameless=yes ;;
-            until=*) least=${arg#until=}; least=${least%s} ;;
-            label=dev.apvm.container=1) of=copy ;;
-        esac; done
-        while IFS='|' read -r name label age id _; do
-            case $of in *"$label"*) ;; *) continue ;; esac
-            [ "$age" -ge "$least" ] || continue
-            case $nameless$name in
-                'yes<none>') echo "$id" ;;
-                yes*) ;;
-                '<none>') echo '<none>:<none>' ;;
-                *) echo "$name" ;;
-            esac
-        done <"$state/images""#,
-    ),
-    (
-        "image-inspect",
-        r#"format=$4 missing=''
-        shift 4
-        for wanted; do
-            row=$(awk -F'|' -v it="$wanted" '$1 == it || $4 == it { print; exit }' "$state/images")
-            [ -n "$row" ] || { missing=$wanted; continue; }
-            IFS='|' read -r name _ _ id size layers tags <<ROW
-$row
-ROW
-            case $format in
-                '{{range .RepoTags'*) echo "$tags" | tr , '\n' ;;
-                *)
-                    printf 'id %s\nsize %s\ncreated "2026-12-27T10:20:30.5Z"\n' "$id" "$size"
-                    case $name in *@sha256:*) echo "digest $name" ;; esac
-                    echo "$tags" | tr , '\n' | sed 's/^/tag /'
-                    echo "$layers" | tr , '\n' | sed 's/^/layer /'
-                    echo ;;
-            esac
-        done
-        [ -z "$missing" ] || fail "No such image: $missing" 1"#,
-    ),
-    (
-        "image-rm",
-        r#"found=$(awk -F'|' -v it="$3" '$1 == it || $4 == it { print $4; exit }' "$state/images")
-        [ -n "$found" ] || fail "No such image: $3" 1
-        ! grep -q "|$found\$" "$state/containers" || fail "conflict: a container uses $3" 1
-        awk -F'|' -v it="$3" '$1 != it && $4 != it' "$state/images" >"$state/left"
-        mv "$state/left" "$state/images""#,
-    ),
-    (
-        "ps",
-        r#"images='' format=''
-        for arg; do case $arg in
-            ancestor=*) images="$images ${arg#ancestor=} " ;;
-            label=dev.apvm.none) exit 0 ;;
-            '{{'*) format=$arg ;;
-        esac; done
-        while IFS='|' read -r id name label status age of; do
-            case $format in
-                '{{.ID}} {{.Names}} {{.State}} {{.RunningFor}}')
-                    [ "$label" != yes ] || echo "$id $name $status $age" ;;
-                '') case $images in *" $of "*) echo "$id" ;; esac ;;
-            esac
-        done <"$state/containers""#,
-    ),
-    (
-        "volume",
-        r#"case $2 in
-            ls) cat "$state/volumes" ;;
-            rm) : >"$state/volumes" ;;
-        esac"#,
-    ),
-    (
-        "rm",
-        r#"shift 3
-        for id; do
-            grep -v "^$id|" "$state/containers" >"$state/left" || :
-            mv "$state/left" "$state/containers"
-        done"#,
-    ),
+    ("image-ls", store_answer!("image-ls")),
+    ("image-inspect", store_answer!("image-inspect")),
+    ("image-rm", store_answer!("image-rm")),
+    ("ps", store_answer!("ps")),
+    ("volume", store_answer!("volume")),
+    ("rm", store_answer!("rm")),
 ];
 
 /// Waits until a file is there.

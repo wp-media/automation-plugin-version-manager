@@ -1,0 +1,19 @@
+format=$4 missing=''
+shift 4
+for wanted; do
+    row=$(awk -F'|' -v it="$wanted" '$1 == it || $4 == it { print; exit }' "$state/images")
+    [ -n "$row" ] || { missing=$wanted; continue; }
+    IFS='|' read -r name _ _ id size layers tags <<ROW
+$row
+ROW
+    case $format in
+        '{{range .RepoTags'*) echo "$tags" | tr , '\n' ;;
+        *)
+            printf 'id %s\nsize %s\ncreated "2026-12-27T10:20:30.5Z"\n' "$id" "$size"
+            case $name in *@sha256:*) echo "digest $name" ;; esac
+            echo "$tags" | tr , '\n' | sed 's/^/tag /'
+            echo "$layers" | tr , '\n' | sed 's/^/layer /'
+            echo ;;
+    esac
+done
+[ -z "$missing" ] || fail "No such image: $missing" 1

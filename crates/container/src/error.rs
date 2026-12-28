@@ -13,9 +13,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Why a build cannot run in a container, or did not end well there. A
 /// command of the build that fails is none of these.
 ///
-/// Every text of others in it is a [`Shown`], safe to print.
+/// Every text of others in it is a [`Shown`], safe to print. Not
+/// `non_exhaustive`: the front ends list every [`reason`](Self::reason), and
+/// must not miss a new one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Error {
     /// apvm itself runs in a container ([`crate::inside_container`]).
     #[error(
