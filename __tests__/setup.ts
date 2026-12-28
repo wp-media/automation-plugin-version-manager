@@ -28,6 +28,16 @@ process.env.APVM_INVENTORY = join(inventoryDir, 'inventory.json');
 const licensesDir = mkdtempSync(join(tmpdir(), 'apvm-test-licenses-'));
 process.env.APVM_LICENSES = join(licensesDir, 'licenses.json');
 
+// No test reaches a real Docker or Podman of this machine: both are told to use
+// a socket that does not exist, and Podman settings that do not exist, without
+// which it does nothing (before 4.0 it ignores CONTAINER_HOST). The same as
+// `Sandbox` in crates/cli/tests/common/mod.rs. See engines.test.ts.
+process.env.DOCKER_HOST = 'unix:///nonexistent/apvm-tests.sock';
+process.env.CONTAINER_HOST = 'unix:///nonexistent/apvm-tests.sock';
+process.env.CONTAINERS_CONF = '/nonexistent/apvm-tests.conf';
+delete process.env.DOCKER_CONTEXT;
+delete process.env.CONTAINER_CONNECTION;
+
 // Keep the git of the tests out of the caller's repository.
 //
 // Git exports GIT_DIR, GIT_INDEX_FILE, … to what it starts: under a hook of a

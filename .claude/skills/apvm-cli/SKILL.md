@@ -633,6 +633,7 @@ The images apvm makes in Docker or Podman for builds in a container, and leftove
 - Engine: Docker; Podman if Docker is missing or does not answer. Only that one is looked at;
   `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
   `Address:` may be another machine (no user shown): `clean` removes there.
+  Podman before 4.0 is refused when `CONTAINER_HOST` or `CONTAINER_CONNECTION` is set: it ignores them.
 - `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
   image in use (by any container) and its base, what may just be being made (under 10 minutes
   old). Run `clean` again later. This is no failure (exit 0).
