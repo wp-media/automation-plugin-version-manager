@@ -219,7 +219,8 @@ check() {
 	done
 }
 
-# logs — see the usage. Best effort: each part on its own.
+# logs — see the usage. Best effort: each part on its own, and never a failure. Not every
+# job has a mirror.
 logs() {
 	use_session
 	set +e
@@ -236,8 +237,11 @@ logs() {
 	"$ENGINE" system df -v | head -60
 	df -hT
 	df -i /
-	echo "== the mirror"
-	tail -50 "$MIRROR_LOG"
+	[ ! -f "$MIRROR_LOG" ] || {
+		echo "== the mirror"
+		tail -50 "$MIRROR_LOG"
+	}
+	return 0
 }
 
 case "${1:-}" in

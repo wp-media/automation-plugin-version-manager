@@ -120,10 +120,17 @@ unpack() {
 	unzip -q "$1" -d "$2"
 }
 
+# new_repo FOLDER — a repository whose files stay as they are: Git for Windows would change
+# the ends of their lines, and warn for each.
+new_repo() {
+	git init -q "$1"
+	git -C "$1" config core.autocrlf false
+}
+
 # cloned REPOSITORY COMMIT FOLDER — a clone of a public repository of wp-media at a commit.
 cloned() {
 	[ ! -d "$3" ] || return 0
-	git init -q "$3"
+	new_repo "$3"
 	git -C "$3" remote add origin "https://github.com/wp-media/$1.git"
 	git -C "$3" fetch -q --depth 1 origin "$2"
 	git -C "$3" checkout -q -b e2e FETCH_HEAD
@@ -216,6 +223,29 @@ files() {
 	(cd "$1" && find . -type f | LC_ALL=C sort)
 }
 
+# has_extension NAME — whether PHP has it.
+has_extension() {
+	php -r "exit(extension_loaded('$1') ? 0 : 1);"
+}
+
+# add_extensions — on Windows, turns on what the image's PHP has and the runner's php.ini
+# leaves out: Composer refuses libraries that ask for it. Only for this shell's programs.
+add_extensions() {
+	local name wanted="curl fileinfo mbstring openssl sodium" ini="$WORK/php"
+	is_windows || return 0
+	mkdir -p "$ini"
+	: >"$ini/apvm.ini"
+	for name in $wanted; do
+		has_extension "$name" || echo "extension=$name" | tee -a "$ini/apvm.ini"
+	done
+	# PHP reads this folder after its php.ini
+	PHP_INI_SCAN_DIR=$(cygpath -w "$ini")
+	export PHP_INI_SCAN_DIR
+	for name in $wanted; do
+		has_extension "$name" || fail "No extension" "$name: $(php --ini)"
+	done
+}
+
 # both_ways PHP CLONE — builds a clone of WP Rocket in a container and here, and writes
 # what differs to $WORK/diff: nothing, if all is well. On Windows only the names count:
 # Composer writes some files in another way there. The others are printed.
@@ -243,6 +273,7 @@ compare() {
 	local php try clone="$WORK/clone-rocket"
 	php=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
 	image_composer
+	add_extensions
 	cloned wp-rocket "$WP_ROCKET" "$clone"
 	sed "s/^\( \* Requires PHP:\).*/\1 $php/" "$clone/wp-rocket.php" >"$WORK/main.php"
 	cp "$WORK/main.php" "$clone/wp-rocket.php"
@@ -256,7 +287,7 @@ compare() {
 			fail "Two results" "WP Rocket in a container is not what this machine builds"
 		echo "::warning title=Compared again::two results: a library released just now?"
 	done
-	echo "PHP $php: the same $(find "$WORK/on-system" -type f | wc -l) files"
+	echo "PHP $php: the same $(files "$WORK/on-system" | wc -l | tr -d ' ') files"
 }
 
 # hostile_repo MODE CANARY — a repository of the plugin in hostile/ in the given mode.
@@ -265,7 +296,7 @@ hostile_repo() {
 	cp -R "$ROOT/tests/e2e/container/hostile" "$WORK/hostile"
 	echo "$1" >"$WORK/hostile/mode"
 	echo "$2" >"$WORK/hostile/target"
-	git init -q "$WORK/hostile"
+	new_repo "$WORK/hostile"
 	commit "$WORK/hostile" "test: $1"
 }
 

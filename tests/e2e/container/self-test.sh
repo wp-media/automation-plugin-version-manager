@@ -112,6 +112,11 @@ check "images: each pinned" 3 "$(grep -cE '^library/(alpine|php)@sha256:[0-9a-f]
 has "images: an unknown PHP" 'No pinned PHP' "$(call ci.sh images 5.6)"
 has "no mirror" 'No mirror' "$(call ci.sh run_test run_e2e)"
 has "no such test" 'No such test' "$(call ci.sh run_test nope)"
+# Its engine is a stand-in, and there is no mirror
+stand_in sudo </dev/null
+for script in ci.sh macos.sh windows.sh; do
+	has "$script logs never fails" '^status 0$' "$(call "$script" logs)"
+done
 for script in "ci.sh logs" "builds.sh clean" "pins.sh measure"; do
 	# shellcheck disable=SC2086 # the script and its command
 	said=$(APVM_E2E_THROWAWAY='' "$HERE/"$script 2>&1) || true
@@ -201,7 +206,15 @@ cloned() { mkdir -p "$3" && echo " * Requires PHP: 7.4" >"$3/wp-rocket.php"; }
 image_composer() { :; }
 commit() { :; }
 in_container() { :; }
-php() { echo 8.3; }
+cygpath() { echo "$2"; }
+# Without fileinfo, if no ini turns it on, and without $NEVER
+php() {
+	case "$*" in
+	*"'${NEVER:-none}'"*) return 1 ;;
+	*"'fileinfo'"*) grep -qsx 'extension=fileinfo' "${PHP_INI_SCAN_DIR:-}/apvm.ini" ;;
+	*) echo 8.3 ;;
+	esac
+}
 uname() { echo "$SYSTEM"; }
 unpack() { rm -rf "$2" && mkdir -p "$2" && cp "$1" "$2/$(grep -q same "$1" && echo file || echo "$NAME")"; }
 build() {
@@ -223,7 +236,11 @@ said=$(compared 1)
 has "a library released in between" '^status 0$' "$said"
 has "a library released in between: told" 'Compared again' "$said"
 has "two results" 'Two results' "$(compared 2)"
-has "Windows: the same names" '^status 0$' "$(compared 2 MINGW64_NT-10.0)"
+said=$(compared 2 MINGW64_NT-10.0)
+has "Windows: the same names" '^status 0$' "$said"
+has "Windows: an extension is turned on" '^extension=fileinfo$' "$said"
+check "Windows: only that one" 1 "$(grep -c '^extension=' <<<"$said")"
+has "Windows: an extension that is not there" 'No extension' "$(NEVER=sodium compared 0 MINGW64_NT-10.0)"
 has "Windows: a file is missing" 'Two results' "$(compared 2 MINGW64_NT-10.0 another)"
 
 # --- pins.sh ----------------------------------------------------------------------------

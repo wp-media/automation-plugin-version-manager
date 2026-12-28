@@ -75,6 +75,10 @@ told() {
 	sed -n "s/^Cost {.* $1: \([0-9]*\).*/\1/p" <<<"$2"
 }
 
+# What else the machine may receive while an image is made, in bytes: `received` counts all
+# of it, and the same images took up to 2 MB more in one run than in another.
+OTHERS=2000000
+
 # judge PHP WHAT TOLD IS — prints a line of the report; fails if what is told is not true.
 judge() {
 	local verdict=ok
@@ -105,7 +109,7 @@ measure_one() {
 	wait "$watcher" 2>/dev/null || true
 	# An image that is there costs nothing, and apvm tells no cost
 	grep -q '^Cost {' <<<"$said" || fail "Nothing was made" "PHP $1: $said"
-	judge "$1" download "$(told download "$said")" $(($(received) - rx)) || bad=1
+	judge "$1" download "$(told download "$said")" $(($(received) - rx - OTHERS)) || bad=1
 	judge "$1" peak "$(told peak "$said")" $((free - $(cat "$least"))) || bad=1
 	judge "$1" kept "$(told kept "$said")" $(($(kept) - used)) || bad=1
 	return "$bad"

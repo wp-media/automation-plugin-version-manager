@@ -105,7 +105,7 @@ start() {
 	"$ENGINE" info
 }
 
-# logs — see the usage. Best effort: each part on its own.
+# logs — see the usage. Best effort: each part on its own, and never a failure.
 logs() {
 	set +e
 	wsl --list --verbose
@@ -120,6 +120,7 @@ logs() {
 		podman machine inspect
 		podman machine ssh -- journalctl --no-pager -n 100
 	fi
+	return 0
 }
 
 only_throwaway
