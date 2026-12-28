@@ -10,7 +10,7 @@
 
 use apvm_sites::printable_clipped_to;
 
-use super::short;
+use super::{short, what_runs};
 
 /// The most characters of a repository name shown: the longest valid
 /// `owner/repo` (39 + 1 + 100), as the core shows it.
@@ -24,13 +24,14 @@ const MAX_SHOWN_REPO_CHARS: usize = 140;
 /// * `repo` - The repository, `owner/repo` (GitHub's canonical name)
 /// * `commit` - The commit a yes approves (shown shortened)
 /// * `registry` - The plugin's registry repository (`owner/repo`)
-pub(super) fn prompt(repo: &str, commit: &str, registry: &str) -> String {
+/// * `in_container` - Whether it would be built in a container
+pub(super) fn prompt(repo: &str, commit: &str, registry: &str, in_container: bool) -> String {
     format!(
         "⚠  This build uses code from {repo}, not from {registry}.\n   \
-         Building it runs that code's npm/composer scripts on this machine, with your\n   \
-         permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
+         {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
+        runs = what_runs("that code's", in_container),
         repo = shown(repo),
         registry = shown(registry),
         commit = short(commit),
@@ -125,7 +126,7 @@ mod tests {
     #[test]
     fn prompt_matches_the_plan() {
         assert_eq!(
-            prompt("jay23606/wp-rocket", SHA, REGISTRY),
+            prompt("jay23606/wp-rocket", SHA, REGISTRY, false),
             "⚠  This build uses code from jay23606/wp-rocket, not from wp-media/wp-rocket.\n   \
              Building it runs that code's npm/composer scripts on this machine, with your\n   \
              permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
@@ -137,7 +138,7 @@ mod tests {
     #[test]
     fn every_text_escapes_the_names_it_shows() {
         let texts = [
-            prompt(HOSTILE, HOSTILE, HOSTILE),
+            prompt(HOSTILE, HOSTILE, HOSTILE, false),
             non_interactive_message(HOSTILE, HOSTILE),
             declined_message(HOSTILE),
             unknown_commit_message(HOSTILE, HOSTILE),
@@ -151,14 +152,14 @@ mod tests {
             assert!(text.contains("o/r\\u{a}"), "{text:?}");
         }
         // The prompt's only line ends are its own.
-        assert_eq!(prompt(HOSTILE, SHA, HOSTILE).lines().count(), 5);
+        assert_eq!(prompt(HOSTILE, SHA, HOSTILE, false).lines().count(), 5);
     }
 
     #[test]
     fn a_huge_name_is_cut_but_the_longest_valid_one_is_whole() {
         let huge = "o/".to_string() + &"r".repeat(10_000);
         assert!(declined_message(&huge).len() < 1_000);
-        assert!(prompt(&huge, SHA, REGISTRY).len() < 1_500);
+        assert!(prompt(&huge, SHA, REGISTRY, false).len() < 1_500);
         let longest = format!("{}/{}", "o".repeat(39), "r".repeat(100));
         assert!(declined_message(&longest).contains(&longest));
         assert!(!declined_message(&longest).contains('…'));

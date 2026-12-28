@@ -202,7 +202,8 @@ apvm --verbose build backwpup 123 -v 5.1.0
 apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
 apvm build backwpup HEAD --repo . --uncommitted
 
-# A fork PR of another owner asks [y/N] first: building runs its npm/composer scripts with your permissions.
+# A fork PR of another owner asks [y/N] first: building runs its npm/composer scripts with your permissions
+# (with --container: away from your files, keys and token, not from your network).
 # --trust-fork builds without asking (required without a terminal: scripts, CI)
 apvm build imagify pr:123 --trust-fork
 
@@ -318,6 +319,10 @@ apvm config set cache-dir /path/to/cache
 
 # Toggle the artifact cache (default: true)
 apvm config set cache false
+
+# Run every build's commands in a container, with this engine (default: false; Docker, else Podman)
+apvm config set container true
+apvm config set container-engine podman
 
 # Remove a value (revert to default)
 apvm config unset token
@@ -484,7 +489,7 @@ Tracing is only enabled when `RUST_LOG` is set. See the [`tracing-subscriber` En
 crates/
 ├── cli/        CLI binary (clap-based), owns defaults and user interaction
 ├── config/     Pure configuration types (no I/O, no defaults)
-├── container/  Docker and Podman for container builds (no build uses it yet; `apvm container` shows and removes its images)
+├── container/  Docker and Podman for container builds (`apvm build --container`; `apvm container` shows and removes its images)
 ├── core/       Core library: building, git, GitHub API, version detection
 ├── napi/       Node.js N-API bindings (napi-rs cdylib)
 ├── process/    Child processes that never outlive their work (shared)

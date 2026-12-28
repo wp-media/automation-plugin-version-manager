@@ -48,6 +48,8 @@ fn show_on_a_fresh_install_lists_every_key_as_default() {
         ("token", "(not set)".to_string()),
         ("cache-dir", default_cache.display().to_string()),
         ("cache", "true".to_string()),
+        ("container", "false".to_string()),
+        ("container-engine", "(not set)".to_string()),
     ] {
         // Compared token-wise: the column padding is presentation only.
         assert!(
@@ -76,6 +78,60 @@ fn set_get_round_trip_normalizes_booleans() {
         let out = sandbox.run(&["config", "get", "cache"]);
         assert_exit(&out, 0);
         assert_eq!(stdout(&out), format!("{stored}\n"));
+    }
+}
+
+#[test]
+fn the_container_settings_are_set_shown_and_unset() {
+    let sandbox = Sandbox::new();
+    let told = |args: &[&str]| {
+        let out = sandbox.run(&[&["config"], args].concat());
+        assert_exit(&out, 0);
+        stdout(&out)
+    };
+    assert_eq!(told(&["get", "container"]), "false (default)\n");
+    assert_eq!(told(&["get", "container-engine"]), "(not set) (default)\n");
+    assert_eq!(
+        told(&["set", "container", "ON"]),
+        "Set 'container' = true\n"
+    );
+    let set = told(&["set", "container-engine", " Podman "]);
+    assert_eq!(set, "Set 'container-engine' = podman\n");
+    let file = fs::read_to_string(sandbox.config_file()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&file).unwrap();
+    let expected = serde_json::json!({"container": true, "container_engine": "podman"});
+    assert_eq!(file, expected);
+    let all = told(&[]);
+    for row in [
+        "  container        true (from config file)\n",
+        "  container-engine podman (from config file)\n",
+    ] {
+        assert!(all.contains(row), "{all}");
+    }
+    // Another key's change keeps them
+    told(&["set", "cache", "false"]);
+    assert_eq!(told(&["get", "container"]), "true\n");
+    assert_eq!(
+        told(&["unset", "container"]),
+        "Unset 'container' (reverted to default: false)\n"
+    );
+    assert_eq!(
+        told(&["unset", "container-engine"]),
+        "Unset 'container-engine' (reverted to default: (not set))\n"
+    );
+
+    for (key, value, error) in [
+        ("container", "docker", "Invalid boolean 'docker'"),
+        (
+            "container-engine",
+            "orbstack",
+            "Container engine must be 'docker' or 'podman'",
+        ),
+    ] {
+        let out = sandbox.run(&["config", "set", key, value]);
+        assert_exit(&out, 1);
+        let message = format!("Error: Configuration error: {error}");
+        assert!(stderr(&out).starts_with(&message), "{}", stderr(&out));
     }
 }
 
@@ -150,7 +206,7 @@ fn invalid_input_fails_with_exit_1_and_writes_nothing() {
         ),
         (
             &["config", "set", "nope", "x"][..],
-            "Error: Configuration error: Unknown config key 'nope'. Valid keys: token, cache-dir, cache",
+            "Error: Configuration error: Unknown config key 'nope'. Valid keys: token, cache-dir, cache, container, container-engine",
         ),
         (
             &["config", "get", "nope"][..],
@@ -338,7 +394,7 @@ fn corrupt_config_file_is_reported_not_overwritten() {
 
 #[test]
 fn show_aligns_values_in_one_column() {
-    // Regression: the key column's `{:<14}` padding was ignored, so values
+    // Regression: the key column's `{:<16}` padding was ignored, so values
     // started wherever each key name ended.
     let sandbox = Sandbox::new();
     assert_exit(&sandbox.run(&["config", "set", "cache", "false"]), 0);
@@ -350,20 +406,20 @@ fn show_aligns_values_in_one_column() {
         .lines()
         .filter(|l| l.ends_with("(default)") || l.ends_with("(from config file)"))
         .collect();
-    assert_eq!(rows.len(), 3, "{text}");
+    assert_eq!(rows.len(), 5, "{text}");
     for row in &rows {
-        // "  " indent + 14-wide key column + 1 space: every value starts at
-        // byte 17 (0-based).
+        // "  " indent + 16-wide key column (the longest key) + 1 space: every
+        // value starts at byte 19 (0-based).
         assert_eq!(&row[..2], "  ", "{row:?}");
-        assert_eq!(&row[15..17], "  ", "key column not padded: {row:?}");
-        assert_ne!(row.as_bytes()[17], b' ', "value not at byte 17: {row:?}");
+        assert_eq!(&row[18..19], " ", "key column not padded: {row:?}");
+        assert_ne!(row.as_bytes()[19], b' ', "value not at byte 19: {row:?}");
     }
     assert!(
-        text.contains("  cache          false (from config file)\n"),
+        text.contains("  cache            false (from config file)\n"),
         "{text}"
     );
     assert!(
-        text.contains("  token          (not set) (default)\n"),
+        text.contains("  token            (not set) (default)\n"),
         "{text}"
     );
 }

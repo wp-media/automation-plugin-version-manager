@@ -77,13 +77,19 @@ impl Engine {
     ///
     /// # Returns
     ///
-    /// `None` if the image is there.
+    /// `None` if the image is there. A cost is one there is room for, so that
+    /// nobody is told of an image that is not made then.
     ///
     /// # Errors
     ///
-    /// [`Error::NotRunning`] when the engine does not answer.
+    /// - [`Error::NotRunning`] when the engine does not answer
+    /// - [`Error::DiskFull`] as for [`Self::image`]
     pub async fn missing(&self, php: Php) -> Result<Option<Cost>> {
-        Ok(Cost::of_all(&missing_parts(self, php).await?))
+        let cost = Cost::of_all(self.kind(), &missing_parts(self, php).await?);
+        if let Some(cost) = cost {
+            ensure_room(self, cost).await?;
+        }
+        Ok(cost)
     }
 
     /// The image with a PHP. What is missing of it is made, which needs the
@@ -109,12 +115,8 @@ impl Engine {
     pub async fn image(&self, php: Php) -> Result<Image> {
         let image = Image(Part::Php(php).name());
         let missing = missing_parts(self, php).await?;
-        if let Some(cost) = Cost::of_all(&missing) {
-            if space::check(self, cost).await.is_err() {
-                // What earlier ones left may be all that is in the way
-                tidy::make_room(self).await;
-                space::check(self, cost).await?;
-            }
+        if let Some(cost) = Cost::of_all(self.kind(), &missing) {
+            ensure_room(self, cost).await?;
             let making = Making::new(self, php);
             let made = making.all(&missing).await;
             tidy::tidy(self, &making.commits()).await;
@@ -122,6 +124,26 @@ impl Engine {
         }
         Ok(image)
     }
+}
+
+/// Refuses an image that the engine's disk has no room for, also without what
+/// earlier ones left, which goes then.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `cost` - What the image costs
+///
+/// # Errors
+///
+/// [`Error::DiskFull`].
+async fn ensure_room(engine: &Engine, cost: Cost) -> Result<()> {
+    if space::check(engine, cost).await.is_ok() {
+        return Ok(());
+    }
+    // What earlier ones left may be all that is in the way
+    tidy::make_room(engine).await;
+    space::check(engine, cost).await
 }
 
 /// What has to be made for a PHP, in that order.

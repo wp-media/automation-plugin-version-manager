@@ -8,6 +8,7 @@
 use std::io;
 use std::path::Path;
 
+use apvm_core::container::Kind;
 use serde::Serialize;
 
 use super::{
@@ -76,6 +77,7 @@ impl Skill {
 /// # Arguments
 ///
 /// * `yes` - `--yes`: do not ask
+/// * `engine` - The container engine the user chose, if any
 /// * `console` - The run's console: the question and the notices
 ///
 /// # Errors
@@ -83,8 +85,12 @@ impl Skill {
 /// - [`Failure::Command`] (`uninstall_failed`) when the running binary cannot
 ///   be found; nothing was removed
 /// - Those of [`confirm_change`]
-pub async fn reply(yes: bool, console: &mut Console<'_>) -> Result<Reply, Failure> {
-    let plan = plan().await.map_err(failed)?;
+pub async fn reply(
+    yes: bool,
+    engine: Option<Kind>,
+    console: &mut Console<'_>,
+) -> Result<Reply, Failure> {
+    let plan = plan(engine).await.map_err(failed)?;
     let config_dir = defaults::default_apvm_dir();
     answer(&plan, config_dir, yes, console, delete_running_binary)
 }

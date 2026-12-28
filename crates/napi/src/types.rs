@@ -2255,6 +2255,7 @@ mod tests {
     /// What an image costs that is made for the first time.
     fn image_cost() -> apvm_core::container::image::Cost {
         apvm_core::container::image::Cost {
+            engine: apvm_core::container::Kind::Docker,
             download: 90_000_000,
             peak: 370_000_000,
             kept: 210_000_000,

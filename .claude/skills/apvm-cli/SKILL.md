@@ -15,7 +15,7 @@ SQLite-indexed artifact cache. This skill is the authoritative reference for
 its command surface; treat the source-of-truth as `apvm <command> --help` and
 `crates/cli/src/commands/*.rs`.
 
-Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.9.0**.
+Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.10.0-rc.1**.
 
 ---
 
@@ -136,12 +136,14 @@ Build a plugin from a git reference. This is the primary command.
 | `--variants <LIST>` | Comma-separated variants to build (BackWPup defaults: `free,pro-en`). Ignored when the plugin has no variants. |
 | `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config). No effect with `--repo` or `--from-repo` (never cached). |
 | `--warm-cache`      | Prime the cache **without producing output** — same build, but no artifacts are written to `[OUTPUT]`. **Conflicts with `--no-cache`** (warming *is* caching). |
-| `--trust-fork`      | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin; `--from-repo` repositories of another owner) **without asking** (scripts, CI). Without it such code asks `[y/N]` when stdin and stderr are terminals and fails otherwise. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
+| `--trust-fork`      | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin; `--from-repo` repositories of another owner) **without asking** (scripts, CI). Without it such code asks `[y/N]` when stdin and stderr are terminals and fails otherwise. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox: [`--container`](#in-a-container---container) keeps your files out of its reach. |
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
 | `--license <NAME>`  | Put a stored WP Rocket license ([`apvm license`](#apvm-license-subcmd)) into the delivered zip. Only `wp-rocket`; **conflicts with `--warm-cache`**. Also in `apvm wp install`. See [below](#wp-rocket-with-its-license---license). |
 | `--no-license`      | Leave the [default license](#wp-rocket-with-its-license---license) out of the zip, if one is set. Every plugin, `--warm-cache` too; **conflicts with `--license`**. Also in `apvm wp install`. |
+| `--container`       | Run the build commands in a **throwaway container** (Docker or Podman) with the plugin's lowest PHP. Not `backwpup` yet. Not in `apvm wp install` yet. See [below](#in-a-container---container). |
+| `--no-container`    | Build on this system though `container` is `true` in config. **Conflicts with `--container`.** |
 | `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). `--build-timeout` in `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. `--build-step-timeout` in `apvm wp install`. |
 
@@ -159,7 +161,7 @@ Build a plugin from a git reference. This is the primary command.
 
 **Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
 opening the `--repo` clone, clone, checkout, tool install, build command,
-release download). At a limit the build is stopped, its processes killed:
+release download, making the container image, copying into and out of it). At a limit the build is stopped, its processes killed:
 `Error: The build was stopped: step 'npm ci' did not finish within 30 min (raise
 it with --step-timeout <SECS>)` (or `… it did not finish within 1 h (raise it
 with --timeout <SECS>)`), exit 1; ignore zips already in `[OUTPUT]`. Not
@@ -172,6 +174,34 @@ and `--build-step-timeout` (same values and defaults): they limit the build and
 opening the `--repo` clone, never the work on the sites. At a limit:
 `build_timed_out`, no site changed, and an `advice:` line names the option to
 raise.
+
+#### In a container (`--container`)
+
+Only the plugin's npm/composer commands run in there; the system needs git and Docker or Podman, no
+PHP, Composer or npm. Git, the token, licenses, the cache and the delivery stay on the system.
+All options above work with it. **Suggest it** for untrusted code, when the system's PHP is not the
+plugin's lowest one, and when build tools are missing.
+
+- Precedence: `--container`/`--no-container`, then config `container`, else the system. Engine:
+  config `container-engine`, else Docker, or Podman if Docker cannot be used.
+- PHP: always the lowest the plugin supports (`Requires PHP` of the commit; none given: 7.4 and a `⚠`).
+- First build: `Making the build image, once: about 90 MB to download, 370 MB of disk while it is
+  made, 210 MB kept by docker (apvm container clean removes it)`. It does not ask.
+- Summary, after `Version:`: `Container: PHP 7.4 (docker)`; `Container: yes` when all came from the
+  cache. Container and system builds are cached apart; a cached one needs no engine.
+- `release:…`, or a bare version with a release, is a download: no container, no engine, no note.
+- **Protects** your files, environment, keys, apvm's token and cache. **Does not** keep scripts from
+  the internet, your network, services on this machine, or from putting anything into the zip. So
+  the trust question stays: `Building it runs that fork's npm/composer scripts in a container: …`.
+- No usable engine: exit 1 (`container_unavailable`), **never built on the system instead**, also
+  when a container is only the default. Trusted code gets the line `Or use --no-container: it builds
+  on this machine, with your permissions`; never suggest that for code of others.
+- apvm in a container itself: `--container` is refused; config `container true` builds there, with
+  `Note: apvm runs in a container itself, so it builds here`.
+- An unknown name in config `container-engine` (by hand, or from a newer apvm) stops a build only
+  when it needs an engine: not a release, nor one from the cache.
+- `backwpup`: `backwpup cannot be built in a container yet. …` (`container_failed`).
+- An older apvm (< 3.10) ignores config `container` and drops it at its `config set`/`unset`.
 
 **Identical builds** (same plugin, version, commit and variants) at the same
 time run once, across processes: the others wait (`Waiting for another build of
@@ -199,7 +229,8 @@ cached like a same-repo PR (its `Reference:` line still says `fork:`, and it is
 still pinned to its resolved head). Any other fork PR, or one whose head
 repository was deleted, is untrusted:
 an untrusted fork PR build asks first, even when cached, before anything is cloned or run:
-building it runs the fork's own npm/composer scripts with your permissions.
+building it runs the fork's own npm/composer scripts with your permissions (with
+`--container`: away from your files and keys, and the question says so).
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
 or `yes` builds; on Unix, keys typed before any code-trust question (fork,
@@ -417,6 +448,11 @@ apvm build backwpup HEAD --repo . --uncommitted
 # A slow build: 2 h for a step, 3 h in all (seconds)
 apvm build backwpup 123 --step-timeout 7200 --timeout 10800
 
+# In a container; as the default, and once without
+apvm build imagify pr:12 ./out --container
+apvm config set container true
+apvm build imagify develop --no-container
+
 # Another GitHub repository (never cached; another owner's asks first)
 apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo> --no-license
 
@@ -598,6 +634,8 @@ their source (`(default)` / `(from config file)`).
 | `token`     | string  | _(not set)_      | GitHub PAT. Sanitized; known prefixes accepted (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes warn but are saved; a token that cannot be sent (inner line break, control or non-ASCII character) is refused. |
 | `cache-dir` | path    | `~/.apvm/cache`  | Absolute path, `~` expanded. Overridden by `APVM_CACHE_DIR`.                                |
 | `cache`     | bool    | `true`           | Master switch. `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive). Anything else rejected. |
+| `container` | bool    | `false`          | `true`: `apvm build` runs [in a container](#in-a-container---container) unless `--no-container`. Values as `cache`. |
+| `container-engine` | `docker`/`podman` | _(not set)_ | The only engine to use, for builds and `apvm container`. Not set: Docker, or Podman if Docker cannot be used. Anything else rejected. |
 
 #### Token sanitization on display
 
@@ -615,6 +653,7 @@ apvm config get token
 apvm config set token ghp_xxxxxxxxxxxx
 apvm config set cache-dir /path/to/cache
 apvm config set cache false
+apvm config set container true
 apvm config unset token
 ```
 
@@ -622,15 +661,16 @@ apvm config unset token
 
 ### `apvm container [status|clean]`
 
-The images apvm makes in Docker or Podman for builds in a container, and leftover containers.
-**No build uses a container yet**, so usually there are none.
+The images apvm makes in Docker or Podman for builds
+[in a container](#in-a-container---container), and leftover containers.
 
 | Subcommand | Does |
 | ---------- | ---- |
 | `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers and volumes. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
 | `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too), leftover containers and volumes, without asking, and names each. No usable engine: exit 1, `container_unavailable` |
 
-- Engine: Docker; Podman if Docker is missing or cannot be used. Only that one is looked at;
+- Engine: config `container-engine`; else Docker, or Podman if Docker is missing or cannot be used.
+  Only that one is looked at (for the other: set `container-engine`, then run it again);
   `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
   `Address:` may be another machine (no user shown): `clean` removes there.
   Never used: a Podman before 4.0, and a `docker` that works with another engine, such as Podman's
@@ -1396,6 +1436,8 @@ token never breaks a public build's clone.
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
 | `Error: The build was stopped: step '…' did not finish within 30 min (raise it with --step-timeout <SECS>)` / `… it did not finish within 1 h (raise it with --timeout <SECS>)` (`wp install`: `build_timed_out`, without the option; an `advice:` line names it: `--build-step-timeout` or `--build-timeout`) | A step or the whole build reached its time limit; its processes were killed. See `--verbose` for what it hangs on (network, a tool waiting); if it is only slow, raise the limit. |
 | `Error: IO error: Failed to create output directory '<dir>': …` / `… Failed to write artifact '<file>': …` (a release download: `Build error: …`, `Failed to write asset`) | `[OUTPUT]` cannot be used: no permission, a file in its place (or a directory in the zip's), a full disk. Nothing is wrong with the build. Fix the path or pass another one. |
+| `Error: a container build needs Docker or Podman, and neither is installed …` / `docker is installed but does not answer: …` / `your user may not use Docker …` (`container_unavailable`) | `--container` or config `container true` without a usable engine. Install or start one, as the message says; trusted code can use `--no-container`. |
+| `Error: the build image could not be made (docker, PHP 7.4): …` / `the engine's disk has … free …` (`container_failed`) | The first container build downloads from Docker Hub, `dl-cdn.alpinelinux.org` and `getcomposer.org`; the line after the reason says what helps (try later, log in, free space). |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |
@@ -1470,7 +1512,7 @@ token never breaks a public build's clone.
 ## Verification commands
 
 ```sh
-apvm --version              # 3.9.0 (or current)
+apvm --version              # 3.10.0-rc.1 (or current)
 apvm list                   # registered plugins
 apvm info <plugin>          # slugs, version requirement, variants (+ markers), family, tool deps
 apvm config path            # config file location

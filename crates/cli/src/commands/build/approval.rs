@@ -27,6 +27,7 @@ use apvm_core::projects::Project;
 use apvm_core::{Error, ForkApproval};
 use apvm_sites::printable;
 
+use super::container::advice;
 use crate::color::{self, Color};
 use crate::prompt;
 
@@ -48,14 +49,21 @@ pub enum BuildFailure {
 
 impl fmt::Display for BuildFailure {
     /// The core error's message, or the refusal's. A build stopped at a time
-    /// limit also says how to raise it ([`limit_option`]); installs show the
-    /// core error itself and [`raise_advice`] beside it.
+    /// limit also says how to raise it ([`limit_option`]), and one of trusted
+    /// code that could not run in a container how to do without, or with which
+    /// setting ([`advice`]); installs show the core error itself and
+    /// [`raise_advice`] beside it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Core(error) => match limit_option(error, &BUILD_LIMITS) {
-                Some(option) => write!(f, "{error} (raise it with {option} <SECS>)"),
-                None => error.fmt(f),
-            },
+            Self::Core(error) => {
+                error.fmt(f)?;
+                if let Some(option) = limit_option(error, &BUILD_LIMITS) {
+                    write!(f, " (raise it with {option} <SECS>)")?;
+                }
+                advice(error)
+                    .iter()
+                    .try_for_each(|line| write!(f, "\n{line}"))
+            }
             Self::NotApproved(message) => f.write_str(message),
         }
     }
@@ -269,12 +277,18 @@ enum Untrusted {
 
 impl Untrusted {
     /// The question asking to approve `commit` ([`fork_prompt`],
-    /// [`local::prompt`]).
-    fn prompt(&self, commit: &str, registry: &str) -> String {
+    /// [`local::prompt`], [`source_repo::prompt`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - The commit a yes approves
+    /// * `registry` - The plugin's registry repository (`owner/repo`)
+    /// * `in_container` - Whether it would be built in a container
+    fn prompt(&self, commit: &str, registry: &str, in_container: bool) -> String {
         match self {
-            Self::Fork(fork) => fork_prompt(fork, commit, registry),
-            Self::Local(refusal) => local::prompt(refusal, commit, registry),
-            Self::SourceRepo(repo) => source_repo::prompt(repo, commit, registry),
+            Self::Fork(fork) => fork_prompt(fork, commit, registry, in_container),
+            Self::Local(refusal) => local::prompt(refusal, commit, registry, in_container),
+            Self::SourceRepo(repo) => source_repo::prompt(repo, commit, registry, in_container),
         }
     }
 
@@ -294,6 +308,35 @@ impl Untrusted {
             Self::Local(refusal) => local::non_interactive_message(refusal, registry),
             Self::SourceRepo(repo) => source_repo::non_interactive_message(repo, registry),
         }
+    }
+}
+
+/// What a yes to a question means: whose scripts run where, and what they can
+/// do there. The three questions share it.
+///
+/// # Arguments
+///
+/// * `whose` - Whose scripts: `that fork's`, `that code's`
+/// * `in_container` - Whether they would run in a container
+///
+/// # Returns
+///
+/// Its lines, but for the first one indented as in the question, without the
+/// last one's end.
+fn what_runs(whose: &str, in_container: bool) -> String {
+    if in_container {
+        format!(
+            "Building it runs {whose} npm/composer scripts in a container: they cannot read your \
+             files,\n   \
+             keys or token, but they can reach the internet, your network and services on this \
+             machine.\n   \
+             The zip holds this code: continue only if you trust it on the sites you install it on."
+        )
+    } else {
+        format!(
+            "Building it runs {whose} npm/composer scripts on this machine, with your\n   \
+             permissions (files, SSH keys, tokens). Continue only if you trust this code."
+        )
     }
 }
 
@@ -405,7 +448,7 @@ fn next_step<T>(
             head_repo,
             head_label,
             commit,
-            ..
+            in_container,
         }) if *approval == ForkApproval::Deny => {
             let Some(commit) = commit else {
                 return Err(BuildFailure::NotApproved(unknown_commit_message(pr)));
@@ -415,7 +458,8 @@ fn next_step<T>(
                 head_repo,
                 head_label,
             };
-            approve(&Untrusted::Fork(fork), commit, registry, ask).map(Step::Retry)
+            let untrusted = Untrusted::Fork(fork);
+            approve(&untrusted, commit, registry, in_container, ask).map(Step::Retry)
         }
         Err(error @ Error::LocalRepoNotTrusted { .. }) => {
             local_step(error, approval, registry, ask).map(Step::Retry)
@@ -424,14 +468,15 @@ fn next_step<T>(
             repo,
             reference,
             commit,
-            ..
+            in_container,
         }) if *approval == ForkApproval::Deny => {
             let Some(commit) = commit else {
                 return Err(BuildFailure::NotApproved(
                     source_repo::unknown_commit_message(&repo, &reference),
                 ));
             };
-            approve(&Untrusted::SourceRepo(repo), commit, registry, ask).map(Step::Retry)
+            let untrusted = Untrusted::SourceRepo(repo);
+            approve(&untrusted, commit, registry, in_container, ask).map(Step::Retry)
         }
         Err(Error::SourceRepoApprovalStale {
             repo,
@@ -496,9 +541,10 @@ fn local_step(
     }
     let Error::LocalRepoNotTrusted {
         path,
+        origin: _,
         reason,
         commit,
-        ..
+        in_container,
     } = error
     else {
         return Err(BuildFailure::Core(error));
@@ -513,7 +559,10 @@ fn local_step(
             approved,
             &commit,
         ))),
-        _ => approve(&Untrusted::Local(refusal), commit, registry, ask),
+        _ => {
+            let untrusted = Untrusted::Local(refusal);
+            approve(&untrusted, commit, registry, in_container, ask)
+        }
     }
 }
 
@@ -524,6 +573,7 @@ fn local_step(
 /// * `untrusted` - The refused code
 /// * `commit` - The full commit SHA a yes approves
 /// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `in_container` - Whether it would be built in a container
 /// * `ask` - Asks the question ([`Ask`])
 ///
 /// # Returns
@@ -539,9 +589,11 @@ fn approve(
     untrusted: &Untrusted,
     commit: String,
     registry: &str,
+    in_container: bool,
     ask: Ask<'_>,
 ) -> Result<ForkApproval, BuildFailure> {
-    match ask(&untrusted.prompt(&commit, registry)).map_err(Error::Io)? {
+    let question = untrusted.prompt(&commit, registry, in_container);
+    match ask(&question).map_err(Error::Io)? {
         Some(true) => Ok(ForkApproval::Commit(commit)),
         Some(false) => Err(BuildFailure::NotApproved(untrusted.declined())),
         None => Err(BuildFailure::NotApproved(
@@ -560,13 +612,14 @@ fn approve(
 /// * `fork` - The refused fork PR
 /// * `commit` - The commit a yes approves (shown shortened)
 /// * `registry` - The plugin's registry repository (`owner/repo`)
-fn fork_prompt(fork: &Fork, commit: &str, registry: &str) -> String {
+/// * `in_container` - Whether it would be built in a container
+fn fork_prompt(fork: &Fork, commit: &str, registry: &str, in_container: bool) -> String {
     format!(
         "⚠  PR #{pr} comes from a fork ({origin}), not from {registry}.\n   \
-         Building it runs that fork's npm/composer scripts on this machine, with your\n   \
-         permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
+         {runs}\n   \
          Commit: {commit}\n\
          Build it? [y/N] ",
+        runs = what_runs("that fork's", in_container),
         pr = fork.pr,
         origin = fork_origin(fork),
         commit = short(commit),
@@ -671,6 +724,76 @@ mod tests {
         }
     }
 
+    /// The core's three refusals, of a build in a container or on the system.
+    fn refusals(in_container: bool) -> [Error; 3] {
+        let commit = Some(SHA.to_string());
+        [
+            Error::ForkNotApproved {
+                pr: 9172,
+                head_repo: Some("jay23606/wp-rocket".to_string()),
+                head_label: None,
+                commit: commit.clone(),
+                in_container,
+            },
+            Error::LocalRepoNotTrusted {
+                path: "/src/wp-rocket".into(),
+                origin: None,
+                reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+                commit: SHA.to_string(),
+                in_container,
+            },
+            Error::SourceRepoNotTrusted {
+                repo: "jay23606/wp-rocket".to_string(),
+                reference: "develop".to_string(),
+                commit,
+                in_container,
+            },
+        ]
+    }
+
+    #[test]
+    fn each_question_tells_what_the_scripts_reach_where_they_would_run() {
+        // The words between the first line and the commit, as planned (T6)
+        let in_container = |whose: &str| {
+            format!(
+                "   Building it runs that {whose}'s npm/composer scripts in a container: they \
+                 cannot read your files,\n   \
+                 keys or token, but they can reach the internet, your network and services on \
+                 this machine.\n   \
+                 The zip holds this code: continue only if you trust it on the sites you install \
+                 it on.\n"
+            )
+        };
+        let on_system = |whose: &str| {
+            format!(
+                "   Building it runs that {whose}'s npm/composer scripts on this machine, with \
+                 your\n   \
+                 permissions (files, SSH keys, tokens). Continue only if you trust this code.\n"
+            )
+        };
+        for is_inside in [false, true] {
+            let whose = ["fork", "code", "code"];
+            for (refusal, whose) in refusals(is_inside).into_iter().zip(whose) {
+                let mut asked = String::new();
+                let mut ask = |question: &str| {
+                    asked = question.to_string();
+                    Ok(Some(true))
+                };
+                let step = next_step::<()>(Err(refusal), &ForkApproval::Deny, REGISTRY, &mut ask);
+                let approved = Step::Retry(ForkApproval::Commit(SHA.to_string()));
+                assert_eq!(step.expect("approved"), approved);
+                let expected = if is_inside {
+                    in_container(whose)
+                } else {
+                    on_system(whose)
+                };
+                let (_, rest) = asked.split_once('\n').expect("lines");
+                let end = "   Commit: c45bc8f\nBuild it? [y/N] ";
+                assert_eq!(rest, format!("{expected}{end}"));
+            }
+        }
+    }
+
     /// Run [`run_approved`] against a fake core gate: it refuses with
     /// `refusal` under [`ForkApproval::Deny`] and builds under any other
     /// approval. Returns the result, each attempt's arguments, and every
@@ -736,7 +859,7 @@ mod tests {
             head_label: Some("jay23606:fix".to_string()),
         };
         assert_eq!(
-            fork_prompt(&fork, SHA, REGISTRY),
+            fork_prompt(&fork, SHA, REGISTRY, false),
             "⚠  PR #9172 comes from a fork (jay23606/wp-rocket), not from wp-media/wp-rocket.\n   \
              Building it runs that fork's npm/composer scripts on this machine, with your\n   \
              permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
@@ -759,7 +882,12 @@ mod tests {
             "deleted or unknown repository"
         );
         // A forged line or a terminal escape in a GitHub name stays visible text.
-        let prompt = fork_prompt(&fork(Some("a/r\n\u{1b}[2J"), None), "\u{202e}x", REGISTRY);
+        let prompt = fork_prompt(
+            &fork(Some("a/r\n\u{1b}[2J"), None),
+            "\u{202e}x",
+            REGISTRY,
+            false,
+        );
         assert!(prompt.contains("(a/r\\u{a}\\u{1b}[2J)"), "{prompt}");
         assert!(prompt.contains("Commit: \\u{202e}x\n"), "{prompt}");
     }

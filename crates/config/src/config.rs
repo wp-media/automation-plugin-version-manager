@@ -105,6 +105,8 @@ impl std::fmt::Debug for ConfigFile {
             .field("github_token", &masked(self.github_token.as_ref()))
             .field("cache_dir", &self.cache_dir)
             .field("cache_enabled", &self.cache_enabled)
+            .field("container", &self.container)
+            .field("container_engine", &self.container_engine)
             .finish()
     }
 }
@@ -293,6 +295,11 @@ pub enum ConfigKey {
     CacheDir,
     /// Whether the artifact cache is active (`true`/`false`).
     Cache,
+    /// Whether builds run in a container unless told otherwise
+    /// (`true`/`false`).
+    Container,
+    /// The only container engine to use (`docker`/`podman`).
+    ContainerEngine,
 }
 
 const SENSITIVE_KEYS: &[ConfigKey] = &[ConfigKey::Token];
@@ -300,7 +307,13 @@ const SENSITIVE_KEYS: &[ConfigKey] = &[ConfigKey::Token];
 impl ConfigKey {
     /// All known configuration keys.
     pub fn all() -> &'static [ConfigKey] {
-        &[ConfigKey::Token, ConfigKey::CacheDir, ConfigKey::Cache]
+        &[
+            ConfigKey::Token,
+            ConfigKey::CacheDir,
+            ConfigKey::Cache,
+            ConfigKey::Container,
+            ConfigKey::ContainerEngine,
+        ]
     }
 
     /// Whether this key holds sensitive data that should be masked in output.
@@ -314,6 +327,8 @@ impl ConfigKey {
             ConfigKey::Token => "token",
             ConfigKey::CacheDir => "cache-dir",
             ConfigKey::Cache => "cache",
+            ConfigKey::Container => "container",
+            ConfigKey::ContainerEngine => "container-engine",
         }
     }
 }
@@ -383,6 +398,22 @@ pub struct ConfigFile {
     /// Cache on/off override (optional in file).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_enabled: Option<bool>,
+
+    /// Whether builds run in a container unless told otherwise (optional in
+    /// file). For front ends: [`Config`] has no such field, as a library
+    /// caller asks for a container with each request.
+    ///
+    /// An apvm before 3.10 does not know this key and the next one: it ignores
+    /// them, and drops them when its `config set` or `config unset` saves the
+    /// file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<bool>,
+
+    /// The only container engine to use (optional in file), for front ends as
+    /// [`Self::container`]. Kept as text, so that one which a newer apvm knows
+    /// stops only the builds that need it, not every command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_engine: Option<String>,
 }
 
 /// Deserialization shape of [`ConfigFile`]: accepts the legacy `builds_dir`
@@ -403,6 +434,12 @@ struct RawConfigFile {
     /// See [`ConfigFile::cache_enabled`].
     #[serde(default)]
     cache_enabled: Option<bool>,
+    /// See [`ConfigFile::container`].
+    #[serde(default)]
+    container: Option<bool>,
+    /// See [`ConfigFile::container_engine`].
+    #[serde(default)]
+    container_engine: Option<String>,
     /// Legacy name of `cache_dir`, used only when `cache_dir` is absent or
     /// `null`.
     #[serde(default)]
@@ -416,6 +453,8 @@ impl From<RawConfigFile> for ConfigFile {
             github_token: raw.github_token,
             cache_dir: raw.cache_dir.or(raw.builds_dir),
             cache_enabled: raw.cache_enabled,
+            container: raw.container,
+            container_engine: raw.container_engine,
         }
     }
 }
@@ -424,7 +463,9 @@ impl ConfigFile {
     /// Merge this file config with defaults to produce a fully resolved [`Config`].
     ///
     /// Any field present in `self` takes precedence; missing fields fall back
-    /// to the corresponding value in `defaults`.
+    /// to the corresponding value in `defaults`. [`Self::container`] and
+    /// [`Self::container_engine`] are not part of a [`Config`]: read them
+    /// before.
     ///
     /// # Arguments
     ///
@@ -442,21 +483,38 @@ impl ConfigFile {
     /// Returns `true` when every field is `None`, meaning the file would
     /// serialize to `{}`.
     pub fn is_empty(&self) -> bool {
-        self.github_token.is_none() && self.cache_dir.is_none() && self.cache_enabled.is_none()
+        // Every field is named, so that a new one is not forgotten: a file that
+        // counts as empty is deleted.
+        let Self {
+            github_token,
+            cache_dir,
+            cache_enabled,
+            container,
+            container_engine,
+        } = self;
+        github_token.is_none()
+            && cache_dir.is_none()
+            && cache_enabled.is_none()
+            && container.is_none()
+            && container_engine.is_none()
     }
 
     /// Set a value by key.
     ///
     /// Since `key` is a [`ConfigKey`], this is infallible — unknown keys
     /// are rejected at parse time. Values are stored as-is; callers are
-    /// responsible for sanitization. For [`ConfigKey::Cache`] the value is
-    /// expected to be `"true"` or `"false"` (as produced by the CLI
-    /// sanitizer); any other value is treated as `false`.
+    /// responsible for sanitization. For [`ConfigKey::Cache`] and
+    /// [`ConfigKey::Container`] the value is expected to be `"true"` or
+    /// `"false"` (as produced by the CLI sanitizer); any other value is
+    /// treated as `false`.
     pub fn set(&mut self, key: ConfigKey, value: String) {
+        let is_true = |value: &str| value.eq_ignore_ascii_case("true");
         match key {
             ConfigKey::Token => self.github_token = Some(value),
             ConfigKey::CacheDir => self.cache_dir = Some(PathBuf::from(value)),
-            ConfigKey::Cache => self.cache_enabled = Some(value.eq_ignore_ascii_case("true")),
+            ConfigKey::Cache => self.cache_enabled = Some(is_true(&value)),
+            ConfigKey::Container => self.container = Some(is_true(&value)),
+            ConfigKey::ContainerEngine => self.container_engine = Some(value),
         }
     }
 
@@ -466,6 +524,8 @@ impl ConfigFile {
             ConfigKey::Token => self.github_token = None,
             ConfigKey::CacheDir => self.cache_dir = None,
             ConfigKey::Cache => self.cache_enabled = None,
+            ConfigKey::Container => self.container = None,
+            ConfigKey::ContainerEngine => self.container_engine = None,
         }
     }
 
@@ -477,6 +537,8 @@ impl ConfigFile {
             ConfigKey::Token => self.github_token.clone(),
             ConfigKey::CacheDir => self.cache_dir.as_ref().map(|p| p.display().to_string()),
             ConfigKey::Cache => self.cache_enabled.map(|b| b.to_string()),
+            ConfigKey::Container => self.container.map(|b| b.to_string()),
+            ConfigKey::ContainerEngine => self.container_engine.clone(),
         }
     }
 }
@@ -688,6 +750,7 @@ mod tests {
             github_token: Some("ghp_test".to_string()),
             cache_dir: Some(PathBuf::from("/custom/cache")),
             cache_enabled: Some(false),
+            ..ConfigFile::default()
         };
         let merged = cf.merge(&defaults);
 
@@ -703,6 +766,7 @@ mod tests {
             github_token: None,
             cache_dir: Some(PathBuf::from("/custom/cache")),
             cache_enabled: None,
+            ..ConfigFile::default()
         };
         let merged = cf.merge(&defaults);
 
@@ -718,6 +782,7 @@ mod tests {
             github_token: Some("ghp_xxx".to_string()),
             cache_dir: None,
             cache_enabled: None,
+            ..ConfigFile::default()
         };
         let json = serde_json::to_string_pretty(&cf).unwrap();
 
@@ -789,6 +854,7 @@ mod tests {
             github_token: Some("ghp_test".to_string()),
             cache_dir: Some(PathBuf::from("/cache")),
             cache_enabled: Some(false),
+            ..ConfigFile::default()
         };
 
         cf.unset(ConfigKey::Token);
@@ -803,6 +869,7 @@ mod tests {
             github_token: Some("ghp_test".to_string()),
             cache_dir: Some(PathBuf::from("/my/cache")),
             cache_enabled: Some(true),
+            ..ConfigFile::default()
         };
 
         assert_eq!(cf.get(ConfigKey::Token), Some("ghp_test".to_string()));
@@ -898,6 +965,41 @@ mod tests {
         assert!(cf.is_empty());
     }
 
+    #[test]
+    fn config_file_keeps_what_is_set_about_containers() {
+        let mut cf = ConfigFile::default();
+        for (value, stored) in [("true", true), ("TRUE", true), ("no", false)] {
+            cf.set(ConfigKey::Container, value.to_string());
+            assert_eq!(cf.container, Some(stored), "{value}");
+            assert_eq!(cf.get(ConfigKey::Container), Some(stored.to_string()));
+        }
+        cf.set(ConfigKey::ContainerEngine, "podman".to_string());
+        let json = serde_json::to_string(&cf).unwrap();
+        assert_eq!(json, r#"{"container":false,"container_engine":"podman"}"#);
+        let restored: ConfigFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.container, Some(false));
+        assert_eq!(
+            restored.get(ConfigKey::ContainerEngine).as_deref(),
+            Some("podman")
+        );
+        // A file with either of them alone is not empty, and so not deleted
+        cf.unset(ConfigKey::Container);
+        assert!(!cf.is_empty());
+        cf.unset(ConfigKey::ContainerEngine);
+        assert!(cf.is_empty());
+        cf.set(ConfigKey::Container, "false".to_string());
+        assert!(!cf.is_empty());
+    }
+
+    #[test]
+    fn config_file_with_an_engine_of_a_newer_version_still_loads() {
+        let json = r#"{"container": true, "container_engine": "nerdctl", "cache_enabled": false}"#;
+        let cf: ConfigFile = serde_json::from_str(json).unwrap();
+        assert_eq!(cf.container_engine.as_deref(), Some("nerdctl"));
+        let config = cf.merge(&Config::new(PathBuf::from("/c")));
+        assert!(!config.cache_enabled);
+    }
+
     // =========================================================================
     // ConfigKey tests
     // =========================================================================
@@ -926,7 +1028,7 @@ mod tests {
         for wrong in ["Token", "CACHE", "cache_dir", " cache-dir", "builds-dir"] {
             let err = wrong.parse::<ConfigKey>().unwrap_err();
             assert!(
-                err.ends_with("Valid keys: token, cache-dir, cache"),
+                err.ends_with("Valid keys: token, cache-dir, cache, container, container-engine"),
                 "{wrong:?}: {err}"
             );
         }
@@ -955,6 +1057,8 @@ mod tests {
         assert!(ConfigKey::Token.is_sensitive());
         assert!(!ConfigKey::CacheDir.is_sensitive());
         assert!(!ConfigKey::Cache.is_sensitive());
+        assert!(!ConfigKey::Container.is_sensitive());
+        assert!(!ConfigKey::ContainerEngine.is_sensitive());
     }
 
     #[test]
@@ -963,12 +1067,18 @@ mod tests {
         // compile — the reminder to add it below and to `ConfigKey::all()`,
         // which `FromStr` depends on to find it.
         let listed = |key: ConfigKey| match key {
-            ConfigKey::Token | ConfigKey::CacheDir | ConfigKey::Cache => key,
+            ConfigKey::Token
+            | ConfigKey::CacheDir
+            | ConfigKey::Cache
+            | ConfigKey::Container
+            | ConfigKey::ContainerEngine => key,
         };
         let every = [
             listed(ConfigKey::Token),
             listed(ConfigKey::CacheDir),
             listed(ConfigKey::Cache),
+            listed(ConfigKey::Container),
+            listed(ConfigKey::ContainerEngine),
         ];
         assert_eq!(ConfigKey::all(), every);
         for key in every {

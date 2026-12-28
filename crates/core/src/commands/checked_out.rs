@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use apvm_container::Kind;
+use apvm_container::{Error as Failure, Kind};
 
 use crate::build::container::InContainer;
 use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
@@ -54,6 +54,8 @@ pub(crate) struct CheckedOut<'a> {
 pub(crate) enum Place<'a> {
     /// On this system, with the user's rights and tools.
     System,
+    /// Nowhere: in a container of an engine this apvm does not know.
+    UnknownEngine,
     /// In a container that lives as long as the build ([`InContainer`]).
     Container {
         /// The project's name, for messages.
@@ -71,6 +73,7 @@ impl<'a> Place<'a> {
     pub(crate) fn of(request: &'a BuildRequest) -> Self {
         match &request.container {
             None => Self::System,
+            Some(container) if container.is_engine_unknown => Self::UnknownEngine,
             Some(container) => Self::Container {
                 plugin: &request.project,
                 wanted: container.engine,
@@ -146,6 +149,12 @@ pub(crate) async fn build_checked_out(
             }
             let built = runner.execute_build(spec.builder, spec.version, variants);
             (built.await?.artifacts, None)
+        }
+        Place::UnknownEngine => {
+            return Err(Error::Container {
+                error: Box::new(Failure::UnknownEngine),
+                untrusted: spec.strip_credentials,
+            });
         }
         Place::Container {
             plugin,
@@ -594,6 +603,9 @@ mod tests {
     fn a_container_gets_the_engine_and_the_limit_of_its_request() {
         let request = BuildRequest::new("p", "main", "/out");
         assert!(matches!(Place::of(&request), Place::System));
+        let unknown = crate::ContainerRequest::new().unknown_engine();
+        let unknown = BuildRequest::new("p", "main", "/out").container(Some(unknown));
+        assert!(matches!(Place::of(&unknown), Place::UnknownEngine));
 
         let limits = crate::BuildLimits {
             build: Some(Duration::from_secs(7)),

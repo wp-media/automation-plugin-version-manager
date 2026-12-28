@@ -41,6 +41,10 @@ pub const ROWS: &[Row] = &[
                 ..sample(Scene::bare, &["cache", "off"])
             },
             Sample {
+                case: "container-engine",
+                ..sample(Scene::bare, &["container-engine", "Podman"])
+            },
+            Sample {
                 case: "unknown-prefix",
                 ..sample(Scene::bare, &["token", "FAKEFAKEFAKEFAKE1234"])
             },
@@ -85,7 +89,8 @@ fn with_config(config: &str) -> Option<Scene> {
 /// A home where every setting is set.
 fn all_set() -> Option<Scene> {
     with_config(&format!(
-        r#"{{"github_token": "{TOKEN}", "cache_dir": "/srv/apvm", "cache_enabled": false}}"#
+        r#"{{"github_token": "{TOKEN}", "cache_dir": "/srv/apvm", "cache_enabled": false,
+            "container": true, "container_engine": "docker"}}"#
     ))
 }
 
@@ -167,6 +172,7 @@ fn nothing_typed_or_in_a_corrupt_file_is_on_stdout_and_stderr_is_the_texts() {
         ("{}", &["config", "get", TOKEN]),
         ("{}", &["config", "unset", TOKEN]),
         ("{}", &["config", "set", "cache", TOKEN]),
+        ("{}", &["config", "set", "container-engine", TOKEN]),
         ("{}", &["config", "set", "token", &bad_token]),
         ("{}", &["config", "set", "Token", TOKEN]),
         ("{}", &["config", "get", "token", TOKEN]),

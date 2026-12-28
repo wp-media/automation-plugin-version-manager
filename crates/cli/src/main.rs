@@ -34,7 +34,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 use tokio::runtime::Runtime;
 
 use apvm_core::Apvm;
-use apvm_core::config_io::load_config_file;
+use apvm_core::config_io::load_config_file_raw;
+use apvm_core::container::Kind;
 use apvm_core::license;
 use apvm_core::projects::ProjectRegistry;
 use apvm_sites::PluginHints;
@@ -43,9 +44,9 @@ use apvm_sites::inventory::io as inventory_io;
 use crate::commands::json::{self, Reply};
 use crate::commands::license::Typed;
 use crate::commands::{
-    BuildArgs, CacheArgs, ConfigArgs, Console, ContainerArgs, Failure, GroupArgs, INTERNAL_ERROR,
-    InfoArgs, LicenseArgs, ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document,
-    show_failure,
+    BuildArgs, BuildSetup, CacheArgs, ConfigArgs, Console, ContainerArgs, ContainerSettings,
+    Failure, GroupArgs, INTERNAL_ERROR, InfoArgs, LicenseArgs, ServerArgs, SiteArgs, SkillArgs,
+    Terminal, WpArgs, error_document, show_failure,
 };
 use crate::paths::Paths;
 
@@ -448,8 +449,13 @@ async fn reply(
     let control_dir = paths.ssh_control_dir();
     match command {
         Commands::Build(args) => {
-            let apvm = instance(command, paths).await?;
-            args.reply(&apvm, &licenses(), cli.verbose, console).await
+            let (config, containers) = load_settings(paths).map_err(Failure::unusable_config)?;
+            let apvm = connect(config).await.map_err(|e| not_started(command, e))?;
+            let setup = BuildSetup {
+                licenses: &licenses(),
+                containers: &containers,
+            };
+            args.reply(&apvm, setup, cli.verbose, console).await
         }
         Commands::List => commands::list::reply(&instance(command, paths).await?.registry),
         Commands::Info(args) => args.reply(&instance(command, paths).await?.registry, console),
@@ -458,7 +464,11 @@ async fn reply(
             args.reply(&config.cache_dir, console)
         }
         Commands::Config(args) => args.reply(paths, console),
-        Commands::Container(args) => args.reply().await,
+        Commands::Container(args) => {
+            let (_, containers) = load_settings(paths).map_err(Failure::unusable_config)?;
+            let engine = containers.engine().map_err(|e| not_started(command, e))?;
+            args.reply(engine).await
+        }
         Commands::License(args) => args.reply(&licenses(), console),
         Commands::Server(args) => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
@@ -474,7 +484,10 @@ async fn reply(
         }
         Commands::Skill(args) => args.reply(cli.verbose, console),
         Commands::Update => commands::update::reply(paths, console).await,
-        Commands::Uninstall { yes } => commands::uninstall::reply(*yes, console).await,
+        Commands::Uninstall { yes } => {
+            let engine = chosen_engine(paths).unwrap_or_default();
+            commands::uninstall::reply(*yes, engine, console).await
+        }
     }
 }
 
@@ -506,9 +519,10 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         return Ok(args.execute(paths)?);
     }
 
-    // Container command only asks the engine — handle it early
+    // Container command only asks the engine, which the config file may name —
+    // handle it early
     if let Commands::Container(args) = &cli.command {
-        return Ok(args.execute().await?);
+        return Ok(args.execute(chosen_engine(paths)?).await?);
     }
 
     // License command only uses its file (APVM_LICENSES when set and not
@@ -529,9 +543,12 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         return Ok(args.execute(cli.verbose)?);
     }
 
-    // Uninstall command is self-contained — handle it early
+    // Uninstall command is self-contained — handle it early. A config file that
+    // cannot be read must not keep anybody from it
     if let Commands::Uninstall { yes } = &cli.command {
-        return Ok(commands::uninstall::execute(*yes).await?);
+        return Ok(
+            commands::uninstall::execute(*yes, chosen_engine(paths).unwrap_or_default()).await?,
+        );
     }
 
     // Inventory commands need neither the config file nor a GitHub client;
@@ -551,7 +568,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         _ => {}
     }
 
-    let config = load_config(paths)?;
+    let (config, containers) = load_settings(paths)?;
 
     // Cache maintenance operates on the resolved cache directory and needs no
     // GitHub client — handle it before creating the APVM instance. It works
@@ -565,7 +582,11 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
     // Dispatch to the appropriate command
     match cli.command {
         Commands::Build(args) => {
-            args.execute(&apvm, &licenses(), cli.verbose).await?;
+            let setup = BuildSetup {
+                licenses: &licenses(),
+                containers: &containers,
+            };
+            args.execute(&apvm, setup, cli.verbose).await?;
         }
         Commands::List => {
             commands::list::execute(&apvm);
@@ -598,12 +619,49 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
 ///
 /// * `paths` - The APVM home's paths
 ///
+/// # Returns
+///
+/// It, and what the same file says about containers, which is no part of the
+/// core's configuration.
+///
 /// # Errors
 ///
 /// The config file cannot be read or parsed.
+fn load_settings(paths: &Paths) -> apvm_core::Result<(apvm_core::Config, ContainerSettings)> {
+    let file = load_config_file_raw(paths.config_file())?;
+    let containers = ContainerSettings::of(&file);
+    let config = file.merge(&paths.to_config());
+    Ok((
+        apvm_core::config_io::apply_env_overrides(config),
+        containers,
+    ))
+}
+
+/// The configuration of [`load_settings`] alone.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+///
+/// # Errors
+///
+/// As there.
 fn load_config(paths: &Paths) -> apvm_core::Result<apvm_core::Config> {
-    let file = load_config_file(paths.config_file(), &paths.to_config())?;
-    Ok(apvm_core::config_io::apply_env_overrides(file))
+    load_settings(paths).map(|(config, _)| config)
+}
+
+/// The container engine the config file names, if any.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+///
+/// # Errors
+///
+/// Those of [`load_settings`] and [`ContainerSettings::engine`].
+fn chosen_engine(paths: &Paths) -> apvm_core::Result<Option<Kind>> {
+    let (_, containers) = load_settings(paths)?;
+    containers.engine()
 }
 
 /// The apvm instance of `config`, with automatic token resolution

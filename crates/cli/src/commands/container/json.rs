@@ -9,6 +9,7 @@ use serde::Serialize;
 use apvm_core::container::Error;
 use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Used};
 
+use super::settings::with_advice;
 use super::{freed, size};
 use crate::commands::inventory::Failure;
 use crate::commands::json::Reply;
@@ -205,7 +206,7 @@ pub fn status(status: &Status) -> Result<Reply, Failure> {
         },
         problem: problem.map(|error| ProblemView {
             reason: error.reason(),
-            message: error.to_string(),
+            message: with_advice(error),
         }),
         images: images.iter().map(ImageView::from).collect(),
         leftover_containers: *leftover_containers,
