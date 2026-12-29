@@ -3,7 +3,7 @@ name: Container pins
 # What is too slow for every push, about builds in a container (docs/plans/
 # container-builds.md, P6.1b), and what changes without one: whether the pinned downloads
 # are still there, what an image costs against what apvm tells, many builds in a row, and
-# macOS. Weekly, and by hand before a release. Two issues are kept in step with it: one
+# macOS and Windows. Weekly, and by hand before a release. Two issues are kept in step with it: one
 # for a failure, one for newer pins. Never pins anything anew.
 
 on:
@@ -140,7 +140,7 @@ jobs:
         timeout-minutes: 5
         run: tests/e2e/container/macos.sh logs
 
-  # A try: whether GitHub's Windows runs a Linux machine (WSL2), for Podman or for Docker.
+  # With a Linux machine in WSL2: Podman's own, or Ubuntu with a Docker.
   windows:
     name: Windows (${{ matrix.engine }})
     strategy:
@@ -194,7 +194,7 @@ jobs:
   # The only job that may write anything, and only issues. It runs nothing of the others.
   tell:
     name: Tell
-    needs: [measure, disk, macos]
+    needs: [measure, disk, macos, windows]
     if: ${{ !cancelled() && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

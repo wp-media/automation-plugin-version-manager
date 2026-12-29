@@ -193,9 +193,9 @@ failed_body() {
 		\`\`\`
 
 		- \`measure\`: an image can no longer be made (a pinned download is gone?), or costs another amount than \`crates/container/src/image/cost.rs\` tells.
-		- \`disk\`, \`macos\`: a plugin can no longer be built in a container, or something is left on the disk. If upstream changed, users see it too.
+		- \`disk\`, \`macos\`, \`windows\`: a plugin can no longer be built in a container, or something is left on the disk. If upstream changed, users see it too.
 
-		A download limit of Docker Hub is no fault: run the job again. This issue is closed by the next run without a failure. Keep its title: the check finds it by that.
+		A download limit of Docker Hub and a runner that was lost are no fault: run the job again. This issue is closed by the next run without a failure. Keep its title: the check finds it by that.
 	BODY
 }
 

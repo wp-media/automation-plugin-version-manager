@@ -194,6 +194,21 @@ has "another failure: once" '^calls 1$' "$said"
 check "another failure: nothing about the network" 0 "$(grep -c '^address of' <<<"$said" || true)"
 has "another failure" 'Build failed' "$said"
 
+# The mounts of a running container are printed, in bounds, and are never a failure
+stand_in podman <<'SH'
+#!/bin/sh
+case "$1" in
+info) echo "a system" ;;
+ps) echo 0123 ;;
+exec) [ "$2 $3 $4" = "0123 sh -c" ] && yes "$MOUNT" ;;
+esac
+SH
+said=$(MOUNT='1 0 / /' APVM_E2E_CONTAINER=podman call builds.sh tell_mounts)
+has "mounts: whose" '^== a system$' "$said"
+has "mounts: they" '^1 0 / /$' "$said"
+has "mounts: no failure" 'status 0$' "$said"
+check "mounts: in bounds" yes "$([ "${#said}" -lt 20100 ] && echo yes || echo "${#said}")"
+
 # compared DIFFERENT [SYSTEM [NAME]] — runs `compare` with stand-ins for all that needs a
 # network, as on a SYSTEM of `uname`. Of the builds in a container the first DIFFERENT ones
 # hold something else than the system's, in a file with NAME.
@@ -242,6 +257,12 @@ has "Windows: an extension is turned on" '^extension=fileinfo$' "$said"
 check "Windows: only that one" 1 "$(grep -c '^extension=' <<<"$said")"
 has "Windows: an extension that is not there" 'No extension' "$(NEVER=sodium compared 0 MINGW64_NT-10.0)"
 has "Windows: a file is missing" 'Two results' "$(compared 2 MINGW64_NT-10.0 another)"
+
+# --- windows.sh -------------------------------------------------------------------------
+has "in time" '^status 3$' "$(call windows.sh at_most 9 sh -c 'exit 3')"
+said=$(call windows.sh at_most 0.2 "$(type -P sleep)" 5)
+has "too slow" 'title=Too slow::more than 0.2 s' "$said"
+has "too slow: a failure" '^status 124$' "$said"
 
 # --- pins.sh ----------------------------------------------------------------------------
 check "versions" "7.4 8.0 8.1 8.2 8.3 8.4 8.5 status 0" "$(call pins.sh versions | tr '\n' ' ' | sed 's/ $//')"

@@ -40,10 +40,19 @@ add_unzip() {
 	cygpath -w "$STATE/bin" >>"$GITHUB_PATH"
 }
 
-# in_wsl COMMAND — runs a shell command as root in the distribution.
+# at_most SECONDS COMMAND… — runs a program, and fails if it takes longer: WSL can hang, and
+# the job should then still tell what it knows.
+at_most() {
+	local status=0
+	timeout -k 10 "$@" || status=$?
+	[ "$status" -lt 124 ] || echo "::warning title=Too slow::more than $1 s: ${*:2:3}" >&2
+	return "$status"
+}
+
+# in_wsl COMMAND — runs a shell command as root in the distribution, for 5 minutes at most.
 in_wsl() {
 	# Without it Git's bash turns /… in arguments into paths of Windows
-	MSYS_NO_PATHCONV=1 wsl -d "$DISTRIBUTION" -u root -- sh -c "$1"
+	MSYS_NO_PATHCONV=1 at_most 300 wsl -d "$DISTRIBUTION" -u root -- sh -c "$1"
 }
 
 # start_podman — see the usage.
@@ -57,8 +66,8 @@ start_podman() {
 	[ -n "$program" ] || fail "No Podman" "$(find "$folder" | head -20)"
 	PATH="$(cygpath -u "$(dirname "$program")"):$PATH"
 	cygpath -w "$(dirname "$program")" >>"$GITHUB_PATH"
-	podman machine init --image "docker://$PODMAN_MACHINE"
-	podman machine start --log-level debug
+	at_most 420 podman machine init --image "docker://$PODMAN_MACHINE"
+	at_most 180 podman machine start --log-level debug
 }
 
 # answers_docker HOST:PORT — whether a Docker answers there within some minutes; prints what
@@ -78,8 +87,8 @@ answers_docker() {
 # to that network, and the machine goes with the job, so there is no TLS.
 start_docker() {
 	local address
-	wsl --install "$DISTRIBUTION" --no-launch --web-download ||
-		wsl --install "$DISTRIBUTION" --no-launch
+	at_most 240 wsl --install "$DISTRIBUTION" --no-launch --web-download ||
+		at_most 240 wsl --install "$DISTRIBUTION" --no-launch
 	# Before Docker is there, which adds addresses of its own
 	address=$(in_wsl 'hostname -I' | awk '{ print $1 }')
 	[ -n "$address" ] || fail "No address" "WSL's distribution has none"
@@ -98,7 +107,7 @@ start_docker() {
 # start — see the usage.
 start() {
 	mkdir -p "$STATE"
-	wsl --version
+	at_most 60 wsl --version
 	add_unzip
 	if [ "$ENGINE" = docker ]; then start_docker; else start_podman; fi
 	"$ENGINE" version
@@ -108,7 +117,7 @@ start() {
 # logs — see the usage. Best effort: each part on its own, and never a failure.
 logs() {
 	set +e
-	wsl --list --verbose
+	at_most 60 wsl --list --verbose
 	df -h
 	"$ENGINE" version
 	"$ENGINE" ps -a

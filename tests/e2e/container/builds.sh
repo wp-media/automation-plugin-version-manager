@@ -12,7 +12,8 @@
 #              must be the same, on Windows their names. Needs PHP; Composer is the
 #              image's version.
 #   hostile    A plugin whose npm and Composer scripts mean harm (folder hostile/).
-#   killed     apvm killed (kill -9) in the middle of a build: nothing is left.
+#   killed     apvm killed (kill -9) in the middle of a build: nothing is left. With
+#              Podman it prints the container's mounts and devices before (tell_mounts).
 #   disk N     N builds of Imagify in a row: none may fail for space, and the engine
 #              keeps no more than before them.
 #   relayed ADDRESS  Builds with the Docker at ADDRESS, where a relay closes both ways when
@@ -350,6 +351,30 @@ is_building() {
 		grep -q "Building Imagify" "$WORK/killed"
 }
 
+# What REPORT and OTHERS of crates/container/src/run/mounts.rs read: the mounts, the devices,
+# and what tells a device by its numbers (these lines with a #).
+# shellcheck disable=SC2016 # for the shell in the container
+MOUNTS='cat /proc/self/mountinfo
+for entry in /dev/* /dev/.[!.]* /dev/..?*; do
+	case $entry in "/dev/.[!.]*" | "/dev/..?*") continue ;; esac
+	find "$entry" "(" -type b -o -type c ")" -print 2>/dev/null || echo "$entry"
+done
+stat -c "# %n %t:%T" /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty
+read -r pid _ </proc/self/stat
+echo "# process $pid is $$"'
+
+# tell_mounts — prints that of the running build's container, as run/fixtures/podmans.txt has
+# it: what apvm judges by there is not known for every Podman. Best effort, 20 kB at most.
+tell_mounts() {
+	local id
+	id=$("$ENGINE" ps -q --filter label=dev.apvm.container | head -1)
+	{
+		echo "== $("$ENGINE" info --format '{{.Host.Distribution.Distribution}} {{.Host.Distribution.Version}}, Podman {{.Version.Version}}, rootless {{.Host.Security.Rootless}}, {{.Host.OCIRuntime.Package}}')"
+		MSYS_NO_PATHCONV=1 "$ENGINE" exec "$id" sh -c "$MOUNTS"
+		echo "== end"
+	} 2>&1 | head -c 20000 || true
+}
+
 # killed — see the usage.
 killed() {
 	local apvm
@@ -363,7 +388,7 @@ killed() {
 		cat "$WORK/killed"
 		fail "No build to kill" "it did not get that far"
 	}
-	sleep 3
+	if [ "$ENGINE" = podman ]; then tell_mounts; else sleep 3; fi
 	kill -9 "$apvm" || fail "Nothing was killed" "the build ended before"
 	wait "$apvm" 2>/dev/null || true
 	nothing_is_left "a killed apvm"
