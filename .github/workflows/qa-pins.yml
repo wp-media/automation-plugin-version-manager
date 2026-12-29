@@ -25,21 +25,25 @@ jobs:
   first:
     name: Check QA mirror pins
     runs-on: ubuntu-24.04
-    # A run takes ~10 s. check-pins caps each URL at ~90 s (curl --retry-max-time 30 +
-    # --max-time 60), so a stall ends as a clean "download failed" well before this;
-    # self-test.sh checks (URLs x 90 s + 120 s) <= this value.
-    timeout-minutes: 15
+    # A run takes ~10 s. More than all steps together may take: see container-pins-try.yml.
+    timeout-minutes: 30
     continue-on-error: true
-    outputs:
+    outputs: &outputs
       succeeded: ${{ steps.done.outputs.succeeded }}
     steps: &steps
       - uses: actions/checkout@v6
+        timeout-minutes: 10
         with:
           persist-credentials: false
+      # check-pins caps each URL at ~90 s (curl --retry-max-time 30 + --max-time 60), so a
+      # stall ends as a clean "download failed" well before this; self-test.sh checks
+      # (URLs x 90 s + 120 s) <= this value.
       - name: Check pins
+        timeout-minutes: 15
         run: bash tests/e2e/sites/qa/pin-watch.sh
       - name: Succeeded
         id: done
+        timeout-minutes: 1
         run: echo "succeeded=true" >> "$GITHUB_OUTPUT"
 
   # Without that output, whatever the reason, but not after somebody cancelled the run.
@@ -48,5 +52,25 @@ jobs:
     needs: first
     if: ${{ !cancelled() && needs.first.outputs.succeeded != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
+    outputs: *outputs
     steps: *steps
+
+  # Red unless one of them said that it succeeded. A job of its own: see container-pins.yml.
+  result:
+    name: Result
+    needs: [first, second]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Whether a try succeeded
+        timeout-minutes: 1
+        run: |
+          if [ "$FIRST" != true ] && [ "$SECOND" != true ]; then
+            echo "::error title=Failed twice::the logs of both tries tell why"
+            exit 1
+          fi
+        env:
+          FIRST: ${{ needs.first.outputs.succeeded }}
+          SECOND: ${{ needs.second.outputs.succeeded }}

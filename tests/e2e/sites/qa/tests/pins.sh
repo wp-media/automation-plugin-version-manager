@@ -284,15 +284,16 @@ dockerfile_tests() {
 	done
 }
 
-# budget_tests — check-pins' curl limits keep a stall inside qa-pins.yml's job timeout:
-# per URL at most retry-max-time + max-time, for every pin of the real lock and WP-CLI,
-# plus two minutes for the checkout. Both tries have the same limit. A clean exit 3 then always beats the timeout.
+# budget_tests — check-pins' curl limits keep a stall inside the time limit of the step
+# `Check pins` of qa-pins.yml: per URL at most retry-max-time + max-time, for every pin of
+# the real lock and WP-CLI, plus two minutes to spare. A clean exit 3 then always beats the
+# limit.
 budget_tests() {
 	_limits=$(curl_limits CHECK_CURL_LIMITS)
 	_retry=$(limit_of "$_limits" --retry-max-time)
 	_max=$(limit_of "$_limits" --max-time)
 	truth 'CHECK_CURL_LIMITS sets --retry-max-time and --max-time' test -n "$_retry" -a -n "$_max"
-	_minutes=$(sed -n 's/^ *timeout-minutes: *\([0-9][0-9]*\)$/\1/p' "$HERE/../../../../../.github/workflows/qa-pins.yml" | sort -u)
+	_minutes=$(sed -n '/- name: Check pins$/,/run:/s/^ *timeout-minutes: *\([0-9][0-9]*\)$/\1/p' "$HERE/../../../../../.github/workflows/qa-pins.yml")
 	run_lib pins_of "$HERE/../plugins.lock" "$HERE/../Dockerfile"
 	_urls=$(printf '%s\n' "$R_OUT" | grep -c ' https://')
 	truth "check-pins worst case ($_urls URLs x (${_retry:-?} + ${_max:-?}) s + 120 s) fits timeout-minutes ${_minutes:-?}" \

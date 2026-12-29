@@ -5,7 +5,8 @@ name: Container pins (one try)
 #
 # A job says that it succeeded with an output of its matrix entry's name, set by its last
 # step. Each step has a time limit, and the job a longer one (self-test.sh adds them up): a
-# step that hangs then ends as a failure, and what follows it still runs.
+# step that hangs then ends as a failure, and what follows it still runs. A job at its own
+# limit ends as cancelled, and so does the run, even if the second try is good.
 
 on:
   workflow_call:
@@ -52,7 +53,7 @@ jobs:
     name: Newer pins
     if: ${{ !cancelled() && contains(inputs.jobs, '"newer"') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     continue-on-error: ${{ !inputs.last }}
     outputs:
       pins: ${{ steps.done.outputs.pins }}
@@ -60,6 +61,7 @@ jobs:
       APVM_E2E_CONTAINER: docker
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - name: Compare with upstream
@@ -67,6 +69,7 @@ jobs:
         run: tests/e2e/container/pins.sh tell-newer
       - name: Succeeded
         id: done
+        timeout-minutes: 1
         run: echo "pins=true" >> "$GITHUB_OUTPUT"
 
   # Every PHP on both architectures; download, peak and lasting use against
@@ -79,7 +82,7 @@ jobs:
       matrix:
         arch: ${{ fromJSON(inputs.jobs).measure }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 40
+    timeout-minutes: 65
     continue-on-error: ${{ !inputs.last }}
     outputs:
       x64: ${{ steps.done.outputs.x64 }}
@@ -88,9 +91,11 @@ jobs:
       APVM_E2E_CONTAINER: docker
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
       - name: Make every image
         timeout-minutes: 30
         run: tests/e2e/container/pins.sh measure
@@ -100,6 +105,7 @@ jobs:
         run: tests/e2e/container/ci.sh logs
       - name: Succeeded
         id: done
+        timeout-minutes: 1
         run: echo "${{ matrix.arch }}=true" >> "$GITHUB_OUTPUT"
 
   # Imagify, whose build makes the most files, again and again on the runner's ext4: F61.
@@ -111,7 +117,7 @@ jobs:
       matrix:
         engine: ${{ fromJSON(inputs.jobs).disk }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 125
+    timeout-minutes: 150
     continue-on-error: ${{ !inputs.last }}
     outputs:
       docker: ${{ steps.done.outputs.docker }}
@@ -120,9 +126,11 @@ jobs:
       APVM_E2E_CONTAINER: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
       - name: Build apvm and the core's tests
         timeout-minutes: 15
         run: |
@@ -151,6 +159,7 @@ jobs:
         run: tests/e2e/container/ci.sh logs
       - name: Succeeded
         id: done
+        timeout-minutes: 1
         run: echo "${{ matrix.engine }}=true" >> "$GITHUB_OUTPUT"
 
   # On Intel: GitHub's arm64 Macs cannot run a virtual machine of their own. Docker in
@@ -164,7 +173,7 @@ jobs:
         engine: ${{ fromJSON(inputs.jobs).macos }}
     runs-on: macos-15-intel
     # A run takes 35 to 45 minutes.
-    timeout-minutes: 155
+    timeout-minutes: 205
     continue-on-error: ${{ !inputs.last }}
     outputs:
       docker: ${{ steps.done.outputs.docker }}
@@ -173,9 +182,11 @@ jobs:
       APVM_E2E_CONTAINER: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 30
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 15
       - name: Build apvm and the container tests
         timeout-minutes: 20
         run: |
@@ -213,6 +224,7 @@ jobs:
         run: tests/e2e/container/macos.sh logs
       - name: Succeeded
         id: done
+        timeout-minutes: 1
         run: echo "${{ matrix.engine }}=true" >> "$GITHUB_OUTPUT"
 
   # With a Linux machine in WSL2: Podman's own, or Ubuntu with a Docker.
@@ -224,8 +236,8 @@ jobs:
       matrix:
         engine: ${{ fromJSON(inputs.jobs).windows }}
     runs-on: windows-2025
-    # A run takes 8 to 15 minutes.
-    timeout-minutes: 120
+    # A run takes 8 to 15 minutes, once 29. The checkout alone took 22 once.
+    timeout-minutes: 170
     continue-on-error: ${{ !inputs.last }}
     outputs:
       podman: ${{ steps.done.outputs.podman }}
@@ -237,9 +249,11 @@ jobs:
       APVM_E2E_CONTAINER: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 30
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 15
       - name: Build apvm
         timeout-minutes: 15
         run: cargo build -p apvm --locked
@@ -275,4 +289,5 @@ jobs:
         run: tests/e2e/container/windows.sh logs
       - name: Succeeded
         id: done
+        timeout-minutes: 1
         run: echo "${{ matrix.engine }}=true" >> "$GITHUB_OUTPUT"

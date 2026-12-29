@@ -13,6 +13,7 @@ unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY
 ROOT="$HERE/../../.."
 WORKFLOWS="$ROOT/.github/workflows"
 TRY="$WORKFLOWS/container-pins-try.yml"
+SCHEDULED=(container-pins.yml container-pins-try.yml qa-pins.yml)
 PASSED=0
 FAILED=0
 
@@ -68,14 +69,15 @@ call_to_end() {
 		"$1" "$file" "${@:2}" 2>&1 && echo "status 0" || echo "status $?"
 }
 
-# try_jobs — prints the names of the jobs of container-pins-try.yml.
-try_jobs() {
-	sed '1,/^jobs:$/d' "$TRY" | sed -n 's/^  \([a-z]*\):$/\1/p'
+# jobs_of WORKFLOW — prints the names of the jobs in one of $WORKFLOWS.
+jobs_of() {
+	sed '1,/^jobs:$/d' "$WORKFLOWS/$1" | sed -n 's/^  \([A-Za-z_][A-Za-z0-9_-]*\):$/\1/p'
 }
 
-# try_job JOB — prints the text of one of them, without what is between it and the next.
-try_job() {
-	sed '1,/^jobs:$/d' "$TRY" | awk -v job="  $1:" '/^  [a-z]/ { on = $0 == job } on && /^    / '
+# job_of WORKFLOW JOB — prints the text of one of them, without what is between it and the
+# next.
+job_of() {
+	sed '1,/^jobs:$/d' "$WORKFLOWS/$1" | awk -v job="  $2:" '/^  [A-Za-z_]/ { on = $0 == job } on && /^    / '
 }
 
 stand_in cargo <<'SH'
@@ -144,17 +146,23 @@ for script in "ci.sh logs" "builds.sh clean" "pins.sh measure"; do
 	has "$script on a machine of somebody" 'Not a throwaway machine' "$said"
 done
 
-# A step that hangs must end before its job does: the others run then, and the logs are kept
-for job in $(try_jobs); do
-	limits=$(try_job "$job")
-	of_job=$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits")
-	of_steps=$(sed -n 's/^        timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits" | paste -sd+ -)
-	check "$job: the limits of the steps fit into the job's" yes \
-		"$([ $((of_steps)) -gt 0 ] && [ $((of_steps)) -lt "$of_job" ] && echo yes || echo "$of_steps, $of_job")"
-	# But for the last one, which only says that the job succeeded
-	check "$job: each step that runs something has a limit" "$(($(grep -c '^        run: ' <<<"$limits") - 1))" \
-		"$(grep -c '^        timeout-minutes: ' <<<"$limits")"
+# A step that hangs must end before its job does: as a failure, and the others run then. A
+# job at its limit makes the run cancelled, whatever follows
+for file in "${SCHEDULED[@]}"; do
+	for job in $(jobs_of "$file"); do
+		limits=$(job_of "$file" "$job")
+		# One that calls a workflow, or has the steps of another
+		grep -q '^    steps:\( &[a-z]*\)\{0,1\}$' <<<"$limits" || continue
+		of_job=$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits")
+		of_steps=$(sed -n 's/^        timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits" | paste -sd+ -)
+		check "$file, $job: the limits of the steps fit into the job's" yes \
+			"$([ $((of_steps)) -gt 0 ] && [ $((of_steps)) -lt "${of_job:-0}" ] && echo yes || echo "$of_steps, $of_job")"
+		check "$file, $job: each step has a limit" "$(grep -c '^      - ' <<<"$limits")" \
+			"$(grep -c '^        timeout-minutes: ' <<<"$limits")"
+	done
 done
+check "QA pins: both tries have the same limit" 1 \
+	"$(for job in first second; do job_of qa-pins.yml "$job" | grep '^    timeout-minutes: '; done | sort -u | wc -l | tr -d ' ')"
 
 # --- builds.sh --------------------------------------------------------------------------
 mkdir -p "$WORK/apvm-container/builds"
@@ -562,9 +570,9 @@ check "upstream does not answer: a failure" "status 1" "$(newest 'return 1')"
 
 # --- second-try.sh ----------------------------------------------------------------------
 all='{"newer": ["pins"], "disk": ["docker", "podman"], "macos": ["docker", "podman"]}'
-# again DONE — what second-try.sh says for these outputs of the first try.
+# again DONE [COMMAND] — what second-try.sh says for these outputs of a try of $all.
 again() {
-	ALL=$all DONE=$1 "$ROOT/tests/support/second-try.sh" 2>&1 && echo "status 0" || echo "status $?"
+	ALL=$all DONE=$1 "$ROOT/tests/support/second-try.sh" "${2:-left}" 2>&1 && echo "status 0" || echo "status $?"
 }
 check "all succeeded: nothing again, no warning" 'jobs={}|status 0' \
 	"$(again '{"newer-pins": "true", "disk-docker": "true", "disk-podman": "true", "macos-docker": "true", "macos-podman": "true"}' | paste -sd '|' -)"
@@ -581,45 +589,113 @@ check "outputs that are no JSON: a failure, no list" "no" \
 	"$(again 'x' | grep -qE '^(jobs=|status 0)' && echo yes || echo no)"
 has "no outputs at all: a failure" '^status [1-9]' "$(again '')"
 
+said=$(again '{"newer-pins": "true", "disk-docker": "true", "macos-docker": "true", "macos-podman": "true"}' result)
+has "result: one failed twice" '^status 1$' "$said"
+check "result: it is named" '::error title=Failed twice::disk (podman) did not succeed: its log under "Second try" tells why' \
+	"$(grep '^::' <<<"$said")"
+check "result: all of the second try succeeded" "status 0" "$(all='{"disk": ["podman"]}' again '{"disk-podman": "true"}' result)"
+for none in '{}' null; do
+	check "result: no second try was needed, outputs $none" "status 0" "$(all='{}' again "$none" result)"
+	has "result: the second try said nothing, outputs $none" '^status 1$' "$(all='{"disk": ["podman"]}' again "$none" result)"
+done
+# `decide` failed, or its output has another name
+for list in '' null '""' x; do
+	has "result: no list of jobs but '$list': a failure" '^status [1-9]' "$(all=$list again '{}' result)"
+done
+has "second-try.sh wants a command" '^status 2$' "$(again '{}' nothing)"
+
 # --- the workflows ----------------------------------------------------------------------
 check "no workflow writes issues" "" "$(grep -nE 'issues: *write|write-all|gh issue' "$WORKFLOWS"/*.yml || true)"
 check "the scheduled workflows only read" "" \
 	"$(grep -nE '^ *[a-z-]+: *write|secrets|github\.token|GITHUB_TOKEN' "$WORKFLOWS"/container-pins*.yml "$WORKFLOWS/qa-pins.yml" || true)"
-# try_when WORKFLOW — prints the conditions of a workflow's jobs, one per line.
-try_when() {
-	sed '1,/^jobs:$/d' "$WORKFLOWS/$1" | grep '^    if: '
+# Nothing may hide a failure but `continue-on-error` of a job in the first try
+hidden=$(cd "$WORKFLOWS" && sed 's/\${{[^}]*}}//g' "${SCHEDULED[@]}" | grep -nE '\|\||set \+e|exit 0|(;|&&) *(true|:)( |$)' || true)
+check "no command hides a failure" "" "$hidden"
+check "no step may fail" "" "$(cd "$WORKFLOWS" && grep -nE '^     .*continue-on-error' "${SCHEDULED[@]}" || true)"
+# when WORKFLOW JOB — prints the condition of a job.
+when() {
+	job_of "$1" "$2" | sed -n 's/^    if: //p'
+}
+# line NAME LINE TEXT — fails unless TEXT has exactly this line, once.
+line() {
+	check "$1: $2" 1 "$(grep -cxF -- "$2" <<<"$3" || true)"
 }
 # shellcheck disable=SC2016 # GitHub's expressions
 {
-	check "a second try of what is left, and not after a cancelled run" \
-		'    if: ${{ !cancelled() }}
-    if: ${{ !cancelled() && needs.decide.result == '"'success'"' && needs.decide.outputs.jobs != '"'{}'"' }}' \
-		"$(try_when container-pins.yml)"
-	check "QA pins: the same" "    if: \${{ !cancelled() && needs.first.outputs.succeeded != 'true' }}" "$(try_when qa-pins.yml)"
+	for job in "container-pins.yml decide" "container-pins.yml result" "qa-pins.yml result"; do
+		# shellcheck disable=SC2086 # the workflow and its job
+		check "$job: always, but for a run that was cancelled" '${{ !cancelled() }}' "$(when $job)"
+	done
+	check "container pins: a second try of what is left" \
+		"\${{ !cancelled() && needs.decide.result == 'success' && needs.decide.outputs.jobs != '' && needs.decide.outputs.jobs != '{}' }}" \
+		"$(when container-pins.yml second)"
+	check "QA pins: a second try without a success" \
+		"\${{ !cancelled() && needs.first.outputs.succeeded != 'true' }}" "$(when qa-pins.yml second)"
+	text=$(job_of container-pins.yml decide)
+	line decide '      jobs: ${{ steps.left.outputs.jobs }}' "$text"
+	line decide '      - id: left' "$text"
+	line decide '        run: tests/support/second-try.sh left >> "$GITHUB_OUTPUT"' "$text"
+	line decide '          ALL: *all' "$text"
+	line decide '          DONE: ${{ toJSON(needs.first.outputs) }}' "$text"
+	text=$(job_of container-pins.yml second)
+	line second '      jobs: ${{ needs.decide.outputs.jobs }}' "$text"
+	line second '      last: true' "$text"
+	text=$(job_of container-pins.yml result)
+	line result '    needs: [decide, second]' "$text"
+	line result '        run: tests/support/second-try.sh result' "$text"
+	line result '          ALL: ${{ needs.decide.outputs.jobs }}' "$text"
+	line result '          DONE: ${{ toJSON(needs.second.outputs) }}' "$text"
+	text=$(job_of qa-pins.yml first)
+	line "QA pins" '    continue-on-error: true' "$text"
+	line "QA pins" '      succeeded: ${{ steps.done.outputs.succeeded }}' "$text"
+	line "QA pins" '        run: bash tests/e2e/sites/qa/pin-watch.sh' "$text"
+	check "QA pins: the last step says that it succeeded" \
+		'        run: echo "succeeded=true" >> "$GITHUB_OUTPUT"' "$(tail -1 <<<"$text")"
+	check "QA pins: no step has a condition" "" "$(grep '^        if:' <<<"$text" || true)"
+	text=$(job_of qa-pins.yml second)
+	line "QA pins, second" '    outputs: *outputs' "$text"
+	line "QA pins, second" '    steps: *steps' "$text"
+	check "QA pins, second: a failure counts" "" "$(grep 'continue-on-error' <<<"$text" || true)"
+	text=$(job_of qa-pins.yml result)
+	line "QA pins, result" '    needs: [first, second]' "$text"
+	line "QA pins, result" '          FIRST: ${{ needs.first.outputs.succeeded }}' "$text"
+	line "QA pins, result" '          SECOND: ${{ needs.second.outputs.succeeded }}' "$text"
 }
-check "container pins: the second try is the last" 1 "$(grep -c '^      last: true$' "$WORKFLOWS/container-pins.yml")"
-check "QA pins: only the first try may fail" "first" \
-	"$(awk '/^  [a-z]+:$/ { job = $1 } /^    continue-on-error: true$/ { sub(":", "", job); print job }' "$WORKFLOWS/qa-pins.yml")"
+# The script of that job, as it is there
+script=$(job_of qa-pins.yml result | sed -n '/^        run: |$/,/^        env:$/p' | sed '1d;$d')
+# result FIRST SECOND — its status.
+result() {
+	FIRST=$1 SECOND=$2 bash -e -c "$script" >/dev/null 2>&1 && echo 0 || echo $?
+}
+check "QA pins, result: none, first, second" "1 0 0" "$(result '' '') $(result true '') $(result '' true)"
 # What the caller lists, and what a job can say: with an entry in only one of them, a job
-# would always, or never, get its second try
-listed=$(sed -n '/jobs: &all >-$/,/^        }$/p' "$WORKFLOWS/container-pins.yml" | sed 1d |
-	jq -r 'to_entries[] | "\(.key)-\(.value[])"' | sort)
+# would always, or never, get its second try. As `job entry`
+all=$(sed -n '/jobs: &all >-$/,/^        }$/p' "$WORKFLOWS/container-pins.yml" | sed 1d)
+listed=$(jq -r 'to_entries[] | "\(.key) \(.value[])"' <<<"$all" | sort)
 check "there are jobs" yes "$([ "$(wc -l <<<"$listed")" -gt 4 ] && echo yes || echo "$listed")"
-check "each job and entry has an output" "$listed" \
-	"$(sed -n 's/^      \([a-z]*-[a-z0-9]*\):$/\1/p' "$TRY" | sort)"
-check "the output is of that job and entry" "$listed" \
-	"$(sed -n 's/^        value: \${{ jobs\.\([a-z]*\)\.outputs\.\([a-z0-9]*\) }}$/\1-\2/p' "$TRY" | sort)"
-check "each job of the try is listed" "$(cut -d- -f1 <<<"$listed" | sort -u)" "$(try_jobs | sort)"
-for job in $(try_jobs); do
-	text=$(try_job "$job")
-	has "$job: runs if it is asked for" "^    if: .*!cancelled\(\) && contains\(inputs.jobs, '\"$job\"'\)" "$text"
-	has "$job: only the last try makes the run red" '^    continue-on-error: \$\{\{ !inputs.last \}\}$' "$text"
-	# shellcheck disable=SC2016 # a pattern
-	has "$job: its last step says that it succeeded" '^        run: echo ".*=true" >> "\$GITHUB_OUTPUT"$' "$(tail -1 <<<"$text")"
-	check "$job: it can say so for each entry" "$(sed -n "s/^$job-//p" <<<"$listed" | sort)" \
-		"$(sed -n 's/^      \([a-z0-9]*\): \${{ steps\.done\.outputs\.\1 }}$/\1/p' <<<"$text" | sort)"
+# shellcheck disable=SC2001,SC2016 # two groups; GitHub's expressions
+check "each job and entry has an output, which is its own" \
+	"$(sed 's/\(.*\) \(.*\)/\1-\2: ${{ jobs.\1.outputs.\2 }}/' <<<"$listed")" \
+	"$(sed '/^permissions:$/,$d; 1,/^    outputs:$/d; /^$/d' "$TRY" | paste -d ' ' - - | sed 's/^ *//;s/ *value://' | sort)"
+check "each job of the try is listed" "$(jq -r 'keys[]' <<<"$all" | sort)" "$(jobs_of container-pins-try.yml | sort)"
+for job in $(jobs_of container-pins-try.yml); do
+	text=$(job_of container-pins-try.yml "$job")
+	# shellcheck disable=SC2016 # GitHub's expressions
+	{
+		line "$job" "    if: \${{ !cancelled() && contains(inputs.jobs, '\"$job\"') }}" "$text"
+		line "$job" '    continue-on-error: ${{ !inputs.last }}' "$text"
+		entry=pins
+		if [ "$job" != newer ]; then
+			key=$(sed -n '/^      matrix:$/{n;s/^ *\([a-z]*\): .*/\1/p;}' <<<"$text")
+			line "$job" "        $key: \${{ fromJSON(inputs.jobs).$job }}" "$text"
+			entry="\${{ matrix.$key }}"
+		fi
+		check "$job: its last step says that this entry succeeded" \
+			"        run: echo \"$entry=true\" >> \"\$GITHUB_OUTPUT\"" "$(tail -1 <<<"$text")"
+	}
+	check "$job: it can say so for each entry" "$(sed -n "s/^$job //p" <<<"$listed" | sort)" \
+		"$(sed -n 's/^      \([A-Za-z0-9_-]*\): \${{ steps\.done\.outputs\.\1 }}$/\1/p' <<<"$text" | sort)"
 	check "$job: that step has no condition" "" "$(sed -n '/- name: Succeeded$/,$p' <<<"$text" | grep 'if:' || true)"
-	[ "$job" = newer ] || has "$job: its entries are those asked for" "\\$\{\{ fromJSON\(inputs.jobs\)\.$job \}\}\$" "$text"
 done
 
 echo "self-test: $PASSED passed, $FAILED failed"

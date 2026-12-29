@@ -102,7 +102,7 @@ parse_row() {
 # stops starting retries after that many seconds, so one URL takes at most about
 # retry-max-time + max-time. The build is generous (a slow mirror only slows the build);
 # check-pins is tight, so a stall ends as a clean "download failed" well inside
-# qa-pins.yml's timeout-minutes (self-test.sh checks the sum).
+# the `timeout-minutes` of its step in qa-pins.yml (self-test.sh checks the sum).
 readonly BUILD_CURL_LIMITS=(--retry 5 --retry-max-time 600 --connect-timeout 30 --max-time 600)
 readonly CHECK_CURL_LIMITS=(--retry 3 --retry-max-time 30 --connect-timeout 15 --max-time 60)
 

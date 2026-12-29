@@ -7,7 +7,7 @@ name: Container pins
 # anything anew.
 #
 # The jobs are in container-pins-try.yml. One that does not succeed gets a second try, the
-# last one; the run is red only if that fails too. GitHub then mails, for a scheduled run,
+# last one; the run is red only if that fails too, which the job `result` decides. GitHub then mails, for a scheduled run,
 # who last changed the cron line below, or enabled this workflow again. It switches the
 # schedule off after 60 days without activity in the repository: enable it in the Actions tab.
 
@@ -45,15 +45,17 @@ jobs:
     needs: first
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       jobs: ${{ steps.left.outputs.jobs }}
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 10
         with:
           persist-credentials: false
       - id: left
-        run: tests/support/second-try.sh >> "$GITHUB_OUTPUT"
+        timeout-minutes: 1
+        run: tests/support/second-try.sh left >> "$GITHUB_OUTPUT"
         env:
           ALL: *all
           DONE: ${{ toJSON(needs.first.outputs) }}
@@ -61,8 +63,29 @@ jobs:
   second:
     name: Second try
     needs: decide
-    if: ${{ !cancelled() && needs.decide.result == 'success' && needs.decide.outputs.jobs != '{}' }}
+    if: ${{ !cancelled() && needs.decide.result == 'success' && needs.decide.outputs.jobs != '' && needs.decide.outputs.jobs != '{}' }}
     uses: ./.github/workflows/container-pins-try.yml
     with:
       jobs: ${{ needs.decide.outputs.jobs }}
       last: true
+
+  # Red unless every job said that it succeeded. A job of its own, as one at its time limit
+  # makes the run cancelled, which is no failure for GitHub's mails. Without a list from
+  # `decide` it fails too.
+  result:
+    name: Result
+    needs: [decide, second]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+      - name: What did not succeed
+        timeout-minutes: 1
+        run: tests/support/second-try.sh result
+        env:
+          ALL: ${{ needs.decide.outputs.jobs }}
+          DONE: ${{ toJSON(needs.second.outputs) }}
