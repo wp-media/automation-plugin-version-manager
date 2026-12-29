@@ -55,6 +55,11 @@ in_wsl() {
 	MSYS_NO_PATHCONV=1 at_most 300 wsl -d "$DISTRIBUTION" -u root -- sh -c "$1"
 }
 
+# init_machine — makes Podman's machine, in $LEFT seconds at most.
+init_machine() {
+	at_most "$LEFT" podman machine init --image "docker://$PODMAN_MACHINE"
+}
+
 # start_podman — see the usage.
 start_podman() {
 	local program folder="$STATE/podman"
@@ -66,7 +71,7 @@ start_podman() {
 	[ -n "$program" ] || fail "No Podman" "$(find "$folder" | head -20)"
 	PATH="$(cygpath -u "$(dirname "$program")"):$PATH"
 	cygpath -w "$(dirname "$program")" >>"$GITHUB_PATH"
-	at_most 420 podman machine init --image "docker://$PODMAN_MACHINE"
+	pulled 420 init_machine
 	at_most 180 podman machine start --log-level debug
 }
 

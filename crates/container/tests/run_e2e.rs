@@ -750,8 +750,9 @@ async fn it_ends_by_itself_at_its_limits() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
 
+    // More than a slow machine needs until `start` has looked around in there
     let limits = Limits {
-        time: Duration::from_secs(3),
+        time: Duration::from_secs(10),
         ..Limits::of(None)
     };
     let mut container = start_within(&engine, limits).await;
@@ -761,18 +762,20 @@ async fn it_ends_by_itself_at_its_limits() {
     assert_eq!(error.to_string(), "the container ended during 'npm ci'");
     nothing_is_left(&engine, "deadline").await;
 
-    // Nobody brings the sources; with them it lives on
+    // Nobody brings the sources; with them it lives on. The one that gets them
+    // is the older one, so it is past the same limit when the other one ends.
+    // They must be in before that: 3 s were too few for GitHub's Intel Mac
     let limits = Limits {
-        idle: Duration::from_secs(3),
+        idle: Duration::from_secs(20),
         ..Limits::of(None)
     };
-    let (mut unused, mut used) = (
-        start_within(&engine, limits).await,
-        start_within(&engine, limits).await,
-    );
     let folder = tempfile::tempdir().expect("a folder");
     let tar = tar_of(folder.path());
+    let started = Instant::now();
+    let mut used = start_within(&engine, limits).await;
     used.put(tar).await.expect("the sources go in");
+    println!("started and filled after {:?}", started.elapsed());
+    let mut unused = start_within(&engine, limits).await;
     let (ended, ..) = step(&unused, "/work", STAY).await;
     let end = unused.ended().await;
     assert!(matches!(end, Some(End::Other(_))), "{ended:?} {end:?}");
@@ -821,10 +824,11 @@ async fn why_it_ended_is_known_before_its_many_files_are_removed() {
         };
         let started = Instant::now();
         let container = start_within(&engine, limits).await;
-        let many = "seq 200000 | xargs touch; echo made; sleep 600";
-        let (ended, out, _) = step(&container, "/work", many).await;
+        let many = "began=$(date +%s); seq 200000 | xargs touch; echo made; \
+                    echo \"files made in $(($(date +%s) - began)) s\" >&2; sleep 600";
+        let (ended, out, err) = step(&container, "/work", many).await;
         let took = started.elapsed();
-        println!("{ended:?} after {took:?} of {time:?}, said {out:?}");
+        println!("{ended:?} after {took:?} of {time:?}, said {out:?} {err:?}");
         assert!(took >= time, "it ended before its time");
         (container, ended, out)
     };
@@ -1051,7 +1055,7 @@ async fn a_step_that_a_relay_cuts_off_does_not_count_as_done() {
         sources.expect("the sources go in before the relay closes");
         let (ended, said, _) = step(&container, "/work", "echo quick").await;
         assert_eq!((ended, said.as_str()), (Ended::Done, "quick"));
-        let (ended, said, _) = step(&container, "/work", "echo began; sleep 20; exit 7").await;
+        let (ended, said, _) = step(&container, "/work", "echo began; sleep 120; exit 7").await;
         assert_eq!((ended, said.as_str()), (Ended::CutOff, "began"));
         let error = container.failure("npm ci", ended).await.expect("a reason");
         println!("{error}");
@@ -1071,7 +1075,9 @@ async fn a_step_that_a_relay_cuts_off_does_not_count_as_done() {
     };
     let socket = address.trim().strip_prefix("unix://").expect("a socket");
     image(&engine).await;
-    let port = relay(socket, Duration::from_secs(4));
+    // Copying the sources in and a quick step each have this long, on a slow
+    // machine too; the long step takes much longer
+    let port = relay(socket, Duration::from_secs(15));
     let mut copy = this_test(NAME);
     copy.env(CHILD, "1");
     copy.env("DOCKER_HOST", format!("tcp://127.0.0.1:{port}"));
@@ -1110,6 +1116,8 @@ fn a_start_given_up_at_any_moment_leaves_nothing_and_delays_no_exit() {
         longest = longest.max(ending.elapsed());
     }
     println!("apvm's end was delayed by at most {longest:?}");
-    assert!(longest < Duration::from_millis(2500));
+    // The runtime's 2 s, and what a busy machine takes to go on after them:
+    // GitHub's Intel Mac was at 2.09 s
+    assert!(longest < Duration::from_secs(4));
     runtime.block_on(nothing_is_left(&engine, "given up"));
 }

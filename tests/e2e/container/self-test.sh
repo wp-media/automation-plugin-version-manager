@@ -540,6 +540,58 @@ CALLS="$WORK/calls-no-rule"
 has "Docker in WSL: no rule" '^status 1$' "$(NO_RULE=1 call_to_end windows.sh start_docker)"
 check "Docker in WSL: no rule, no Docker" 0 "$(grep -c -- '-- dockerd' "$CALLS" || true)"
 
+# --- a pull that is tried again ---------------------------------------------------------
+# Podman's program, whose first $BAD tries to make a machine fail with $WHY
+stand_in podman <<'SH'
+#!/bin/sh
+[ "$1 $2" = "machine init" ] || { echo "podman $*"; exit 0; }
+echo "$*" >>"$CALLS"
+[ "$(wc -l <"$CALLS")" -gt "$BAD" ] || { echo "Error: $WHY" >&2; exit 125; }
+SH
+# What the scripts need until then: downloads that are good, and a zip with the program
+stand_in sudo </dev/null
+stand_in curl </dev/null
+stand_in sha256sum </dev/null
+# shellcheck disable=SC2016 # for the stand-in
+stand_in cygpath <<<'for last; do :; done; echo "$last"'
+# shellcheck disable=SC2016 # for the stand-in
+stand_in unzip <<<': >"$4/podman.exe"'
+CALLS="$WORK/calls-pulled"
+export BAD GITHUB_PATH="$WORK/github-path"
+timed_out='failed to pull quay.io/podman/machine-os@sha256:30e1: pulling source image: writing blob: happened during read: read tcp 192.0.2.2:49233->192.0.2.3:443: read: operation timed out'
+# inits NAME SCRIPT BAD WHY CALLS STATUS — starts a script's Podman: how often it makes a
+# machine, and the status. Leaves in $said what was said.
+inits() {
+	: >"$CALLS"
+	said=$(BAD=$3 WHY=$4 call "$2" start_podman)
+	check "$2, $1: tries" "$5" "$(wc -l <"$CALLS" | tr -d ' ')"
+	has "$2, $1" "^status $6\$" "$said"
+	check "$2, $1: each second try is told" "$(($5 - 1))" "$(grep -c '^::warning title=Pulled again' <<<"$said" || true)"
+	check "$2, $1: each failure is printed" "$(($3 < $5 ? $3 : $5))" "$(grep -c '^Error: ' <<<"$said" || true)"
+}
+for script in macos.sh windows.sh; do
+	inits "a good pull" "$script" 0 "" 1 0
+	check "$script: the machine is the pinned one" 1 "$(grep -cE -- '--image docker://quay.io/podman/machine-os@sha256:[0-9a-f]{64}( |$)' "$CALLS")"
+	inits "a pull that times out" "$script" 1 "$timed_out" 2 0
+	has "$script: then the machine starts" '^podman machine start' "$said"
+	inits "three bad pulls" "$script" 9 "$timed_out" 3 125
+	inits "another error" "$script" 9 "vm already exists" 1 125
+done
+# pulls SECONDS COMMAND… — `pulled` by itself
+pulls() {
+	: >"$CALLS"
+	BAD=9 WHY=$timed_out call macos.sh pulled "$@"
+}
+has "no time left: a failure" '^status 125$' "$(pulls 5 podman machine init)"
+check "no time left: one try" 1 "$(wc -l <"$CALLS" | tr -d ' ')"
+# shellcheck disable=SC2016 # for the inner shell
+has "a try knows what is left" '^(99|100) left$' "$(pulls 100 eval 'echo "$LEFT left"')"
+rm "$WORK/bin/sha256sum" "$WORK/bin/cygpath" "$WORK/bin/unzip"
+stand_in curl <<'SH'
+#!/bin/sh
+echo '{"stable": [{"version": "99.0.0"}, {"version": "2.2.34"}]}'
+SH
+
 # --- pins.sh ----------------------------------------------------------------------------
 check "versions" "7.4 8.0 8.1 8.2 8.3 8.4 8.5 status 0" "$(call pins.sh versions | tr '\n' ' ' | sed 's/ $//')"
 has "a pin" '^sha256:[0-9a-f]{64}$' "$(call pins.sh pin_of 8.0)"

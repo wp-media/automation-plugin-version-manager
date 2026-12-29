@@ -67,7 +67,8 @@ start_podman() {
 	sudo installer -pkg "$STATE/podman.pkg" -target /
 	export PATH="/opt/podman/bin:$PATH"
 	[ -z "${GITHUB_PATH:-}" ] || echo /opt/podman/bin >>"$GITHUB_PATH"
-	podman machine init --image "docker://$PODMAN_MACHINE" --cpus "$CPUS" \
+	# 8 of the step's 20 minutes: a try that begins at their end still has time
+	pulled 480 podman machine init --image "docker://$PODMAN_MACHINE" --cpus "$CPUS" \
 		--memory $((MEMORY_GIB * 1024)) --disk-size "$DISK_GIB"
 	podman machine start
 	podman machine inspect
@@ -95,6 +96,8 @@ logs() {
 		tail -100 "$HOME"/.colima/_lima/colima/*.log
 	else
 		podman machine list
+		# Of a pull that the step's limit stopped, nothing was printed
+		tail -5 "$STATE/pulled.log"
 		podman machine ssh -- journalctl --no-pager -n 100
 	fi
 	return 0

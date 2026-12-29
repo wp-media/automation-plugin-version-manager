@@ -45,6 +45,29 @@ fetch() {
 	echo "$2  $3" | $check -c -
 }
 
+# pulled SECONDS COMMAND… — runs a command that pulls an image, three times at most, until
+# it succeeds. Only a failed pull is tried again, each time told as a warning, and only
+# before SECONDS are over. COMMAND has in $LEFT how many of them are left; it must keep to
+# them itself, as macOS has no `timeout`. Its errors are printed when it ends.
+pulled() {
+	local end=$((SECONDS + $1)) try=1 status said="$STATE/pulled.log"
+	shift
+	while :; do
+		status=0
+		# shellcheck disable=SC2034 # for COMMAND
+		LEFT=$((end - SECONDS))
+		"$@" 2>"$said" || status=$?
+		cat "$said" >&2
+		[ "$status" != 0 ] || return 0
+		# Podman's words, whatever the reason: a full disk fails the next time too
+		grep -q 'failed to pull ' "$said" || return "$status"
+		[ "$try" -lt 3 ] && [ $((SECONDS + 10)) -lt "$end" ] || return "$status"
+		try=$((try + 1))
+		echo "::warning title=Pulled again::try $try of 3, after status $status: $(tail -1 "$said")" >&2
+		sleep 5
+	done
+}
+
 # is_linux — whether the engine runs on this machine; on macOS it has one of its own.
 is_linux() {
 	[ "$(uname -s)" = Linux ]
