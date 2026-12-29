@@ -155,8 +155,9 @@ for file in "${SCHEDULED[@]}"; do
 		grep -q '^    steps:\( &[a-z]*\)\{0,1\}$' <<<"$limits" || continue
 		of_job=$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits")
 		of_steps=$(sed -n 's/^        timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits" | paste -sd+ -)
+		# With 4 minutes for the runner's own set-up and clean-up
 		check "$file, $job: the limits of the steps fit into the job's" yes \
-			"$([ $((of_steps)) -gt 0 ] && [ $((of_steps)) -lt "${of_job:-0}" ] && echo yes || echo "$of_steps, $of_job")"
+			"$([ $((of_steps)) -gt 0 ] && [ $((of_steps + 4)) -le "${of_job:-0}" ] && echo yes || echo "$of_steps, $of_job")"
 		check "$file, $job: each step has a limit" "$(grep -c '^      - ' <<<"$limits")" \
 			"$(grep -c '^        timeout-minutes: ' <<<"$limits")"
 	done
@@ -612,6 +613,20 @@ check "the scheduled workflows only read" "" \
 hidden=$(cd "$WORKFLOWS" && sed 's/\${{[^}]*}}//g' "${SCHEDULED[@]}" | grep -nE '\|\||set \+e|exit 0|(;|&&) *(true|:)( |$)' || true)
 check "no command hides a failure" "" "$hidden"
 check "no step may fail" "" "$(cd "$WORKFLOWS" && grep -nE '^     .*continue-on-error' "${SCHEDULED[@]}" || true)"
+check "no job may fail outside the tries" "" \
+	"$(cd "$WORKFLOWS" && grep -n 'continue-on-error' container-pins.yml cancelled-is-failed.yml || true)"
+# steps_when WORKFLOW… — prints the conditions of the steps, each once.
+steps_when() {
+	(cd "$WORKFLOWS" && sed -nE 's/^ {6,}(- )?if: *//p' "$@" | LC_ALL=C sort -u)
+}
+# A step that is skipped is no failure: these run it after another one failed, or skip it
+# where it has nothing to do
+# shellcheck disable=SC2016 # GitHub's expressions
+check "the conditions of steps are the known ones" '${{ !cancelled() && steps.start.outcome == '"'success'"' && matrix.engine == '"'docker'"' }}
+${{ !cancelled() && steps.start.outcome == '"'success'"' }}
+${{ !cancelled() }}
+failure()' "$(steps_when container-pins-try.yml)"
+check "no other step has a condition" "" "$(steps_when container-pins.yml qa-pins.yml cancelled-is-failed.yml)"
 # when WORKFLOW JOB — prints the condition of a job.
 when() {
 	job_of "$1" "$2" | sed -n 's/^    if: //p'
@@ -640,6 +655,7 @@ line() {
 	text=$(job_of container-pins.yml second)
 	line second '      jobs: ${{ needs.decide.outputs.jobs }}' "$text"
 	line second '      last: true' "$text"
+	check "only the second try is the last" 1 "$(grep -c 'last:' "$WORKFLOWS/container-pins.yml")"
 	text=$(job_of container-pins.yml result)
 	line result '    needs: [decide, second]' "$text"
 	line result '        run: tests/support/second-try.sh result' "$text"
@@ -656,9 +672,10 @@ line() {
 	line "QA pins, second" '    steps: *steps' "$text"
 	check "QA pins, second: a failure counts" "" "$(grep 'continue-on-error' <<<"$text" || true)"
 	text=$(job_of cancelled-is-failed.yml tell)
-	check "a cancelled run is told" \
-		"\${{ github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'timed_out' }}" \
+	check "a cancelled run of this repository is told" \
+		"\${{ github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'timed_out') }}" \
 		"$(when cancelled-is-failed.yml tell)"
+	check "a cancelled run: of any branch" "" "$(grep -n 'branches' "$WORKFLOWS/cancelled-is-failed.yml" || true)"
 	line "a cancelled run" '          exit 1' "$text"
 	line "a cancelled run" '    types: [completed]' "$(cat "$WORKFLOWS/cancelled-is-failed.yml")"
 	line "a cancelled run: no rights" 'permissions: {}' "$(cat "$WORKFLOWS/cancelled-is-failed.yml")"

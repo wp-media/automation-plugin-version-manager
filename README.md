@@ -608,7 +608,7 @@ The project uses GitHub Actions for continuous integration ([ci.yml](.github/wor
 
 [container-pins.yml](.github/workflows/container-pins.yml) runs weekly (and on demand) what is too slow for every push about builds in a container: the cost of each image on x64 and ARM64 against what apvm tells, many builds in a row, macOS (Intel) and Windows. A pinned download (Alpine, PHP, Composer) that is behind is no failure: the run shows a notice.
 
-In both, a job that fails gets one second try, and the run is red only if that fails too. GitHub then mails who last changed the schedule (or enabled the workflow again); neither opens an issue. For a run that ends cancelled (a job at its time limit, or somebody) GitHub does not mail, so [cancelled-is-failed.yml](.github/workflows/cancelled-is-failed.yml) fails for it. GitHub switches schedules off after 60 days without activity in the repository.
+In both, a job that fails gets one second try, and the run is red only if that fails too. GitHub then mails who last changed the schedule (or enabled the workflow again); neither opens an issue. A run can also end cancelled (a job at its time limit, or somebody); with GitHub's mails set to failed runs only nobody would hear of it, so [cancelled-is-failed.yml](.github/workflows/cancelled-is-failed.yml) fails for it. GitHub switches schedules off after 60 days without activity in the repository.
 
 ## Releasing
 
