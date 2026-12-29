@@ -369,14 +369,15 @@ mod tests {
     }
 
     /// Recorded in Debian 12 and 13 and Fedora 43 (SELinux), in virtual
-    /// machines, with apvm's options: `== <system, Podman, user, runtime>`.
+    /// machines, and on GitHub's runners in Ubuntu and in the Podman machines of
+    /// macOS (SELinux) and Windows (WSL 2), with apvm's options: `== <system, Podman, user, runtime>`.
     const RECORDED: &str = include_str!("fixtures/podmans.txt");
 
     #[test]
     fn no_podman_without_settings_adds_anything() {
         let reports = RECORDED.split("== ").skip(1);
         let reports: Vec<_> = reports.filter_map(|it| it.split_once('\n')).collect();
-        assert_eq!(reports.len(), 8);
+        assert_eq!(reports.len(), 11);
         for (name, report) in reports {
             assert_eq!(paths(report), Vec::<String>::new(), "{name}");
         }
