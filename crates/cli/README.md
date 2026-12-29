@@ -245,7 +245,8 @@ switches, asks or waits.
   reached; the engine is asked when the build starts, and without a usable one no site is changed.
 
 With `--json`: `container` is `{"php": "7.4", "engine": "docker"}`, both `null` from the cache, or
-`null` for a build on the system; the notices are `container_image` and `container_not_nested`; errors
+`null` for a build on the system; the notices are `container_image`, `container_not_nested`
+and `container_advice`, and `build` for the warnings; errors
 have the code `container_unavailable` or `container_failed`.
 
 ### Time limits
