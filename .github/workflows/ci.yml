@@ -459,6 +459,29 @@ jobs:
         if: always()
         run: tests/e2e/sites/harness.sh down
 
+  # The scripts of the jobs below, without an engine. A job of its own, so that a remark
+  # about style does not keep the tests from running.
+  container-scripts:
+    name: Container scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Lint
+        run: shellcheck -x tests/e2e/container/*.sh tests/e2e/container/hostile/*.sh tests/e2e/container/hostile/bin/*.sh tests/support/second-try.sh
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/self-test.sh
+      - name: Every test file has a step
+        if: ${{ !cancelled() }}
+        run: tests/e2e/container/ci.sh check
+        env:
+          APVM_E2E_CONTAINER: docker
+
   # apvm's build containers in real engines, as the runner image has them: Docker
   # and a rootless Podman (docs/plans/container-builds.md, P6.1a). On x64 above
   # all: the filter of crates/container/src/image/recipe/base.sh has numbers of
@@ -481,12 +504,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      # Also: every test file has a step below.
-      - name: Check the scripts
-        run: |
-          shellcheck -x tests/e2e/container/*.sh tests/e2e/container/hostile/*.sh tests/e2e/container/hostile/bin/*.sh tests/support/second-try.sh
-          tests/e2e/container/self-test.sh
-          tests/e2e/container/ci.sh check
       - uses: dtolnay/rust-toolchain@stable
       # Built before the engine is touched, so a compile error fails fast.
       - name: Build the engine, image and container tests
@@ -617,7 +634,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, container, container-builds, commit-artifacts]
+    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, container-scripts, container, container-builds, commit-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -628,6 +645,7 @@ jobs:
           needs.test.result != 'success' ||
           needs.e2e-sites.result != 'success' ||
           needs.e2e-qa-mirror.result != 'success' ||
+          needs.container-scripts.result != 'success' ||
           needs.container.result != 'success' ||
           needs.container-builds.result != 'success' ||
           (needs.commit-artifacts.result != 'success' &&

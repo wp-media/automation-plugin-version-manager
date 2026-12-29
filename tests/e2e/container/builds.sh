@@ -15,7 +15,7 @@
 #   killed     apvm killed (kill -9) in the middle of a build: nothing is left. With
 #              Podman it prints the container's mounts and devices before (tell_mounts).
 #   disk N     N builds of Imagify in a row: none may fail for space, and the engine
-#              keeps no more than before them.
+#              keeps the same images and hardly more than before them.
 #   relayed ADDRESS  Builds with the Docker at ADDRESS, where a relay closes both ways when
 #              one ends (F74 in the plan), without the image and with it: apvm must say so,
 #              deliver nothing and keep no image. If the relay cuts nothing off any more, a
@@ -42,8 +42,11 @@ IMAGIFY=94dd960feebdd2fa3fe35c44c6e9916ff333e2b6
 WP_ROCKET_FILES=1500
 IMAGIFY_FILES=700
 
-# By how much the engine's data may differ, in bytes: its own databases grow and shrink
+# By how much the engine's data may have grown, in bytes: its own databases do
 SLACK=10000000
+# The same after builds in a row. Right after each of 12 builds on GitHub Podman's data was
+# between 573 and 647 MB, once 397 MB; one build that stays is more than 400 MB
+SLACK_BUILDS=100000000
 
 # usage — prints this file's header comment.
 usage() {
@@ -270,20 +273,55 @@ nothing_is_left() {
 	echo "nothing is left after $1"
 }
 
-# same_size NAME WANTED — fails if what the engine keeps is not WANTED bytes, more or less.
-# It may take some seconds to let go of all.
-same_size() {
+# kept_at_rest — prints what the engine keeps once that falls no more, or after 2 minutes.
+# Right after a build Podman has no container any more, but some hundred MB beside its images
+# that go later: the next build on GitHub took the less new space, the more there were.
+kept_at_rest() {
+	local now before try
+	before=$(kept) || return 1
+	for try in {1..24}; do
+		sleep 5
+		now=$(kept) || return 1
+		[ $((before - now)) -gt 1000000 ] || break
+		before=$now
+	done
+	echo "$now"
+}
+
+# not_grown NAME BEFORE SLACK — fails if the engine keeps over SLACK bytes more than BEFORE,
+# also after 2 minutes, or if one of the numbers is not known. Less is fine: BEFORE may have
+# had something that the engine was about to remove.
+not_grown() {
 	local now try
-	for try in 1 2 3 4 5 6; do
-		now=$(kept)
-		[ $((now - $2)) -gt $SLACK ] || break
-		[ "$try" = 6 ] || sleep 5
+	[[ "$2" =~ ^[0-9]+$ ]] || fail "Size not known" "$1: before it was '$2'"
+	for try in {0..24}; do
+		[ "$try" = 0 ] || sleep 5
+		now=$(kept) || fail "Size not known" "$1: $ENGINE's data was not found"
+		[ $((now - $2)) -gt "$3" ] || break
 	done
 	echo "$1: $ENGINE keeps $(mb "$now"), before $(mb "$2")"
-	if [ $((now - $2)) -gt $SLACK ] || [ $(($2 - now)) -gt $SLACK ]; then
-		"$ENGINE" system df -v
-		fail "The engine's data changed" "$1: $(mb "$now") instead of $(mb "$2")"
-	fi
+	[ $((now - $2)) -gt "$3" ] || return 0
+	"$ENGINE" system df -v || true
+	fail "The engine's data grew" "$1: $(mb "$now") instead of $(mb "$2")"
+}
+
+# images_kept — prints the ids of all images that the engine has; fails if it does not
+# answer or has none.
+images_kept() {
+	local images
+	images=$("$ENGINE" image ls -q --no-trunc) || return 1
+	[ -n "$images" ] || return 1
+	LC_ALL=C sort -u <<<"$images"
+}
+
+# same_images NAME BEFORE — fails unless the engine has the images BEFORE (images_kept).
+same_images() {
+	local now
+	now=$(images_kept) || fail "Images not known" "$1: $ENGINE does not answer or has none"
+	[ "$now" = "$2" ] || {
+		"$ENGINE" image ls -a || true
+		fail "The engine's images changed" "$1: $(xargs <<<"$now") instead of $(xargs <<<"$2")"
+	}
 }
 
 # files FOLDER — prints the names of all files in it.
@@ -603,10 +641,11 @@ watch_disk() {
 # disk N — see the usage. A cause seen in the lab was its own quota, on btrfs (F61); this
 # is for the file system of the runner, ext4.
 disk() {
-	local n before start watcher status
+	local n before images start watcher status
 	df -T "$WORK"
 	cloned imagify-plugin "$IMAGIFY" "$WORK/clone-imagify"
-	before=$(kept)
+	before=$(kept_at_rest) || fail "Size not known" "before the builds: $ENGINE's data was not found"
+	images=$(images_kept) || fail "Images not known" "before the builds: $ENGINE does not answer or has none"
 	for n in $(seq "$1"); do
 		start=$(($(stat -f -c '%a * %S' "$WORK")))
 		watch_disk "$WORK/least" 2>/dev/null &
@@ -623,14 +662,15 @@ disk() {
 		echo "build $n of $1: took up to $(mb $((start - $(cat "$WORK/least")))), $ENGINE keeps $(mb "$(kept)")"
 	done
 	nothing_is_left "$1 builds"
-	same_size "after $1 builds" "$before"
+	same_images "after $1 builds" "$images"
+	not_grown "after $1 builds" "$before" "$SLACK_BUILDS"
 }
 
 # clean — see the usage.
 clean() {
 	apvm container
 	apvm container clean
-	same_size "after clean" "$(cat "$WORK/before")"
+	not_grown "after clean" "$(cat "$WORK/before")" "$SLACK"
 }
 
 TASK=${1:-}
