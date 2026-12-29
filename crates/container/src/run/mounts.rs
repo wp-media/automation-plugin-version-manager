@@ -6,10 +6,13 @@
 //! What looks like the container's own is not told. That is, of this machine:
 //!
 //! - its `/sys`, with the names of its network devices;
-//! - its `/dev/pts` while no terminal is open, if that machine is itself a
-//!   container (else its options differ);
+//! - its `/dev/pts`, if it is mounted with `ptmxmode=666` (on NixOS, or where
+//!   that machine is itself a container; usual is `000`) and no terminal is
+//!   open when the build starts. One that is opened later appears in it;
 //! - below `/proc` and `/sys`, a file system in memory with room for one file at
-//!   most, or read-only in a place that Podman hides.
+//!   most, or read-only in a place that Podman hides; and a file or folder with
+//!   the name `null` at the top of one, as `/dev/shm/null`: it looks like the
+//!   `/dev/null` that runtimes put there.
 
 use crate::shown::Shown;
 
@@ -17,7 +20,13 @@ use crate::shown::Shown;
 /// of `/dev` cannot be looked into: under SELinux (Fedora, RHEL, a Podman
 /// machine) no container may open its own `/dev/mqueue`. The names in `/dev`
 /// are known without that, and [`added`] judges each by itself.
+///
+/// A rootful Podman makes the devices of its settings (`mknod`) wherever they
+/// name a place, and no mount tells of them. So the image and the file systems
+/// of the container's own ([`run_args`](super::run_args)) are searched too:
+/// 3 000 files, and no device among them. What else is mounted is told anyway.
 pub(super) const REPORT: &str = "cat /proc/self/mountinfo || exit
+find / /run /run/secrets /tmp /var/tmp /work -xdev '(' -type b -o -type c ')' -print 2>/dev/null
 for entry in /dev/* /dev/.[!.]* /dev/..?*; do
   # Two patterns that matched nothing
   case $entry in '/dev/.[!.]*' | '/dev/..?*') continue ;; esac
@@ -183,7 +192,7 @@ impl<'a> Mount<'a> {
             "/dev" => {
                 self.is_all_of(&["tmpfs"]) && self.has(&["size=65536k"]) && self.has(&["mode=755"])
             }
-            // This machine's has no such option, as a rule
+            // This machine's mostly has 000 there; the module tells where not
             "/dev/pts" => self.is_all_of(&["devpts"]) && self.has(&["ptmxmode=666"]),
             QUEUES => self.is_all_of(&["mqueue", "tmpfs"]),
             at if EMPTY.contains(&at) => self.is_all_of(&["tmpfs"]),
@@ -292,6 +301,8 @@ pub(super) fn added(report: &str) -> Option<Vec<Shown>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Kind;
+    use crate::run::Unlimited;
 
     /// The report of a container of apvm's in a rootless Podman 5.4 that nobody
     /// has set up.
@@ -562,7 +573,11 @@ mod tests {
         close(0);
         let is_root = std::fs::read_dir(at("mqueue")).is_ok();
         // A file stands for a device, which only root can make
-        let script = REPORT
+        // Never the search from `/`: that would be all of this machine
+        let lines = REPORT.lines().filter(|line| !line.starts_with("find / "));
+        let script = lines
+            .collect::<Vec<_>>()
+            .join("\n")
             .replace("/dev/", &format!("{}/", dev.path().display()))
             .replace("cat /proc/self/mountinfo", "echo mounts")
             .replace("-type b -o -type c", "-type f");
@@ -580,6 +595,48 @@ mod tests {
         let wanted = wanted.map(|name| at(name).display().to_string());
         assert_eq!(said[..said.len() - 1], wanted);
         assert_eq!(said[said.len() - 1], "mounts");
+    }
+
+    /// The places that [`REPORT`] searches, but for `/dev`.
+    const SEARCHED: &str = "find / /run /run/secrets /tmp /var/tmp /work -xdev";
+
+    /// The script itself, with a folder of this machine in the place of `/`:
+    /// what is in none of the mounts is found, also in a folder below.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_outside_of_dev_is_told() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let at = |name: &str| root.path().join(name).display().to_string();
+        std::fs::create_dir_all(at("some/where")).expect("a folder");
+        std::fs::write(at("some/where/disk"), "").expect("a file");
+        let line = REPORT.lines().find(|line| line.starts_with(SEARCHED));
+        // A file stands for a device, which only root can make
+        let script = line
+            .expect("the search")
+            .replace(
+                SEARCHED,
+                &format!("find {}/ /none -xdev", root.path().display()),
+            )
+            .replace("-type b -o -type c", "-type f");
+        let mut shell = std::process::Command::new("sh");
+        let done = shell.args(["-c", &script]).output().expect("a shell");
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert_eq!(said, format!("{}\n", at("some/where/disk")));
+        let report = format!("{ROOTLESS}{said}");
+        assert_eq!(paths(&report), [at("some/where/disk")]);
+    }
+
+    /// A device can be made in each file system of the container's own.
+    #[test]
+    fn every_place_of_the_containers_own_is_searched() {
+        let limits = crate::run::Limits::of(None);
+        let all = crate::run::run_args(Kind::Podman, "img", limits, Unlimited::default(), 0);
+        let places = all.windows(2).filter(|two| two[0] == "--tmpfs");
+        let places: Vec<_> = places.filter_map(|two| two[1].split(':').next()).collect();
+        assert_eq!(places.len(), 6);
+        for place in places.into_iter().filter(|it| !it.starts_with("/dev/")) {
+            assert!(SEARCHED.split(' ').any(|it| it == place), "{place}");
+        }
     }
 
     #[test]
