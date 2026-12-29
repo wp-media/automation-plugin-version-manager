@@ -16,7 +16,7 @@
 #
 # The `tell` commands need gh, GH_TOKEN and GH_REPO, and a throwaway machine as `measure`
 # does: a person's gh would write in that person's name. Nothing is ever pinned anew here: a
-# person looks first (docs/plans/container-builds.md, P8.1).
+# person looks first (README.md, "Releasing").
 #
 # Environment: RUNNER_TEMP, APVM_E2E_CONTAINER (docker).
 set -euo pipefail
