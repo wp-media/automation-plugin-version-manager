@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": false,
+  "ok": false,
+  "files_changed": false,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": false,
+      "files_changed": false,
+      "wp_user": null,
+      "error": {
+        "code": "site_locked",
+        "message": "the site lock '<LAB>/tmp/apvm-lock-<HASH>' is held by 'qa@laptop' (uid <UID>, pid 42, 'activate') since '<TIME>'; gave up after 0 s"
+      },
+      "items": [
+        {
+          "plugin": "alpha",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "outcome": "blocked",
+          "code": "site_locked",
+          "message": "not attempted: the site lock '<LAB>/tmp/apvm-lock-<HASH>' is held by 'qa@laptop' (uid <UID>, pid 42, 'activate') since '<TIME>'; gave up after 0 s",
+          "steps_done": [],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": []
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log",
+  "packages": [
+    {
+      "plugin": "alpha",
+      "variant": null,
+      "variant_known": null,
+      "version": "1.0",
+      "file": "<LAB>/zips/alpha.zip",
+      "source": "zip"
+    }
+  ],
+  "source": null,
+  "build": null,
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "diagnose: see the run log <HOME>/.apvm/logs/sites/<LOG-TIME>-install.log"
+    },
+    {
+      "kind": "hint",
+      "message": "unlock: only if that run was interrupted: check that its apvm (pid 42 of 'qa@laptop') has ended and that no WP-CLI command of it still runs on the server, then run: apvm site unlock lab; otherwise wait (the next run removes a lock not refreshed for 30 minutes)"
+    }
+  ]
+}

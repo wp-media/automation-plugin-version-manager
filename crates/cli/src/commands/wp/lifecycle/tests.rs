@@ -49,7 +49,11 @@ impl Engine for FakeEngine {
         Ok(self.plan.clone())
     }
 
-    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        plan: BatchPlan<Unbound>,
+        _note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         self.calls.borrow_mut().push("bind");
         Ok(plan.bind(Vec::new())?)
     }
@@ -833,7 +837,7 @@ fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
     assert!(planned.is_err(), "unknown site");
     // A plan without package sources binds as is.
     let plan = plan_of(deactivate(&["akismet"]), &[]);
-    let bound = block_on(engine.bind(plan)).expect("bound");
+    let bound = block_on(engine.bind(plan, &|_| ())).expect("bound");
     assert!(bound.sites().is_empty());
     // The terminal entry point refuses before any engine or log exists.
     let job = Job {
@@ -871,7 +875,11 @@ impl Engine for RebindEngine {
         Ok(self.plan.clone())
     }
 
-    async fn bind(&self, _plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        _plan: BatchPlan<Unbound>,
+        _note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         self.calls.borrow_mut().push("bind");
         Ok(self.bound.clone())
     }

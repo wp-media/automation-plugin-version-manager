@@ -1177,7 +1177,7 @@ Family "backwpup"
 
 - **Lock:** `mkdir <remote_tmp_dir>/apvm-lock-<first 16 hex of SHA-256(path)>` (atomic on POSIX), as the identity, holding a `holder` file: local `user@host`, pid, operation, start time (RFC 3339).
 - **Held** for every mutating operation (install, activate, deactivate, uninstall, reset, delete, `ownership --fix`) and every `wp run`. apvm's own reads (`list`, `status`, probes) never lock: they skip plugins.
-- **Busy:** wait up to `--lock-wait` (60 s) while printing the holder, then `site_locked`.
+- **Busy:** wait up to `--lock-wait` (60 s) while printing the holder, then `site_locked` with an `unlock:` hint: what to check before `apvm site unlock`.
 - **Stale:** a lock not taken or refreshed for 30 min is removed with a warning (only if, once moved aside, it still has the token read and is still stale: a fresh lock is put back, never over one made meanwhile); a lock owned by a different user (sticky `/tmp`) is reported instead.
 - **Heartbeat:** the holder refreshes the lock (`touch`, then owner and token re-checked) when 2 min passed since it was taken or last refreshed, checked when each step starts, between a read's `plugin list` and `REGULAR_PLUGINS`, before its command and before its verifying re-read (so the age stays under 2 min + one remote call: a command, or one site read with its retries; a loss during a read is caught before any command); a lock gone, another holder's, or not refreshable stops the site's remaining items (`site_locked`).
 - **Release** on every exit path but one: after an in-flight command it is left to expire as stale (§6.4 Always-run; for `wp run`, after any lost or timed-out call, read-only included); the path is validated before `rm -rf`.

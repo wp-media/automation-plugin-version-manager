@@ -16,6 +16,7 @@ use crate::common::{assert_exit, git, stderr, stdout};
 use crate::lab::{self, Lab};
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::{Scene, Stderr};
+use crate::site;
 
 /// A site with an active and an inactive plugin.
 fn site() -> Option<Scene> {
@@ -163,6 +164,13 @@ const INSTALL_BOTH: &[&str] = &[
     "<LAB>/zips/alpha.zip",
 ];
 
+/// [`site::locked`], and the zip of a plugin to install there.
+fn with_zip_and_lock() -> Option<Scene> {
+    let scene = site::locked()?;
+    server(&scene).plugin_zip("alpha", "");
+    Some(scene)
+}
+
 /// The commands of this file.
 pub const ROWS: &[Row] = &[
     runs("wp list", &[sample(site, &["-s", "lab"])]),
@@ -178,6 +186,21 @@ pub const ROWS: &[Row] = &[
                 ..sample(
                     with_zip,
                     &["-s", "lab", "--zip", "<LAB>/zips/alpha.zip", "--dry-run"],
+                )
+            },
+            Sample {
+                case: "locked",
+                exit: 1,
+                ..sample(
+                    with_zip_and_lock,
+                    &[
+                        "-s",
+                        "lab",
+                        "--zip",
+                        "<LAB>/zips/alpha.zip",
+                        "--lock-wait",
+                        "0",
+                    ],
                 )
             },
             Sample {
@@ -357,6 +380,45 @@ fn an_install_refused_or_failed_has_one_document_with_what_is_known() {
     let named = "invalid plugin package 'imagify-1.2.3.zip': ";
     assert!(message.starts_with(named), "{message}");
     assert_eq!(told(&document, "reference").len(), 1, "{document}");
+}
+
+#[test]
+fn the_run_log_tells_of_an_approval_before_any_of_that_code_runs() {
+    let clone = ["imagify", "develop", "--repo", "<SCRATCH>/repo"];
+    // The answer to the build's question, or the option instead of it.
+    for more in [&[][..], &["--trust-fork"]] {
+        let Some(scene) = with_zip() else { return };
+        // The build itself keeps what an apvm interrupted there leaves.
+        let seen = scene.sandbox().scratch().join("seen.log");
+        let logs = scene.sandbox().home().join(".apvm/logs/sites");
+        let copy = format!("cat '{}'/*.log > '{}'", logs.display(), seen.display());
+        add_repository(&scene, &format!("{copy}\nexit 3\n"));
+        let args = [&["wp", "install", "-s", "lab"], &clone[..], more].concat();
+        let terminal = Terminal::with(b"").then_at("[y/N]", b"y\n");
+        let out = terminal.run(scene.command("wp install", &args), true);
+        assert_exit(&out, 1);
+
+        let log = fs::read_to_string(&seen).expect("the build ran");
+        let count = |text: &str| log.matches(text).count();
+        let last = log.lines().last().expect("a line");
+        assert_eq!(count(" build started\n"), 1, "{log}");
+        if more.is_empty() {
+            assert!(last.contains(" build approved: commit "), "{log}");
+            assert_eq!(count(" approval any "), 0, "{log}");
+        } else {
+            assert!(last.ends_with(" build started"), "{log}");
+            assert_eq!(count(" approval any "), 1, "{log}");
+        }
+        // Once: the end of the run does not repeat it.
+        let whole = fs::read_to_string(&server(&scene).run_logs()[0]).expect("the run log");
+        assert!(whole.starts_with(&log), "{whole}");
+        let approvals = usize::from(more.is_empty());
+        assert_eq!(
+            whole.matches("build approved: ").count(),
+            approvals,
+            "{whole}"
+        );
+    }
 }
 
 #[test]

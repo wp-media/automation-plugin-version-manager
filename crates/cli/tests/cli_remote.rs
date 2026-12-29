@@ -1579,6 +1579,27 @@ fn wp_deactivate_skips_absent_plugins_and_waits_for_a_busy_lock_only_as_asked() 
     assert_eq!(site["items"][0]["outcome"], "blocked", "{doc}");
     assert_eq!(site["items"][0]["code"], "site_locked", "{doc}");
     assert_eq!(lab.wp_plugins(), "akismet active\n");
+    // How to go on, whatever the command and the output.
+    let unlock = "unlock: only if that run was interrupted: check that its apvm (of 'x@y') has \
+                  ended and that no WP-CLI command of it still runs on the server, then run: \
+                  apvm site unlock lab; otherwise wait (the next run removes a lock not \
+                  refreshed for 30 minutes)";
+    let deactivate = ["wp", "deactivate", "-s", "lab", "akismet"];
+    let run = ["wp", "run", "-s", "lab", "--json"];
+    let wait = ["--lock-wait", "0"];
+    let text = lab.run(&[&deactivate[..], &wait].concat());
+    assert_exit(&text, 1);
+    assert!(
+        stdout(&text).contains(&format!("\n  {unlock}\n")),
+        "{}",
+        stdout(&text)
+    );
+    let ran = lab.run(&[&run[..], &wait, &["--", "option", "get", "siteurl"]].concat());
+    assert_exit(&ran, 255);
+    for doc in [doc, json(&ran)] {
+        let hint = serde_json::json!({"kind": "hint", "message": unlock});
+        assert_eq!(doc["notices"][1], hint, "{doc}");
+    }
     assert!(lock.join("holder").exists());
     fs::remove_dir_all(&lock).expect("unlock");
     // Free: deactivated; a plugin that is not installed is skipped.

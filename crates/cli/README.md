@@ -1078,7 +1078,8 @@ Full reference:
 `activate` and `deactivate` plan first (probe + `wp plugin list` per
 site; the plan is printed), ask when needed (a BackWPup free/pro switch;
 without a terminal `-y` is required), then per site take the site lock
-(`--lock-wait`, then `site_locked`) and run each step in its own WP-CLI
+(`--lock-wait`, then `site_locked` with an `unlock:` line that says what to
+check before `apvm site unlock`) and run each step in its own WP-CLI
 process as the site's WordPress user, verified by re-reading the plugin
 list. `activate` follows `Requires Plugins` order and, unless
 `--no-health-check`, checks after each activation that WordPress boots
@@ -1170,7 +1171,8 @@ unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
 the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;
 `-y` never approves it); declined, no terminal or moved since the yes:
-`not_approved`, nothing changed; a yes logs `build approved: commit <sha7>`; a
+`not_approved`, nothing changed; a yes logs `build approved: commit <sha7>` before
+that code runs (the log has `build started` first); a
 system whose PHP may matter to the zip is [warned of](#the-systems-php) and logged
 (`advice: …`);
 `--repo <DIR> [--uncommitted]` (needs `<PLUGIN>`) builds from a local clone
@@ -1205,7 +1207,10 @@ a temp dir left by Ctrl-C (`apvm-deploy-*`, readable only by you; with
 `--license` its zip holds the key) is removed by a later build once a day old,
 on Windows only by you; during an upload or install the zip can stay on the
 server too (`apvm.*` in the site's `--tmp-dir`, readable only by the plugin
-files' owner), until an install there a day later. A
+files' owner), until an install there a day later, and the site's lock stays: make
+sure that nothing of that run still works there, then `apvm site unlock <ID>` and run it again,
+or wait 30 minutes (`apvm-ssh-*` folders, without secrets, stay in this machine's
+temporary directory until you delete them). A
 bare `N`/`#N` shows as `PR #N or branch N`. A run that fails before its
 report ends its log with `failed: <code>: <message>` and prints `Log:
 <path>`. If binding the built packages adds a confirmation reason (`network_restore`, `network_switch`), it asks again

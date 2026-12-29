@@ -521,3 +521,41 @@ fn sites_that_share_a_diagnosis_get_one_hint() {
     );
     assert_eq!((recorder.out.as_str(), recorder.err.as_str()), ("", ""));
 }
+
+/// The error of a site whose lock `run` held for the whole wait.
+pub(in crate::commands::wp) fn locked_by(run: HoldingRun) -> SiteError {
+    let mut error = SiteError::new(Code::SiteLocked, "busy");
+    error.holding_run = Some(run);
+    error
+}
+
+#[test]
+fn a_lock_waited_for_in_vain_tells_what_to_check_before_it_is_removed() {
+    let advice = |by: Option<&str>, pid| {
+        let error = locked_by(HoldingRun::new(by.map(str::to_string), pid));
+        let mut lines = failed_site_advice("shop", &error, Some(Path::new("/l/r.log")));
+        assert_eq!(lines.remove(0), "diagnose: see the run log /l/r.log");
+        assert_eq!(failed_site_advice("shop", &error, None), lines, "no log");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines.remove(0)
+    };
+    assert_eq!(
+        advice(Some("qa@laptop"), Some(42)),
+        "unlock: only if that run was interrupted: check that its apvm (pid 42 of 'qa@laptop') \
+         has ended and that no WP-CLI command of it still runs on the server, then run: apvm \
+         site unlock shop; otherwise wait (the next run removes a lock not refreshed for 30 \
+         minutes)"
+    );
+    // A holder that says less, or nothing.
+    for (by, pid, named) in [
+        (Some("qa@laptop"), None, "its apvm (of 'qa@laptop') has"),
+        (None, Some(42), "its apvm (pid 42) has"),
+        (None, None, "its apvm has"),
+    ] {
+        let line = advice(by, pid);
+        assert!(line.contains(named), "{line}");
+    }
+    // Any other failure of the lock: nothing to unlock.
+    let lost = SiteError::new(Code::SiteLocked, "no longer this run's");
+    assert!(failed_site_advice("shop", &lost, None).is_empty());
+}

@@ -189,6 +189,9 @@ async fn a_lock_busy_for_the_whole_wait_is_site_locked() {
         "the site lock '/tmp/apvm-lock-3b45ea6d50e5c651' is held by 'other@host' (uid 33, pid \
          7, 'delete') since '2026-11-30T10:00:00Z'; gave up after 10 s"
     );
+    let held_by = |error: &Error| crate::ops::report::SiteError::from(error).holding_run;
+    let other = HoldingRun::new(Some("other@host".into()), Some(7));
+    assert_eq!(held_by(&error), Some(other));
     // No wait: one try. A lock that changed hands while read has no holder.
     let fake = FakeTransport::new([answer(LOCK_BUSY, "")]);
     let (lock, seen) = acquire(&fake, Duration::ZERO).await;
@@ -199,6 +202,18 @@ async fn a_lock_busy_for_the_whole_wait_is_site_locked() {
         "{error:?}"
     );
     assert!(error.to_string().contains(" is held; gave up after 0 s"));
+    assert_eq!(held_by(&error), None, "a run took it just now");
+    // Another account's lock, or no directory: `remove_shown` refuses both.
+    for foreign in ["lock 44\n", "lock 33\nother\n"] {
+        let fake = FakeTransport::new([answer(LOCK_BUSY, foreign)]);
+        let error = acquire(&fake, Duration::ZERO).await.0.unwrap_err();
+        assert_eq!(error.code(), crate::Code::SiteLocked);
+        assert_eq!(held_by(&error), None, "{foreign}");
+    }
+    // A damaged one names nobody.
+    let fake = FakeTransport::new([answer(LOCK_BUSY, "lock 33\n")]);
+    let error = acquire(&fake, Duration::ZERO).await.0.unwrap_err();
+    assert_eq!(held_by(&error), Some(HoldingRun::new(None, None)));
 }
 
 #[tokio::test]

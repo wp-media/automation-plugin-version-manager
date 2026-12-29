@@ -508,6 +508,34 @@ Removed the lock of site 'shop'.
 - An unknown site fails before connecting (exit 1); probe and SSH
   failures exit 1 with their code.
 
+**When to use it:** a change or `wp run` that waited in vain ends with
+`site_locked`, whose message has the holder and since when, and under
+`diagnose:` prints (`--json`: a `hint`):
+
+```
+unlock: only if that run was interrupted: check that its apvm (pid 42 of 'qa@laptop') has ended and that no WP-CLI command of it still runs on the server, then run: apvm site unlock shop; otherwise wait (the next run removes a lock not refreshed for 30 minutes)
+```
+
+apvm cannot tell an interrupted run from a working one, and without its lock
+two runs change the site at once: do not unlock unchecked. No such line when
+the lock changed hands just now or is not the site identity's.
+
+### After Ctrl-C
+
+apvm cleans nothing up when Ctrl-C (or a kill) ends it during an upload or a
+change, and the server may still finish the command it was sent. These stay:
+
+- **the site's lock:** check as above, then `apvm site unlock <ID>` and
+  `apvm wp list -s <ID>`, and run the command again; or wait 30 minutes;
+- **an install's staging folder** on the server, `<remote_tmp_dir>/apvm.*`:
+  an install on that site a day or more later removes it;
+- **`apvm-ssh-*` folders** in this machine's temporary directory (ssh's
+  options, no secret), after any command that was connected: apvm never
+  removes them; delete them once no apvm runs.
+
+During a build no site is locked or staged; what a build leaves is
+[here](#apvm-wp-install--install-plugin-zips-and-apvm-builds).
+
 ### JSON of `site`
 
 The documents of the reads ([the others](json.md#server-site-and-group)); records
@@ -1071,7 +1099,8 @@ RUN:     [--dry-run] [-y|--yes] [-j|--jobs <N>] [--lock-wait <SECS>]
 → a plan, shown first (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`
 lines, failed sites with `diagnose:`); then, per site, the **site lock**
 (waits up to `--lock-wait` seconds, default 60, `0` = one try, at most
-86400; still busy → items `blocked` `site_locked`), each step in its own
+86400; still busy → items `blocked` `site_locked`, and an
+[`unlock:` line](#site-unlock)), each step in its own
 WP-CLI process as the site's identity and WordPress user (`--user=<ID>`),
 each verified by re-reading `wp plugin list`. Each run writes
 `~/.apvm/logs/sites/<UTC time>-activate|deactivate.log`.
@@ -1434,7 +1463,8 @@ PLUGINS group): the zips', then the build's.
   command (no site is locked or staged during the build); a temp dir it
   leaves behind is removed by a later build once a day old (only this
   user's `0700` `apvm-deploy-*` directories no run still holds locked,
-  links never followed). If
+  links never followed). Later, during an upload or a step, the site's lock and
+  the staging folder stay: [how to go on](#after-ctrl-c). If
   binding the built packages adds a
   confirmation reason (`network_restore`, `network_switch`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
@@ -1465,7 +1495,7 @@ PLUGINS group): the zips', then the build's.
   terminal: `PR #N is from a fork; re-run with --trust-fork to build it`;
   both `not_approved`, exit 1, nothing changed, the run log ending
   `failed: not_approved: …`. A yes adds `build approved: commit <sha7>`
-  to the run log (the `build:` line has ` approval any` with
+  to the run log before any of that code runs (the `build:` line has ` approval any` with
   `--trust-fork`).
   **Local clones (`--repo <DIR> [--uncommitted]`, need `<PLUGIN>`):**
   `apvm build --repo`'s meaning ([refs](git-refs.md#local-repository-refs---repo)):
@@ -1772,7 +1802,7 @@ each argument is a quoted word of a script fed on stdin, so quotes,
 backslashes, newlines, `$()`, `;` arrive as typed; no shell reads them.
 Per site: probe (all targets first; sites of one install share its lock,
 `warn: … are one WordPress install`), the **site lock** (`--lock-wait`,
-default 60; busy → `site_locked`), then the command as the site's
+default 60; busy → `site_locked` and an [`unlock:` line](#site-unlock)), then the command as the site's
 identity with apvm's `--path`, the site's `--url` and its WordPress user
 (`--user=<ID>`, unless the arguments carry `--user=…` or the site has
 `wp_user: false`; none found → it runs without one, `warn: … no WordPress
@@ -1887,7 +1917,11 @@ verbatim, so a secret in them lands there too), warnings and results.
 Each pass over the sites (one per phase: a change probes and plans, then
 applies; `wp run` probes, then runs) opens with `pass: N site(s): <ids>`
 and closes with `pass: N done, N failed` (that pass's sites, not the
-run's result). Every report
+run's result). An install writes `build started` where its build starts, then
+an approval given at the prompt. A log that just stops, without the last pass's
+`pass: N done, N failed` or a `failed:` line, is of a run that was interrupted
+or still works: after `build started` in the build; right after the first
+closing `pass:` line, at the plan's question. Every report
 names its log (`Log: <path>`, `"log"` in `--json`); a run that fails
 before its report ends the log with `failed: <code>: <message>` and
 prints `Log: <path>` on stderr. A log that cannot be written is a `warn`

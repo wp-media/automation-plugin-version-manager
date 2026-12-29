@@ -1206,10 +1206,7 @@ fn ran(exit_code: i32, lines: &[&str]) -> Sent {
 fn lost() -> Sent {
     Sent::Lost {
         command: "wp plugin activate".into(),
-        error: SiteError {
-            code: Code::SshConnectionLost,
-            message: "lost".into(),
-        },
+        error: SiteError::new(Code::SshConnectionLost, "lost"),
     }
 }
 
@@ -1224,10 +1221,7 @@ fn seen(status: PluginStatus) -> Observed {
 
 /// A failed re-read.
 fn unreadable() -> std::result::Result<Observed, SiteError> {
-    Err(SiteError {
-        code: Code::SshUnreachable,
-        message: "down".into(),
-    })
+    Err(SiteError::new(Code::SshUnreachable, "down"))
 }
 
 /// `(outcome, code, warnings)` of a verdict.
@@ -1568,10 +1562,7 @@ fn only_a_lost_command_is_left_in_flight() {
         ending.message
     );
     // A boot check that did not complete may still be running too.
-    let error = SiteError {
-        code: Code::Timeout,
-        message: "timed out".into(),
-    };
+    let error = SiteError::new(Code::Timeout, "timed out");
     assert_eq!(
         in_flight_command(&boot_verdict(1, Err(error))),
         Some("'wp option get siteurl'".into())
@@ -1684,10 +1675,7 @@ fn the_boot_check_fails_on_anything_but_a_boot() {
         "{}",
         ending.message
     );
-    let error = SiteError {
-        code: Code::SshConnectionLost,
-        message: "lost".into(),
-    };
+    let error = SiteError::new(Code::SshConnectionLost, "lost");
     assert_eq!(
         summary(boot_verdict(1, Err(error))),
         (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)

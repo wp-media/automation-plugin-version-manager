@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apvm_sites::ops::list::{ListFilter, SiteListing, is_marker_failure, list};
+use apvm_sites::ops::lock::HoldingRun;
 use apvm_sites::ops::model::SiteVariant;
+use apvm_sites::ops::report::SiteError;
 use apvm_sites::ops::runner::SiteRun;
 use apvm_sites::remote::{HostKeyPolicy, Transport};
 use apvm_sites::wp::PluginStatus;
@@ -448,12 +450,7 @@ pub(super) fn diagnosis(id: &str, error: &Error, log: Option<&Path>) -> Option<S
 /// * `site_test` - Whether `apvm site test` could reproduce it when the
 ///   code says so (not for the marker checks' `probe_failed`)
 /// * `log` - The run log, if one was written
-pub(super) fn code_diagnosis(
-    id: &str,
-    code: Code,
-    site_test: bool,
-    log: Option<&Path>,
-) -> Option<String> {
+fn code_diagnosis(id: &str, code: Code, site_test: bool, log: Option<&Path>) -> Option<String> {
     if site_test && site_test_diagnoses(code) {
         return Some(format!("apvm site test {id}"));
     }
@@ -467,6 +464,50 @@ pub(super) fn code_diagnosis(
 /// * `diagnosis` - Where to look next
 pub(super) fn diagnose_line(diagnosis: &str) -> String {
     format!("diagnose: {diagnosis}")
+}
+
+/// What to do next about a site a change or `wp run` could not work on, one
+/// line each: its [`diagnose_line`], then its [`unlock_line`].
+///
+/// # Arguments
+///
+/// * `id` - The site id
+/// * `error` - Its failure
+/// * `log` - The run log, if one was written
+pub(super) fn failed_site_advice(id: &str, error: &SiteError, log: Option<&Path>) -> Vec<String> {
+    let diagnosis = code_diagnosis(id, error.code, true, log);
+    let diagnose = diagnosis.as_deref().map(diagnose_line);
+    let holding = error.holding_run.as_ref();
+    let unlock = holding.map(|run| unlock_line(id, run));
+    diagnose.into_iter().chain(unlock).collect()
+}
+
+/// How to go on after waiting in vain for the lock `run` holds. apvm cannot
+/// tell a run that still works from one that was interrupted, and breaking a
+/// working run's lock lets two change the site at once: so what to check
+/// comes before the command, and waiting is the other way.
+///
+/// # Arguments
+///
+/// * `id` - The site id
+/// * `run` - The run that holds its lock
+fn unlock_line(id: &str, run: &HoldingRun) -> String {
+    let named: Vec<String> = [
+        run.pid.map(|pid| format!("pid {pid}")),
+        run.by.as_ref().map(|by| format!("of '{by}'")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let named = match named.is_empty() {
+        true => String::new(),
+        false => format!(" ({})", named.join(" ")),
+    };
+    format!(
+        "unlock: only if that run was interrupted: check that its apvm{named} has ended and that \
+         no WP-CLI command of it still runs on the server, then run: apvm site unlock {id}; \
+         otherwise wait (the next run removes a lock not refreshed for 30 minutes)"
+    )
 }
 
 /// Keep the failed sites' [`diagnose_line`]s as [`HINT`]s for a `--json`
@@ -762,4 +803,4 @@ fn failed_sites(results: &[SiteResult<'_>]) -> Result<(), Failure> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::commands::wp) mod tests;

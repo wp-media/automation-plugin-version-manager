@@ -279,6 +279,50 @@ impl LockFailure {
             _ => crate::Code::SiteLocked,
         }
     }
+
+    /// The run whose lock was waited for in vain, when that lock is one a
+    /// manual removal ([`remove_shown`]) could be about.
+    ///
+    /// # Returns
+    ///
+    /// `None` for any other failure, for an entry that is not the site
+    /// identity's lock ([`LockHolder::mine`]: never removed), and for a lock
+    /// that changed hands while it was read: a run took it just now.
+    pub fn holding_run(&self) -> Option<HoldingRun> {
+        let Self::Busy {
+            holder: Some(holder),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let run = || HoldingRun::new(holder.by.clone(), holder.pid);
+        holder.mine.then(run)
+    }
+}
+
+/// The run that kept a site's lock for the whole wait
+/// ([`LockFailure::holding_run`]). Nothing tells apvm whether it still works
+/// or was interrupted and left its lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HoldingRun {
+    /// Its `user@host`, escaped for display ([`LockHolder::by`]).
+    pub by: Option<String>,
+    /// Its process id there.
+    pub pid: Option<u32>,
+}
+
+impl HoldingRun {
+    /// The run of process `pid` of `by`.
+    ///
+    /// # Arguments
+    ///
+    /// * `by` - Its `user@host`, escaped, if known
+    /// * `pid` - Its process id, if known
+    pub fn new(by: Option<String>, pid: Option<u32>) -> Self {
+        Self { by, pid }
+    }
 }
 
 /// `held` (unknown holder) or the holder's description.

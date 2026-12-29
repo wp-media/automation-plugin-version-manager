@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::Duration;
 
-use apvm_sites::ops::lock::LockWarning;
+use apvm_sites::ops::lock::{HoldingRun, LockWarning};
 use apvm_sites::ops::model::PlanWarning;
 use apvm_sites::ops::run::{NOT_RUN, RunOutput, RunReport, RunWarning, SiteRunReport};
 use apvm_sites::wp::WpClassification;
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::commands::inventory::Recorder;
+use crate::commands::wp::list::tests::locked_by;
 
 /// A site that ran and exited `exit` with these streams.
 pub(crate) fn ran(site: &str, exit: i32, stdout: &[u8], stderr: &[u8]) -> SiteRunReport {
@@ -303,6 +304,14 @@ fn site_failure_names_the_site_code_and_where_to_look() {
         site_failure("shop", &locked, None),
         "shop: site_locked: busy"
     );
+    // Another run held the lock for the whole wait.
+    let error = locked_by(HoldingRun::new(None, Some(42)));
+    let text = site_failure("shop", &error, None);
+    let mut report = report(vec![not_run("shop", Code::SiteLocked)]);
+    report.sites[0].result = Err(error);
+    let hints: Vec<String> = advice(&report, None).collect();
+    assert!(hints[0].starts_with("unlock: only if "), "{hints:?}");
+    assert_eq!(text, format!("shop: site_locked: busy\n  {}", hints[0]));
 }
 
 /// A selection warning: `sites` name the same install.

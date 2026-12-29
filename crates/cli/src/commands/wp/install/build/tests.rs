@@ -311,7 +311,7 @@ struct FakePackager {
 impl Packager for FakePackager {
     type Built = (Build, Holder);
 
-    async fn make(&self) -> Result<Self::Built, Failure> {
+    async fn make(&self, _note: Note<'_>) -> Result<Self::Built, Failure> {
         self.calls.borrow_mut().push("build");
         self.told.keep(&resolved(), "");
         self.told.keep(&BuildEvent::Warning("careful".into()), "");
@@ -383,7 +383,11 @@ impl Engine for FakeSites {
         Ok(self.plan.clone())
     }
 
-    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        plan: BatchPlan<Unbound>,
+        _note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         self.calls.borrow_mut().push("bind");
         Ok(plan.bind(Vec::new())?)
     }
@@ -1260,21 +1264,23 @@ struct ApprovingPackager {
     packages: Vec<PluginPackage>,
     /// The fakes' calls (`build` per attempt, `ask` per question).
     calls: Calls,
-    /// Run log lines, as [`ApvmPackager`] keeps them.
-    notes: RefCell<Vec<String>>,
+    /// Where the run log is.
+    logs: PathBuf,
+    /// What it held when the last attempt started.
+    logged: Rc<RefCell<String>>,
 }
 
 impl Packager for ApprovingPackager {
     type Built = Vec<PluginPackage>;
 
-    async fn make(&self) -> Result<Self::Built, Failure> {
+    async fn make(&self, note: Note<'_>) -> Result<Self::Built, Failure> {
         let mut ask = |_: &str| {
             self.calls.borrow_mut().push("ask");
             Ok(self.answer)
         };
-        let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
-        build_approved(terms(self.trust), &mut ask, &note, |approval, _| {
+        build_approved(terms(self.trust), &mut ask, note, |approval, _| {
             self.calls.borrow_mut().push("build");
+            self.logged.replace(log_in(&self.logs).unwrap_or_default());
             let packages = self.packages.clone();
             async move {
                 match approval {
@@ -1289,15 +1295,24 @@ impl Packager for ApprovingPackager {
     fn bind(built: &Self::Built, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
         Ok(plan.bind(built.clone())?)
     }
-
-    fn take_log_notes(&self) -> Vec<String> {
-        self.notes.take()
-    }
 }
 
 /// Install imagify's fork PR build on a fresh `shop` with `run`
 /// (`--trust-fork` = `trust`, the build's question answered `answer`).
 fn run_fork_install(trust: bool, answer: Option<bool>, run: RunArgs) -> Ran {
+    run_fork_install_logged(trust, answer, run).0
+}
+
+/// The one run log in `dir`, if there is one.
+fn log_in(dir: &Path) -> Option<String> {
+    let path = std::fs::read_dir(dir).ok()?.next()?.ok()?.path();
+    std::fs::read_to_string(path).ok()
+}
+
+/// [`run_fork_install`], and what the run log held when the build's last
+/// attempt started: all that a run interrupted from then on leaves.
+fn run_fork_install_logged(trust: bool, answer: Option<bool>, run: RunArgs) -> (Ran, String) {
+    let logged = Rc::default();
     let fixture = Fixture::new();
     let dir = TempDir::new().expect("dir");
     let calls = Calls::default();
@@ -1313,7 +1328,8 @@ fn run_fork_install(trust: bool, answer: Option<bool>, run: RunArgs) -> Ran {
         answer,
         packages: vec![imagify_zip(dir.path(), "2.2.7")],
         calls: Rc::clone(&calls),
-        notes: RefCell::new(Vec::new()),
+        logs: fixture.logs.clone(),
+        logged: Rc::clone(&logged),
     };
     let job = Job {
         request,
@@ -1340,24 +1356,19 @@ fn run_fork_install(trust: bool, answer: Option<bool>, run: RunArgs) -> Ran {
         ))
     });
     let calls = calls.borrow().clone();
-    let log = std::fs::read_dir(&fixture.logs)
-        .ok()
-        .and_then(|mut entries| {
-            let path = entries.next()?.ok()?.path();
-            std::fs::read_to_string(path).ok()
-        });
-    Ran {
+    let ran = Ran {
         result,
         console,
         calls,
         dropped: dropped.get(),
-        log,
-    }
+        log: log_in(&fixture.logs),
+    };
+    (ran, logged.take())
 }
 
 #[test]
 fn a_fork_pr_approved_at_the_prompt_is_installed_and_the_approval_logged() {
-    let ran = run_fork_install(false, Some(true), run_args(false, false, false));
+    let (ran, logged) = run_fork_install_logged(false, Some(true), run_args(false, false, false));
     assert!(ran.result.is_ok(), "{:?}", ran.result);
     // Asked once, between two attempts, all before the apply.
     assert_eq!(ran.calls, ["plan", "build", "ask", "build", "apply (kept)"]);
@@ -1367,6 +1378,12 @@ fn a_fork_pr_approved_at_the_prompt_is_installed_and_the_approval_logged() {
         .find("build approved: commit c45bc8f")
         .expect("approval line");
     assert!(request < approved, "{log}");
+    // On disk before the approved code runs, and only once.
+    assert!(
+        logged.ends_with("build approved: commit c45bc8f\n"),
+        "{logged}"
+    );
+    assert_eq!(log.matches("build approved").count(), 1, "{log}");
     assert!(!log.contains("failed:"), "{log}");
 }
 
@@ -1511,9 +1528,9 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
     let asking = ApvmPackager::new(context(), &source, &OriginArgs::default(), true);
     assert_eq!(asking.request.fork_approval, ForkApproval::Deny);
     // Nothing is built (nor asked) when the instance can't be made.
-    let failure = block_on(asking.make()).expect_err("no instance");
+    let note = |line: &str| panic!("noted: {line}");
+    let failure = block_on(asking.make(&note)).expect_err("no instance");
     assert_eq!(failure.code(), "invalid_input");
-    assert!(asking.take_log_notes().is_empty());
 }
 
 mod document;
