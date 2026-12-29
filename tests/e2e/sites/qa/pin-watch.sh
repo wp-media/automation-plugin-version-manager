@@ -3,8 +3,9 @@
 # pin-watch.sh — runs `apvm-qa.sh check-pins` and keeps one GitHub issue in step with it
 # (CI: .github/workflows/qa-pins.yml). A mismatch opens the issue, or updates its body
 # (with a comment when the mismatches changed); a clean run comments on it and closes it;
-# download failures and errors touch no issue. The exact title is the key: one open issue
-# with it at most. Never re-pins: a human verifies first.
+# download failures and errors touch no issue. The exact title is the key, among the
+# issues that GitHub Actions opened: one such open issue at most. Never re-pins: a human
+# verifies first.
 #
 # Usage: pin-watch.sh [LOCK DOCKERFILE]   (passed to check-pins)
 # Needs: gh, authenticated by GH_TOKEN; GH_REPO names the repository.

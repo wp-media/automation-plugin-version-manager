@@ -14,7 +14,8 @@
 #   tell-newer    `newer`, and keep an issue in step with it.
 #   tell-failed JOB…  Keep an issue in step with the jobs that failed; none: close it.
 #
-# The `tell` commands need gh, GH_TOKEN and GH_REPO. Nothing is ever pinned anew here: a
+# The `tell` commands need gh, GH_TOKEN and GH_REPO, and a throwaway machine as `measure`
+# does: a person's gh would write in that person's name. Nothing is ever pinned anew here: a
 # person looks first (docs/plans/container-builds.md, P8.1).
 #
 # Environment: RUNNER_TEMP, APVM_E2E_CONTAINER (docker).
@@ -232,8 +233,11 @@ tell_failed() {
 case "${1:-}" in
 measure) measure ;;
 newer) newer ;;
-tell-newer) tell_newer ;;
-tell-failed) tell_failed "${@:2}" ;;
+tell-newer | tell-failed)
+	only_throwaway
+	may_use_gh
+	if [ "$1" = tell-newer ]; then tell_newer; else tell_failed "${@:2}"; fi
+	;;
 *)
 	usage
 	exit 2

@@ -317,7 +317,8 @@ pin_watch_case() {
 	write_fixtures "${3:-}"
 	printf '%s' "$2" >"$WORK/body"
 	: >"$WORK/gh.log"
-	STUB_ISSUE=$1 run_cmd bash "$PIN_WATCH" "$WORK/lock" "$WORK/Dockerfile"
+	STUB_ISSUE=$1 GH_TOKEN=${FAKE_TOKEN-fake} GH_REPO=nobody/nothing \
+		run_cmd bash "$PIN_WATCH" "$WORK/lock" "$WORK/Dockerfile"
 	R_GH=$(cat "$WORK/gh.log")
 }
 
@@ -326,7 +327,7 @@ pin_watch_tests() {
 	_bad=sha256:$(zeros 64 3)
 	pin_watch_case '' ''
 	eq 'pin-watch clean, no issue: exit' "$R_RC" 0
-	eq 'pin-watch clean, no issue: only the direct lookup' "$R_GH" 'issue list --state open --limit 500 --json number,title --jq map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty'
+	eq 'pin-watch clean, no issue: only the direct lookup' "$R_GH" 'issue list --state open --limit 500 --json number,title,author --jq map(select(.title == env.ISSUE_TITLE and .author.login == "app/github-actions")) | .[0].number // empty'
 	pin_watch_case 7 ''
 	eq 'pin-watch clean, open issue: exit' "$R_RC" 0
 	truth 'pin-watch clean, open issue: closed with a comment' has "$R_GH" 'issue close 7 --comment Every pin matches upstream again'
@@ -354,6 +355,9 @@ pin_watch_tests() {
 	pin_watch_case 9 "$R_OUT" "$_bad"
 	truth 'pin-watch same mismatch, transient failure gone: body refreshed' has "$R_GH" 'issue edit 9 --body '
 	falsity 'pin-watch same mismatch, transient failure gone: no comment' has "$R_GH" 'issue comment'
+	# Without a token of its own gh would write in the name of whoever runs this.
+	FAKE_TOKEN='' pin_watch_case '' '' "$_bad"
+	eq 'pin-watch without GH_TOKEN: exit 1, gh is not asked' "$R_RC:$R_GH" 1:
 	# A gh failure stops the sync: never a second issue after a failed lookup.
 	GH_FAIL='issue list'
 	pin_watch_case '' '' "$_bad"
