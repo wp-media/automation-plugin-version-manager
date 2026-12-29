@@ -968,6 +968,116 @@ async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
     nothing_is_left(&engine, "leftovers").await;
 }
 
+/// Starts a relay to a socket of this machine, as socat is one: when one side
+/// ends its half of a connection it passes that on, and some time later ends
+/// both. Lives as long as this program.
+///
+/// # Arguments
+///
+/// * `socket` - The path of the socket
+/// * `linger` - That time
+///
+/// # Returns
+///
+/// Its port at 127.0.0.1.
+fn relay(socket: &str, linger: Duration) -> u16 {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("its address").port();
+    let socket = socket.to_string();
+    // A side that is gone already is no matter
+    let serve = move |client: TcpStream| {
+        let engine = UnixStream::connect(&socket).expect("the engine");
+        let (mut from, mut to) = (
+            client.try_clone().expect("it"),
+            engine.try_clone().expect("it"),
+        );
+        let mut answers = (
+            engine.try_clone().expect("it"),
+            client.try_clone().expect("it"),
+        );
+        let close = move || {
+            std::thread::sleep(linger);
+            let _ = (
+                client.shutdown(Shutdown::Both),
+                engine.shutdown(Shutdown::Both),
+            );
+        };
+        let close = std::sync::Arc::new(close);
+        let close_too = close.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+            close();
+        });
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut answers.0, &mut answers.1);
+            let _ = answers.1.shutdown(Shutdown::Write);
+            close_too();
+        });
+    };
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            serve(client.expect("a connection"));
+        }
+    });
+    port
+}
+
+/// Docker's program ends with 0 when a relay closes the connection while the
+/// command still runs. The sources are in by then, unlike with a relay that
+/// closes at once (`tests/e2e/container/builds.sh relayed`).
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn a_step_that_a_relay_cuts_off_does_not_count_as_done() {
+    const NAME: &str = "a_step_that_a_relay_cuts_off_does_not_count_as_done";
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    if engine.kind() != Kind::Docker {
+        return;
+    }
+    if std::env::var_os(CHILD).is_some() {
+        let mut container = start(&engine).await;
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("file"), "here").expect("a file");
+        let sources = container.put(tar_of(folder.path())).await;
+        sources.expect("the sources go in before the relay closes");
+        let (ended, said, _) = step(&container, "/work", "echo quick").await;
+        assert_eq!((ended, said.as_str()), (Ended::Done, "quick"));
+        let (ended, said, _) = step(&container, "/work", "echo began; sleep 20; exit 7").await;
+        assert_eq!((ended, said.as_str()), (Ended::CutOff, "began"));
+        let error = container.failure("npm ci", ended).await.expect("a reason");
+        println!("{error}");
+        assert!(error.to_string().starts_with("'npm ci' was cut off: "));
+        return container.finish().await;
+    }
+    // The program's own address: that of its context, if no variable names one
+    let context = [
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ];
+    let address = match std::env::var("DOCKER_HOST") {
+        Ok(address) => address,
+        Err(_) => ask(&engine, &context).await.expect("its address"),
+    };
+    let socket = address.trim().strip_prefix("unix://").expect("a socket");
+    image(&engine).await;
+    let port = relay(socket, Duration::from_secs(4));
+    let mut copy = this_test(NAME);
+    copy.env(CHILD, "1");
+    copy.env("DOCKER_HOST", format!("tcp://127.0.0.1:{port}"));
+    let done = copy.output().expect("a copy of this test");
+    let said = [done.stdout, done.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    println!("{said}");
+    assert!(done.status.success() && said.contains("1 passed"));
+    nothing_is_left(&engine, "cut off").await;
+}
+
 /// Not `tokio::test`: it ends the runtime itself, as the CLI does.
 #[test]
 #[ignore = "needs a real engine"]
