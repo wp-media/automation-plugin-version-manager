@@ -5,7 +5,7 @@
 //!
 //! A container is recommended once per build at most, for the first of these
 //! reasons: code of others ([`safer`]), another PHP than the plugin's lowest
-//! one, a plugin with a way of its own on Windows ([`recommendation`]). A build that is refused gets it with the
+//! one, Windows ([`recommendation`]). A build that is refused gets it with the
 //! refusal ([`on_refusal`]). Whether it may be recommended at all, and which
 //! engine there is, the [`Advisor`] knows.
 
@@ -138,22 +138,24 @@ fn notes(plugin: &str, system: &SystemBuild, is_advised: bool) -> Vec<Note> {
 ///
 /// # Returns
 ///
-/// `None` without a reason, or when it may not be recommended.
+/// `None` without a reason, or when it may not be recommended: the core names
+/// no engine then.
 fn recommendation(plugin: &str, system: &SystemBuild) -> Option<String> {
     let presence = system.presence?;
     let add = add_container(presence);
-    if system.untrusted {
-        Some(safer(presence, |project| project.name == plugin))
+    Some(if system.untrusted {
+        safer(presence, |project| project.name == plugin)
     } else if let Some(php) = system.php.and_then(|php| php.container) {
-        Some(format!("To build with PHP {php}, {add}."))
+        format!("To build with PHP {php}, {add}.")
     } else if system.windows_way {
-        Some(format!(
-            "On Windows apvm packages {plugin} in a way of its own. For the build that macOS and \
-             Linux make, {add}."
-        ))
+        format!(
+            "On Windows apvm packages {plugin} in another way than on macOS and Linux, so building \
+             in a container is recommended: {add}."
+        )
     } else {
-        None
-    }
+        // An engine without any other reason: this is Windows
+        format!("On Windows, building in a container is recommended: {add}.")
+    })
 }
 
 /// The advice for code of others. Who follows it for a plugin with private
@@ -422,24 +424,25 @@ mod tests {
                         // The engine that is ready is not named to code of others
                         let bare = add.replace(" (docker is ready)", "");
                         let expected = if untrusted {
-                            Some(format!(
+                            format!(
                                 "Safer: {bare} The scripts then run in a container and cannot \
                                  read your files, keys or token. They still reach the internet \
                                  and your network, and the zip still holds this code."
-                            ))
+                            )
                         } else if let Some(php) = in_container {
-                            Some(format!("To build with PHP {php}, {add}"))
+                            format!("To build with PHP {php}, {add}")
                         } else if windows_way {
-                            Some(format!(
-                                "On Windows apvm packages wp-rocket in a way of its own. For the \
-                                 build that macOS and Linux make, {add}"
-                            ))
+                            format!(
+                                "On Windows apvm packages wp-rocket in another way than on macOS \
+                                 and Linux, so building in a container is recommended: {add}"
+                            )
                         } else {
-                            None
+                            // The core names an engine without a reason only there
+                            format!("On Windows, building in a container is recommended: {add}")
                         };
                         let case = format!("{case} {presence:?}");
                         let told = messages(&system, false, CONTAINER_ADVICE);
-                        assert_eq!(told, Vec::from_iter(expected), "{case}");
+                        assert_eq!(told, [expected], "{case}");
                         // Not again after the question that had it
                         let told = messages(&system, true, CONTAINER_ADVICE);
                         assert!(told.is_empty(), "{case}");
@@ -475,6 +478,25 @@ mod tests {
         system.windows_way = true;
         let told = recommendation("backwpup", &system).expect("advice");
         assert!(!told.contains("libraries"), "{told}");
+    }
+
+    /// Not only for the one with a way of its own there, which has another text.
+    #[test]
+    fn on_windows_a_container_is_recommended_for_every_plugin() {
+        let mut system = SystemBuild::default();
+        system.presence = Some(Presence::Usable(Kind::Docker));
+        let expected = "On Windows, building in a container is recommended: add --container \
+                        (docker is ready).";
+        for plugin in ["backwpup", "nobody-knows-it"] {
+            let note = Note {
+                kind: "container_advice",
+                message: expected.into(),
+            };
+            assert_eq!(notes(plugin, &system, false), [note]);
+        }
+        // Declined, or not possible
+        system.presence = None;
+        assert_eq!(notes("backwpup", &system, false), []);
     }
 
     #[test]

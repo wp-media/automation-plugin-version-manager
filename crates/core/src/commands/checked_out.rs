@@ -190,8 +190,9 @@ pub(crate) async fn build_checked_out(
 /// Report a [`BuildEvent::SystemBuild`] when there is something to know about
 /// a build on this system: another PHP than the plugin's lowest one
 /// ([`other_php`]), code of others, or that a container can be recommended.
-/// An engine is only asked if one of these is a reason to recommend it. Nothing
-/// here fails the build.
+/// An engine is only asked if one of these is a reason to recommend it, or on
+/// Windows, where a container is recommended for every plugin. Nothing here
+/// fails the build.
 ///
 /// # Arguments
 ///
@@ -207,8 +208,9 @@ async fn tell_system(
 ) {
     let php = other_php(spec, runner).await;
     let untrusted = spec.strip_credentials;
-    let windows_way = advisor.is_on_windows() && spec.builder.has_windows_way();
-    let is_reason = untrusted || windows_way || php.is_some_and(|php| php.container.is_some());
+    let on_windows = advisor.is_on_windows();
+    let windows_way = on_windows && spec.builder.has_windows_way();
+    let is_reason = untrusted || on_windows || php.is_some_and(|php| php.container.is_some());
     let presence = match is_reason {
         true => advisor.presence().await,
         false => None,
@@ -792,7 +794,7 @@ mod tests {
                 told.into_inner().unwrap()
             };
             let usable = Presence::Usable(Kind::Podman);
-            // Windows is a reason only for a plugin with a way of its own there
+            // Windows is a reason for every plugin, with a way of its own there or not
             for (on_windows, has_way) in
                 [(false, false), (false, true), (true, false), (true, true)]
             {
@@ -801,7 +803,7 @@ mod tests {
                     // The lowest PHP, one that a container has too, another
                     for (used, minor) in [("7.2.1", 2), ("7.4.1", 4), ("7.3.1", 3)] {
                         let php = PhpDiffers::between(php(7, minor), php(7, 2), None);
-                        let is_reason = untrusted || windows_way || minor == 3;
+                        let is_reason = untrusted || on_windows || minor == 3;
                         for presence in [Some(usable), None] {
                             let advisor =
                                 presence.map_or_else(Advisor::warn_only, Advisor::knowing);
