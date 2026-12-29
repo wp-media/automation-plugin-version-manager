@@ -128,7 +128,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
 | `container_unavailable` | `build` and `wp install` with `--container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
-| `container_failed` | `build`, `wp install` in a container: its image or container failed, no space, no usable zip, its PHP is too new for this apvm, Podman's settings give every container something of this machine and the code is untrusted, or the plugin (this version of it) has no container build. A build command that fails is `build_failed` |
+| `container_failed` | `build`, `wp install` in a container: its image or container failed, the connection to the engine was cut off, no space, no usable zip, its PHP is too new for this apvm, Podman's settings give every container something of this machine and the code is untrusted, or the plugin (this version of it) has no container build. A build command that fails is `build_failed` |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).

@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "container_failed",
+    "message": "the container could not be started: Error: /dev/shm: duplicate mount destination\nA line of 'mounts' in containers.conf puts something in a place where apvm has a folder of the container's own: take it out, and try again",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ 1784bab"
+    },
+    {
+      "kind": "container_image",
+      "message": "Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by podman (apvm container clean removes it)"
+    },
+    {
+      "kind": "hint",
+      "message": "Or use --no-container: it builds on this machine, with your permissions"
+    }
+  ]
+}

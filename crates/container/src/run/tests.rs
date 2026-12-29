@@ -1,7 +1,7 @@
 //! The container of a build, with a fake engine.
 
 use std::io::{Read, Seek, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use apvm_process::test_support::{
@@ -24,11 +24,12 @@ struct Setup {
 
 impl Setup {
     /// An engine whose containers hold, and whose `exec` does what `script`
-    /// says.
+    /// says: all of it, with the exit status and the last word that this then
+    /// has ([`ran`]).
     fn new(kind: Kind, script: &str) -> Self {
         let folder = tempfile::tempdir().expect("a temporary directory");
         let fake = FakeEngine::install(folder.path(), kind.name());
-        let mounts = report("");
+        let (mounts, script) = (report(""), ran(script));
         let script = format!("case $* in *mountinfo*)\n{mounts}\n;; *) {script}\n;; esac");
         fake.answer("exec", &script);
         let program = folder.path().join(kind.name());
@@ -85,7 +86,33 @@ impl Setup {
 /// * `more` - More lines of the answer
 fn report(more: &str) -> String {
     let plain = include_str!("fixtures/podman-5.4-rootless.txt");
-    format!("cat <<'E'\n{plain}{more}\nE")
+    ran(&format!("cat <<'E'\n{plain}{more}\nE"))
+}
+
+/// An `exec` whose command runs to its end: with what the shell around it adds
+/// (`run/ended.rs`) after an exit status 0.
+///
+/// # Arguments
+///
+/// * `script` - What the command does
+fn ran(script: &str) -> String {
+    format!(
+        "code=0\n(\n:\n{script}\n) || code=$?\n[ $code = 0 ] || exit $code\n\
+         case $* in *'apvm: done'*) printf 'apvm: done' ;; esac\nexit 113"
+    )
+}
+
+/// The start of every `exec`'s command, with what its shell does after a
+/// command that ended well.
+fn shell(then: &str) -> String {
+    let end = "\nstatus=$?\ncase $status in\n0) exit 113 ;;\n\
+               113) echo 'apvm: its own exit status is 113' >&2; exit 114 ;;\nesac\nexit $status";
+    format!("\"$@\"{then}{end}")
+}
+
+/// The same after an answer.
+fn answering() -> String {
+    shell(" && printf 'apvm: done'")
 }
 
 /// Runs a test that must not hang.
@@ -127,7 +154,9 @@ fn a_container_starts_with_exactly_these_options() {
     let podman = "--network private --ipc private --pid private --uts private \
                   --cgroupns=private --cgroups enabled --env-host=false --unsetenv-all \
                   -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                  --no-hosts --tmpfs /run/secrets:ro,size=4k";
+                  --no-hosts --tmpfs /run/secrets:ro,size=4k \
+                  --tmpfs /dev/shm:noexec,size=64m,mode=1777 --tmpfs /dev/mqueue:ro,size=4k \
+                  --tmpfs /run:mode=755 --tmpfs /var/tmp:mode=1777";
     for (kind, own, call) in [(Kind::Docker, docker, 2), (Kind::Podman, podman, 1)] {
         test(move || async move {
             let setup = Setup::new(kind, "");
@@ -282,8 +311,9 @@ fn what_podmans_settings_added_is_known_from_the_start() {
         assert_eq!(added, ["/leak", "/dev/fuse"]);
         let exec = "exec --privileged=false --user 1000:1000 setpriv --seccomp-filter \
                     /usr/local/lib/apvm/no-userns.bpf sh -c";
-        let call = setup.last_call();
-        assert_eq!(call[..call.len() - 1].join(" "), exec);
+        let mut call = setup.last_call();
+        call.pop();
+        assert_eq!(call.join(" "), format!("{exec} {} sh sh -c", answering()));
     });
     for kind in Kind::ALL {
         test(move || async move {
@@ -296,6 +326,36 @@ fn what_podmans_settings_added_is_known_from_the_start() {
 }
 
 #[test]
+fn a_podman_is_asked_for_all_that_its_settings_can_add() {
+    test(|| async {
+        let setup = Setup::new(Kind::Podman, "");
+        let asked = report("other /dev/zero\n");
+        setup.fake.answer("exec.1", &asked);
+        let container = setup.container().await;
+        assert_eq!(container.added_mounts(), [Shown::line("/dev/zero")]);
+        let script = setup.last_call().pop().expect("the script");
+        for part in [mounts::REPORT, mounts::OTHERS] {
+            assert!(script.contains(part), "{script}");
+        }
+    });
+}
+
+/// A mount of the settings may be in the part that apvm did not keep.
+#[test]
+fn a_podman_that_tells_more_than_is_read_starts_no_build() {
+    test(|| async {
+        let setup = Setup::new(Kind::Podman, "");
+        let whole = report("");
+        let long = "head -c 1100000 /dev/zero | tr '\\000' x; echo";
+        let exec = whole.replacen("\n:\n", &format!("\n{long}\n"), 1);
+        assert_ne!(exec, whole);
+        setup.fake.answer("exec.1", &exec);
+        let error = setup.engine.start("img", Limits::of(None)).await;
+        assert_eq!(error.expect_err("not known").reason(), "start");
+    });
+}
+
+#[test]
 fn a_podman_that_does_not_tell_its_mounts_starts_no_build() {
     let whole = report("");
     for (exec, said) in [
@@ -303,8 +363,11 @@ fn a_podman_that_does_not_tell_its_mounts_starts_no_build() {
             "echo 'no such container' >&2; exit 125",
             "no such container",
         ),
-        ("echo 9 8", "9 8"),
-        (&format!("{whole}\necho half >&2; exit 1"), "half"),
+        (&ran("echo 9 8"), "9 8"),
+        (&format!("({whole}) || :\necho half >&2; exit 1"), "half"),
+        // The end of it is missing, and with it maybe a device
+        (&whole.replace("printf 'apvm: done'", ":"), CUT_OFF),
+        (&whole.replace("exit 113", "exit 0"), CUT_OFF),
     ] {
         let exec = exec.to_string();
         test(move || async move {
@@ -404,11 +467,11 @@ fn a_step_runs_as_the_build_user_with_its_own_environment() {
             let setup = Setup::new(kind, "echo out; echo err >&2; exit 7");
             let container = setup.container().await;
             let command = "npm ci && echo \"$HOME\" 'a b'";
-            let mut step = container.exec("/work/wp rocket", command);
-            let output = apvm_process::output(&mut step).await.expect("it runs");
-            assert_eq!(output.status.code(), Some(7));
-            assert_eq!(output.stdout, b"out\n");
-            assert_eq!(output.stderr, b"err\n");
+            let step = container.exec("/work/wp rocket", command, 99).await;
+            let step = step.expect("it runs");
+            assert_eq!(step.ended, Ended::Failed(Some(7)));
+            assert_eq!(step.stdout, b"out\n");
+            assert_eq!(step.stderr, b"err\n");
             let script = format!("umask 022; cd -- \"$1\" || exit 1; shift; {command}");
             let exec = [
                 "exec",
@@ -424,6 +487,10 @@ fn a_step_runs_as_the_build_user_with_its_own_environment() {
                 "setpriv",
                 "--seccomp-filter",
                 "/usr/local/lib/apvm/no-userns.bpf",
+                "sh",
+                "-c",
+                &shell(""),
+                "sh",
                 "sh",
                 "-c",
                 &script,
@@ -449,17 +516,18 @@ fn a_step_sees_its_folder_and_mask_but_not_apvms_arguments() {
         std::fs::create_dir(&odd).expect("a folder");
         let container = setup.container().await;
         let command = "pwd -P; umask; echo $# $0; echo last # a comment";
-        let mut step = container.exec(&odd.to_string_lossy(), command);
-        let output = apvm_process::output(&mut step).await.expect("it runs");
-        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let step = container.exec(&odd.to_string_lossy(), command, 999).await;
+        let step = step.expect("it runs");
+        assert_eq!(step.ended, Ended::Done);
+        let said = String::from_utf8_lossy(&step.stdout).into_owned();
         let odd = odd.canonicalize().expect("its path");
         assert_eq!(said, format!("{}\n0022\n0 sh\nlast\n", odd.display()));
 
         // Nothing runs in another folder than the one that was meant
-        let mut step = container.exec("/nowhere/at/all", "echo ran");
-        let output = apvm_process::output(&mut step).await.expect("it runs");
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(output.stdout, b"");
+        let step = container.exec("/nowhere/at/all", "echo ran", 999).await;
+        let step = step.expect("it runs");
+        assert_eq!(step.ended, Ended::Failed(Some(1)));
+        assert_eq!(step.stdout, b"");
     });
 }
 
@@ -468,15 +536,13 @@ fn the_sources_go_in_through_stdin_after_the_folders_of_the_steps_are_made() {
     test(|| async {
         let setup = Setup::docker("");
         let got = setup.path("got");
-        let take = format!("cat >'{}'; echo unpacked", got.display());
-        setup.fake.answer("exec", &take);
+        let take = format!("cat >'{}'", got.display());
+        setup.fake.answer("exec", &ran(&take));
         let mut container = setup.container().await;
         let mut tar = file(b"skipped\x10\x11the tar\0");
         tar.seek(std::io::SeekFrom::Start(7)).expect("a position");
         container.put(tar).await.expect("it goes in");
         assert_eq!(std::fs::read(&got).expect("it"), b"\x10\x11the tar\0");
-        let unpack = "umask 022; mkdir -p /work/home /work/tmp && tar -xf - -C /work \
-                      && sleep 0.1 && echo unpacked";
         let exec = [
             "exec",
             "--privileged=false",
@@ -488,10 +554,80 @@ fn the_sources_go_in_through_stdin_after_the_folders_of_the_steps_are_made() {
             "/usr/local/lib/apvm/no-userns.bpf",
             "sh",
             "-c",
-            unpack,
+            &answering(),
+            "sh",
+            "sh",
+            "-c",
+            UNPACK,
+            "sh",
+            // From the tar's position on
+            "10",
         ];
         assert_eq!(setup.last_call(), exec);
     });
+}
+
+/// How [`UNPACK`] ends here, with a folder in the place of `/work`.
+///
+/// # Arguments
+///
+/// * `work` - The folder
+/// * `tar` - What comes on stdin
+/// * `size` - What should have come
+///
+/// # Returns
+///
+/// Its exit status, and what it said on stderr.
+fn unpacked(work: &Path, tar: &[u8], size: usize) -> (Option<i32>, String) {
+    let mut from = tempfile::tempfile().expect("a file");
+    from.write_all(tar).expect("written");
+    from.rewind().expect("its start");
+    let script = UNPACK.replace("/work", &work.display().to_string());
+    let output = std::process::Command::new("sh")
+        .args(["-c", &script, "sh", &size.to_string()])
+        .stdin(from)
+        .output()
+        .expect("a shell");
+    assert_eq!(output.stdout, b"");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), said)
+}
+
+/// `tar` alone takes such a tar for whole when it ends between two files.
+#[test]
+fn sources_whose_end_is_missing_are_not_taken_for_whole() {
+    let from = tempfile::tempdir().expect("a folder");
+    for name in ["a", "b"] {
+        std::fs::write(from.path().join(name), "x").expect("a file");
+    }
+    let tar = std::process::Command::new("tar")
+        .args(["--format=ustar", "-cf", "-", "a", "b"])
+        .current_dir(from.path())
+        .output()
+        .expect("tar")
+        .stdout;
+    let work = tempfile::tempdir().expect("a folder");
+    let whole = unpacked(work.path(), &tar, tar.len());
+    assert_eq!(whole, (Some(0), String::new()));
+    assert!(work.path().join("b").exists() && work.path().join("tmp").exists());
+
+    // Each file has a header and its content, 512 bytes each
+    let cut = tempfile::tempdir().expect("a folder");
+    assert_eq!(
+        unpacked(cut.path(), &tar[..1024], tar.len()),
+        (Some(TOO_SHORT), String::new())
+    );
+    assert!(!cut.path().join("b").exists());
+    // Without the end of the tar only, and without anything
+    for size in [2048, 0] {
+        let (code, _) = unpacked(cut.path(), &tar[..size], tar.len());
+        assert_eq!(code, Some(TOO_SHORT), "{size}");
+    }
+    // What tar itself finds is told in its own words
+    let (code, said) = unpacked(cut.path(), &[b'x'; 2048], 2048);
+    assert!(!matches!(code, Some(0 | TOO_SHORT)) && !said.is_empty());
+    // The size is no part of another number
+    assert_eq!(unpacked(cut.path(), &tar, 1).0, Some(TOO_SHORT));
 }
 
 #[test]
@@ -515,13 +651,81 @@ fn sources_that_cannot_be_unpacked_are_told() {
 /// Docker's program takes the exit status of a command that still runs for 0.
 #[test]
 fn an_exec_that_ends_well_without_its_last_word_was_cut_off() {
-    for exec in ["cat >/dev/null", "cat >/dev/null; echo unpack"] {
+    for exec in [
+        "cat >/dev/null",
+        "cat >/dev/null; echo unpack",
+        "cat >/dev/null; printf 'apvm: done'",
+        "cat >/dev/null; exit 113",
+        // Less came than was sent
+        "cat >/dev/null; exit 97",
+    ] {
         test(move || async move {
-            let setup = Setup::docker(exec);
+            let setup = Setup::docker("");
+            setup.fake.answer("exec", exec);
             let mut container = setup.container().await;
             let error = container.put(file(b"x")).await.expect_err("cut off");
             let start = "the container could not be started: the sources could not be copied in: ";
             assert_eq!(error.to_string(), format!("{start}{CUT_OFF}"));
+        });
+    }
+}
+
+#[test]
+fn a_step_that_was_cut_off_is_not_done() {
+    test(|| async {
+        let setup = Setup::docker("");
+        setup.fake.answer("exec", "echo half");
+        let mut container = setup.container().await;
+        let step = container.exec("/work", "npm ci", 99).await;
+        let step = step.expect("it runs");
+        assert_eq!(step.ended, Ended::CutOff);
+        let error = container.failure("npm\u{7} ci", step.ended).await;
+        let error = error.expect("a reason");
+        assert_eq!(error.reason(), "cutOff");
+        let text = format!("'npm\\u{{7}} ci' was cut off: {CUT_OFF}");
+        assert_eq!(error.to_string(), text);
+    });
+}
+
+#[test]
+fn an_answer_that_was_cut_off_is_no_answer() {
+    const NAME: &str = "printf '/work/a.zip\\0'";
+    for exec in [
+        ":",
+        NAME,
+        &format!("{NAME}; printf 'apvm: done'"),
+        // It ran to its end, and not all of it came
+        "exit 113",
+        &format!("{NAME}; exit 113"),
+    ] {
+        let exec = exec.to_string();
+        test(move || async move {
+            let setup = Setup::docker("");
+            setup.fake.answer("exec", &exec);
+            let mut container = setup.container().await;
+            let error = container.find("/work", "a.zip").await;
+            let text = format!("'looking for the zip' was cut off: {CUT_OFF}");
+            assert_eq!(error.expect_err(&exec).to_string(), text);
+        });
+    }
+}
+
+#[test]
+fn a_part_of_a_zip_is_no_zip() {
+    for exec in [
+        ":",
+        "printf half",
+        "printf whole; echo 5 >&2",
+        "printf half; echo 5 >&2; exit 113",
+        "printf whole; exit 113",
+    ] {
+        test(move || async move {
+            let setup = Setup::docker("");
+            setup.fake.answer("exec", exec);
+            let mut container = setup.container().await;
+            let error = container.get("/work/a.zip", file(b""), 99).await;
+            let text = format!("'copying the zip out' was cut off: {CUT_OFF}");
+            assert_eq!(error.expect_err(exec).to_string(), text);
         });
     }
 }
@@ -643,6 +847,10 @@ fn the_one_file_that_matches_is_found() {
                 "setpriv",
                 "--seccomp-filter",
                 "/usr/local/lib/apvm/no-userns.bpf",
+                "sh",
+                "-c",
+                &answering(),
+                "sh",
                 "find",
                 dir,
                 "-maxdepth",
@@ -739,7 +947,7 @@ fn a_flood_of_names_is_refused() {
 #[test]
 fn a_file_comes_out_byte_by_byte_up_to_the_limit() {
     test(|| async {
-        let setup = Setup::docker("printf 'PK\\0\\377\\r\\n\\020\\021'");
+        let setup = Setup::docker("printf 'PK\\0\\377\\r\\n\\020\\021'; echo 8 >&2");
         let mut container = setup.container().await;
         let mut copy = file(b"");
         let to = copy.try_clone().expect("the file");
@@ -757,6 +965,10 @@ fn a_file_comes_out_byte_by_byte_up_to_the_limit() {
             "setpriv",
             "--seccomp-filter",
             "/usr/local/lib/apvm/no-userns.bpf",
+            "sh",
+            "-c",
+            &shell(" && wc -c <\"$2\" >&2"),
+            "sh",
             "cat",
             "/work/a.zip",
         ];
@@ -840,11 +1052,30 @@ fn a_failure_of_the_step_itself_is_nobody_elses() {
     test(|| async {
         let setup = Setup::docker("");
         let mut container = setup.container().await;
-        assert_eq!(container.failure("npm ci", Some(1)).await, None);
-        assert_eq!(container.failure("npm ci", None).await, None);
-        let killed = container.failure("npm\u{7} ci", Some(137)).await;
+        assert_eq!(
+            container.failure("npm ci", Ended::Failed(Some(1))).await,
+            None
+        );
+        assert_eq!(container.failure("npm ci", Ended::Failed(None)).await, None);
+        let killed = container
+            .failure("npm\u{7} ci", Ended::Failed(Some(137)))
+            .await;
         let text = "'npm\\u{7} ci' was killed, most likely for memory \
                     (limit 4 GiB, or less in the engine's virtual machine)";
+        assert_eq!(killed.expect("a reason").to_string(), text);
+    });
+}
+
+/// A step has what the engine's machine has: there is no 4 GiB to name.
+#[test]
+fn a_step_killed_without_a_limit_of_memory_hears_of_none() {
+    test(|| async {
+        let setup = Setup::docker("");
+        setup.fake.answer("info", "echo apvm-limits false true");
+        let mut container = setup.container().await;
+        let killed = container.failure("npm ci", Ended::Failed(Some(137))).await;
+        let text = "'npm ci' was killed, most likely for memory (the engine cannot limit it \
+                    here, so its machine had none left)";
         assert_eq!(killed.expect("a reason").to_string(), text);
     });
 }
@@ -932,7 +1163,7 @@ fn the_reason_counts_before_the_engine_has_removed_the_container() {
             .answer("run", "echo ready; echo 'disk 5 KiB'; exec sleep 60");
         let mut container = setup.container().await;
         let started = Instant::now();
-        let reason = container.failure("npm ci", Some(137)).await;
+        let reason = container.failure("npm ci", Ended::Failed(Some(137))).await;
         assert_eq!(reason.expect("a reason").reason(), "diskFull");
         assert!(started.elapsed() < END_LIMIT);
     });

@@ -290,11 +290,12 @@ pub struct JsContainerError {
     ///   of this machine, and the code is not trusted, approved or not
     /// - `diskFull`: the engine's disk is too full
     /// - `died`: the container ended, or a step in it was killed
+    /// - `cutOff`: the connection to the engine ended before a step did
     /// - `phpUnknown`: the plugin needs a newer PHP than this version has
     /// - `badResult`: the build left no usable zip
     /// - `notSupported`: the plugin has no container build
     #[napi(
-        ts_type = "'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld' | 'image' | 'start' | 'hostMounts' | 'diskFull' | 'died' | 'phpUnknown' | 'badResult' | 'notSupported'"
+        ts_type = "'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld' | 'image' | 'start' | 'hostMounts' | 'diskFull' | 'died' | 'cutOff' | 'phpUnknown' | 'badResult' | 'notSupported'"
     )]
     pub reason: String,
     /// The engine it is about; `null` when none was asked yet.

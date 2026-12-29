@@ -938,6 +938,34 @@ fn without_a_usable_engine_nothing_is_built_on_the_system_instead() {
     });
 }
 
+/// What a relay between Docker's program and the engine does: the command goes
+/// on, and the program ends with 0. Here all of it was even done, which nobody
+/// can know.
+#[test]
+fn nothing_of_a_build_that_was_cut_off_is_delivered_or_cached() {
+    let name = "nothing_of_a_build_that_was_cut_off_is_delivered_or_cached";
+    test(name, async |stage: &mut Stage| {
+        let answer = stage.docker_dir.join("answers/exec");
+        let whole = std::fs::read_to_string(&answer).unwrap();
+        for (call, step) in [
+            ("cp made.zip", "package"),
+            (" sh find ", "looking for the zip"),
+            (" sh cat ", "copying the zip out"),
+        ] {
+            let cut = format!("case \"$*\" in *'{call}'*) (\n{whole}\n) || :; exit 0 ;; esac");
+            std::fs::write(&answer, format!("{cut}\n{whole}")).unwrap();
+            let error = stage.run(in_container(), false).await.unwrap_err();
+            let text = format!("'{step}' was cut off: the connection to the engine ended");
+            assert!(error.to_string().starts_with(&text), "{error}");
+            assert_eq!(reason(Err(error)), "cutOff");
+            assert_eq!(std::fs::read_dir(stage.out.path()).unwrap().count(), 0);
+            assert_eq!(stage.cached(), [""; 0]);
+        }
+        std::fs::write(&answer, whole).unwrap();
+        assert_eq!(origins(&stage.build(in_container()).await), both(Built));
+    });
+}
+
 #[test]
 fn the_limit_of_a_build_ends_one_in_a_container_and_nothing_is_cached() {
     let name = "the_limit_of_a_build_ends_one_in_a_container_and_nothing_is_cached";

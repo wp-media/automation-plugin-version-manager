@@ -165,6 +165,10 @@ mod tests {
                 "openat2 /sys/fs/cgroup/a/pids.max: no such file or directory",
                 "processes",
             ),
+            (
+                "crun: opening file `memory.swap.max` for writing: No such file",
+                "memory",
+            ),
             ("open memory.max: x; open pids.max: x", BOTH),
             ("no such image", ""),
             ("unknown flag: --memory", ""),

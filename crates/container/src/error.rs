@@ -5,7 +5,7 @@
 //! None of them sends anybody from a container to building untrusted code on
 //! the system: where that is the way out, the text tells what it means.
 
-use crate::{Kind, Php, shown::Shown};
+use crate::{Kind, Php, engine::CUT_OFF, shown::Shown};
 
 /// The result of this crate's functions.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -96,7 +96,7 @@ pub enum Error {
     },
 
     /// A container did not start.
-    #[error("the container could not be started: {detail}")]
+    #[error("the container could not be started: {detail}{}", start_advice(detail))]
     Start {
         /// The engine.
         engine: Kind,
@@ -132,7 +132,7 @@ pub enum Error {
 
     /// The container, or a step in it, was ended by something else than the
     /// build.
-    #[error("{}", died(step, *killed))]
+    #[error("{}", died(step, *killed, *limited))]
     Died {
         /// The engine.
         engine: Kind,
@@ -141,6 +141,19 @@ pub enum Error {
         /// Whether only the step was killed (exit status 137), and not the
         /// container.
         killed: bool,
+        /// Whether its memory had apvm's limit
+        /// ([`Unlimited`](crate::run::Unlimited)).
+        limited: bool,
+    },
+
+    /// The connection to the engine ended before a step did: nobody knows what
+    /// became of it, and nothing of the build is used.
+    #[error("'{step}' was cut off: {CUT_OFF}")]
+    CutOff {
+        /// The engine.
+        engine: Kind,
+        /// The step's name.
+        step: Shown,
     },
 
     /// The plugin needs a newer PHP than any image has.
@@ -205,6 +218,7 @@ impl Error {
             Self::HostMounts { .. } => "hostMounts",
             Self::DiskFull { .. } => "diskFull",
             Self::Died { .. } => "died",
+            Self::CutOff { .. } => "cutOff",
             Self::PhpUnknown { .. } => "phpUnknown",
             Self::BadResult { .. } => "badResult",
             Self::NotSupported { .. } => "notSupported",
@@ -241,6 +255,7 @@ impl Error {
             | Self::HostMounts { engine, .. }
             | Self::DiskFull { engine, .. }
             | Self::Died { engine, .. }
+            | Self::CutOff { engine, .. }
             | Self::BadResult { engine, .. } => Some(*engine),
             Self::InsideContainer
             | Self::UnknownEngine
@@ -369,6 +384,24 @@ fn access_advice(system: &str) -> &'static str {
     }
 }
 
+/// The line that follows the engine's message in [`Error::Start`], with the
+/// newline before it; empty when there is nothing to advise.
+///
+/// Podman refuses its own setting `mounts` where apvm mounts something itself
+/// (`isolation` in `run.rs`), and names neither.
+///
+/// # Arguments
+///
+/// * `detail` - What the engine said
+fn start_advice(detail: &Shown) -> &'static str {
+    if detail.as_str().contains("duplicate mount destination") {
+        "\nA line of 'mounts' in containers.conf puts something in a place where apvm has a \
+         folder of the container's own: take it out, and try again"
+    } else {
+        ""
+    }
+}
+
 /// Paths with commas between them; of more than five the first ones and their
 /// number.
 ///
@@ -423,15 +456,17 @@ fn disk_full(engine: Kind, before: Option<&Space>) -> String {
 ///
 /// * `step` - The step's name
 /// * `killed` - Whether only the step was killed
-fn died(step: &Shown, killed: bool) -> String {
-    if killed {
-        format!(
-            "'{step}' was killed, most likely for memory \
-             (limit 4 GiB, or less in the engine's virtual machine)"
-        )
-    } else {
-        format!("the container ended during '{step}'")
+/// * `limited` - Whether its memory had apvm's limit
+fn died(step: &Shown, killed: bool, limited: bool) -> String {
+    if !killed {
+        return format!("the container ended during '{step}'");
     }
+    let memory = if limited {
+        "limit 4 GiB, or less in the engine's virtual machine"
+    } else {
+        "the engine cannot limit it here, so its machine had none left"
+    };
+    format!("'{step}' was killed, most likely for memory ({memory})")
 }
 
 /// 10⁶ bytes.
@@ -469,6 +504,23 @@ mod tests {
     /// The first part of a text and `detail()` as shown, and the rest.
     fn with_detail(before: &str, after: &str) -> String {
         format!("{before}it\\u{{1b}}[2J says\nno{after}")
+    }
+
+    /// Podman's words do not tell where the other mount comes from.
+    #[test]
+    fn a_setting_in_the_place_of_a_folder_of_apvms_is_named() {
+        let start = |said| Error::Start {
+            engine: Kind::Podman,
+            detail: Shown::text(said),
+        };
+        assert_eq!(
+            start("Error: /dev/shm: duplicate mount destination").to_string(),
+            "the container could not be started: Error: /dev/shm: duplicate mount destination\n\
+             A line of 'mounts' in containers.conf puts something in a place where apvm has a \
+             folder of the container's own: take it out, and try again"
+        );
+        let other = start("Error: /mnt: no such mount").to_string();
+        assert!(!other.contains("containers.conf"), "{other}");
     }
 
     #[test]
@@ -656,16 +708,28 @@ mod tests {
                 "the build was stopped: less than 1 GiB is free on the engine's disk".into(),
             ),
             (
-                Error::Died { engine: docker, step: Shown::line("npm\u{7} ci"), killed: false },
+                Error::Died { engine: docker, step: Shown::line("npm\u{7} ci"), killed: false, limited: true },
                 "died",
                 Some(docker),
                 "the container ended during 'npm\\u{7} ci'".into(),
             ),
             (
-                Error::Died { engine: docker, step: Shown::line("npm ci"), killed: true },
+                Error::Died { engine: docker, step: Shown::line("npm ci"), killed: true, limited: true },
                 "died",
                 Some(docker),
                 "'npm ci' was killed, most likely for memory (limit 4 GiB, or less in the engine's virtual machine)".into(),
+            ),
+            (
+                Error::Died { engine: podman, step: Shown::line("npm ci"), killed: true, limited: false },
+                "died",
+                Some(podman),
+                "'npm ci' was killed, most likely for memory (the engine cannot limit it here, so its machine had none left)".into(),
+            ),
+            (
+                Error::CutOff { engine: docker, step: Shown::line("npm\u{7} ci") },
+                "cutOff",
+                Some(docker),
+                "'npm\\u{7} ci' was cut off: the connection to the engine ended before the command did. A relay or proxy in between does that, such as the one of Windows from 127.0.0.1 to WSL 2: connect without it (an ssh:// address), or run apvm where the engine runs".into(),
             ),
             (
                 Error::PhpUnknown { plugin: Shown::line("wp-rocket"), needs: (8, 6) },

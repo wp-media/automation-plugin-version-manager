@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::process::Output;
 use std::time::Duration;
 
+use apvm_container::run::{Ended, Ran};
 use tokio::process::Command;
 use which::which;
 
@@ -32,7 +33,7 @@ const PHP_ANSWER: Duration = Duration::from_secs(10);
 
 /// The most bytes kept of each stream of a command ([`BuildRunner::run`]): a
 /// script that prints without end must not fill apvm's memory.
-const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Output from a build run.
 #[derive(Debug)]
@@ -698,7 +699,8 @@ impl<'r> BuildRunner<'r> {
     }
 }
 
-/// How a command of a build ended ([`capture`]).
+/// How a command of a build ended, on the system ([`capture`]) or in a
+/// container ([`Ran`]).
 pub(super) struct Captured {
     /// Its exit status, and the last 4 MiB of each stream.
     pub(super) output: BuildOutput,
@@ -706,7 +708,23 @@ pub(super) struct Captured {
     stderr_cut: bool,
 }
 
-/// Run a command of a build to its end, wherever it runs.
+impl From<Ran> for Captured {
+    /// A step in a container.
+    fn from(ran: Ran) -> Self {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Self {
+            output: BuildOutput {
+                success: ran.ended == Ended::Done,
+                stdout: text(&ran.stdout),
+                stderr: text(&ran.stderr),
+                exit_code: ran.ended.code(),
+            },
+            stderr_cut: ran.stderr_cut,
+        }
+    }
+}
+
+/// Run a command of a build on the system to its end.
 ///
 /// # Arguments
 ///
@@ -716,7 +734,7 @@ pub(super) struct Captured {
 ///
 /// [`Error::Io`] when that cannot be run. How the command ended is no error
 /// here.
-pub(super) async fn capture(command: &mut Command) -> Result<Captured> {
+async fn capture(command: &mut Command) -> Result<Captured> {
     let tail = crate::process::output_tail(command, OUTPUT_LIMIT).await?;
     Ok(Captured {
         output: tail.output.into(),
