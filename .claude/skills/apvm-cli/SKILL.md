@@ -15,7 +15,7 @@ SQLite-indexed artifact cache. This skill is the authoritative reference for
 its command surface; treat the source-of-truth as `apvm <command> --help` and
 `crates/cli/src/commands/*.rs`.
 
-Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.10.0-rc.1**.
+Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.10.0-rc.2**.
 
 ---
 
@@ -1003,7 +1003,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet]` — `status --expect installed`; `--quiet` not with `--json` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--license <NAME> \| --no-license] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--license <NAME> \| --no-license] [--repo <DIR> [--uncommitted] \| --from-repo <OWNER/REPO>] [--trust-fork] [--container \| --no-container] [--build-timeout <SECS>] [--build-step-timeout <SECS>]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -1483,6 +1483,7 @@ token never breaks a public build's clone.
 | `Error: the build image could not be made (docker, PHP 7.4): …` / `the engine's disk has … free …` (`container_failed`) | The first container build downloads from Docker Hub, `dl-cdn.alpinelinux.org` and `getcomposer.org`; the line after the reason says what helps (try later, log in, free space). |
 | `… the connection to the engine ended before the command did …` (`container_failed`) | A relay or proxy between apvm and Docker ended the connection while a command still ran: socat, one with an idle timeout, most likely Windows' own from `127.0.0.1` to a Docker in WSL 2 (`DOCKER_HOST=tcp://127.0.0.1:…`). The container's own connection may go first: `the container ended during '…'`. Nothing was delivered or cached. Use an `ssh://` address, or run apvm where the engine runs. |
 | `Error: the container could not be started: … duplicate mount destination` (`container_failed`) | A line of `mounts` in Podman's `containers.conf` (on macOS and Windows also the one in the Podman machine) puts something in a place where apvm has a folder of the container's own: `/dev/shm`, `/dev/mqueue`, `/run`, `/run/secrets`, `/tmp`, `/var/tmp`. Take that line out; `volumes` in these places are ignored. |
+| `Error: podman gives every container something of this machine: … A build of code of others does not start with that: …` (`container_failed`) | Podman's own settings (`volumes`, `mounts` or `devices` in `containers.conf`, or `mounts.conf`) put files of this machine, or of the Podman machine, into every container, and the code is untrusted: refused even when approved. Take the lines out. Never build such code with `--no-container` instead. |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |
@@ -1557,7 +1558,7 @@ token never breaks a public build's clone.
 ## Verification commands
 
 ```sh
-apvm --version              # 3.10.0-rc.1 (or current)
+apvm --version              # 3.10.0-rc.2 (or current)
 apvm list                   # registered plugins
 apvm info <plugin>          # slugs, version requirement, variants (+ markers), family, tool deps
 apvm config path            # config file location
