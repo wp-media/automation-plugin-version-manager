@@ -11,21 +11,18 @@
 #                 than in GitHub Actions it wants APVM_E2E_THROWAWAY=1.
 #   newer         Print a line `newer: …` for each pin that is behind: Alpine, PHP,
 #                 Composer. Needs skopeo.
-#   tell-newer    `newer`, and keep an issue in step with it.
-#   tell-failed JOB…  Keep an issue in step with the jobs that failed; none: close it.
+#   tell-newer    `newer`, also as a notice of the run and in its summary. Newer pins are
+#                 no failure.
 #
-# The `tell` commands need gh, GH_TOKEN and GH_REPO, and a throwaway machine as `measure`
-# does: a person's gh would write in that person's name. Nothing is ever pinned anew here: a
-# person looks first (README.md, "Releasing").
+# Nothing is ever pinned anew here: a person looks first (README.md, "Releasing").
 #
-# Environment: RUNNER_TEMP, APVM_E2E_CONTAINER (docker).
+# Environment: RUNNER_TEMP, APVM_E2E_CONTAINER (docker); GITHUB_STEP_SUMMARY, the file of
+# the summary.
 set -euo pipefail
 shopt -s inherit_errexit
 
 # shellcheck source=tests/e2e/container/lib.sh
 . "$(dirname -- "$0")/lib.sh"
-# shellcheck source=tests/support/issue.sh
-. "$ROOT/tests/support/issue.sh"
 
 # usage — prints this file's header comment.
 usage() {
@@ -164,80 +161,23 @@ newer() {
 	compare_pin Composer "$pinned" "$now"
 }
 
-# essence BODY — prints the lines of an issue that make a difference.
-essence() {
-	grep -E '^(newer|failed): ' <<<"$1" || true
-}
-
-# newer_body LINES — the text of the issue about newer pins.
-newer_body() {
-	cat <<-BODY
-		What apvm's build images are made of is pinned in \`crates/container/src/php.rs\`, \`crates/container/src/image/recipe.rs\` and \`crates/container/src/image/recipe/base.sh\`. Upstream has newer ones. Seen in $(run_url).
-
-		\`\`\`text
-		$1
-		\`\`\`
-
-		Nothing is broken: the pinned ones still work. Bump them with the next release of apvm, all at once, as each change makes every user's image anew. Read the digests and Composer's checksum from their sources, not from here, then run the workflow \`Container pins\` on the branch.
-
-		This issue is closed when nothing is newer. Keep its title: the check finds it by that.
-	BODY
-}
-
-# failed_body LINES — the text of the issue about jobs that failed.
-failed_body() {
-	cat <<-BODY
-		The weekly check of the builds in a container failed in $(run_url).
-
-		\`\`\`text
-		$1
-		\`\`\`
-
-		- \`measure\`: an image can no longer be made (a pinned download is gone?), or costs another amount than \`crates/container/src/image/cost.rs\` tells.
-		- \`disk\`, \`macos\`, \`windows\`: a plugin can no longer be built in a container, or something is left on the disk. If upstream changed, users see it too.
-
-		A download limit of Docker Hub and a runner that was lost are no fault: run the job again. This issue is closed by the next run without a failure. Keep its title: the check finds it by that.
-	BODY
-}
-
-# tell TITLE LINES BODY CLOSING — keeps the issue in step: BODY is the function that makes
-# its text of LINES; without any, it is closed with CLOSING.
-tell() {
-	export ISSUE_TITLE=$1
-	if [ -n "$2" ]; then
-		put_issue "$("$3" "$2")" essence "This changed; the text above has the latest state ($(run_url))."
-	else
-		close_issue "$4 ($(run_url))."
-	fi || {
-		sync_failed
-		return 1
-	}
-}
-
 # tell_newer — see the usage.
 tell_newer() {
 	local lines
 	lines=$(newer)
 	echo "${lines:-every pin is the newest}"
-	tell "Container builds: newer pins are there" "$lines" newer_body "Every pin is the newest"
-}
-
-# tell_failed JOB… — see the usage.
-tell_failed() {
-	local lines=
-	[ $# = 0 ] || lines=$(printf 'failed: %s\n' "$@")
-	echo "${lines:-every job succeeded}"
-	tell "Container builds: the weekly check failed" "$lines" failed_body "Every job succeeded"
+	[ -n "$lines" ] || return 0
+	# In one line, as an annotation wants it
+	echo "::notice title=Newer pins are there::${lines//$'\n'/; }. Nothing is broken: bump them with the next release (README.md, Releasing)"
+	[ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+	# shellcheck disable=SC2016 # the backticks are Markdown's
+	printf '### Newer pins are there\n\n```text\n%s\n```\n\nBump them with the next release: README.md, "Releasing".\n' "$lines" >>"$GITHUB_STEP_SUMMARY"
 }
 
 case "${1:-}" in
 measure) measure ;;
 newer) newer ;;
-tell-newer | tell-failed)
-	only_throwaway
-	may_use_gh
-	if [ "$1" = tell-newer ]; then tell_newer; else tell_failed "${@:2}"; fi
-	;;
+tell-newer) tell_newer ;;
 *)
 	usage
 	exit 2

@@ -2,9 +2,12 @@ name: QA pins
 
 # Early warning for the QA mirror's pinned downloads (plugins.lock zips, WordPress core,
 # WP-CLI): daily, each is downloaded and compared with its pin, so an upstream re-pack
-# shows up here before it fails the `E2E QA mirror` job. A mismatch fails this run and
-# opens or updates one issue; a clean run closes it. Never re-pins, and does not stop a
-# develop push from failing on a fresh mismatch. Details: tests/e2e/sites/qa/README.md.
+# shows up here before it fails the `E2E QA mirror` job. A mismatch, or a download that
+# fails, makes the run red if a second try on another runner ends so too. Never re-pins, and
+# does not stop a develop push from failing on a fresh mismatch. Details, and what to do:
+# tests/e2e/sites/qa/README.md.
+#
+# Who gets GitHub's mail, and when it switches the schedule off: see container-pins.yml.
 
 on:
   schedule:
@@ -13,26 +16,41 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
-  check-pins:
+  first:
     name: Check QA mirror pins
     runs-on: ubuntu-24.04
-    # A run takes ~10 s. check-pins caps each URL at ~90 s (curl --retry-max-time 30 +
-    # --max-time 60), so a stall ends as a clean "download failed" well before this;
-    # self-test.sh checks (URLs x 90 s + 120 s) <= this value.
-    timeout-minutes: 15
-    steps:
+    # A run takes ~10 s. More than all steps together may take: see container-pins-try.yml.
+    timeout-minutes: 30
+    continue-on-error: true
+    outputs:
+      succeeded: ${{ steps.done.outputs.succeeded }}
+    steps: &steps
       - uses: actions/checkout@v6
+        timeout-minutes: 10
         with:
           persist-credentials: false
-      - name: Check pins and sync the issue
+      # check-pins caps each URL at ~90 s (curl --retry-max-time 30 + --max-time 60), so a
+      # stall ends as a clean "download failed" well before this; self-test.sh checks
+      # (URLs x 90 s + 120 s) <= this value.
+      - name: Check pins
+        timeout-minutes: 15
         run: bash tests/e2e/sites/qa/pin-watch.sh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: Succeeded
+        id: done
+        timeout-minutes: 1
+        run: echo "succeeded=true" >> "$GITHUB_OUTPUT"
+
+  # Without that output, whatever the reason, but not after somebody cancelled the run.
+  second:
+    name: Check QA mirror pins (second try)
+    needs: first
+    if: ${{ !cancelled() && needs.first.outputs.succeeded != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *steps

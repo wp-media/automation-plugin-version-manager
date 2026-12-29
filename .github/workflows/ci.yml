@@ -484,7 +484,7 @@ jobs:
       # Also: every test file has a step below.
       - name: Check the scripts
         run: |
-          shellcheck -x tests/e2e/container/*.sh tests/e2e/container/hostile/*.sh tests/e2e/container/hostile/bin/*.sh tests/support/issue.sh
+          shellcheck -x tests/e2e/container/*.sh tests/e2e/container/hostile/*.sh tests/e2e/container/hostile/bin/*.sh tests/support/second-try.sh
           tests/e2e/container/self-test.sh
           tests/e2e/container/ci.sh check
       - uses: dtolnay/rust-toolchain@stable

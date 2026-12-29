@@ -1,0 +1,33 @@
+name: Cancelled is failed
+
+# A job that reaches its own time limit makes its run cancelled, not failed. Who chose to
+# get GitHub's mails for failed runs only never hears of that. So this fails for each run of
+# the scheduled workflows that ended so, also for one that a person started or cancelled, or
+# that waited and gave way to a newer one. For any other end, and for the pull request of a
+# fork that brings a workflow of the same name, its job is skipped.
+#
+# Only the file on the default branch counts. A name below is the `name:` of a workflow;
+# tests/e2e/container/self-test.sh checks that each one with a schedule is there.
+
+on:
+  workflow_run:
+    workflows: [Container pins, QA pins]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  tell:
+    name: Tell
+    if: ${{ github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'timed_out') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail for the run that was cancelled
+        timeout-minutes: 1
+        run: |
+          echo "::error title=$NAME was cancelled::by a job's time limit, or by somebody: $URL"
+          exit 1
+        env:
+          NAME: ${{ github.event.workflow_run.name }}
+          URL: ${{ github.event.workflow_run.html_url }}
