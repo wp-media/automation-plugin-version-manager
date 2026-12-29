@@ -2293,11 +2293,12 @@ export interface JsContainerError {
    *   of this machine, and the code is not trusted, approved or not
    * - `diskFull`: the engine's disk is too full
    * - `died`: the container ended, or a step in it was killed
+   * - `cutOff`: the connection to the engine ended before a step did
    * - `phpUnknown`: the plugin needs a newer PHP than this version has
    * - `badResult`: the build left no usable zip
    * - `notSupported`: the plugin has no container build
    */
-  reason: 'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld' | 'image' | 'start' | 'hostMounts' | 'diskFull' | 'died' | 'phpUnknown' | 'badResult' | 'notSupported'
+  reason: 'insideContainer' | 'noEngine' | 'notRunning' | 'noPermission' | 'notDocker' | 'tooOld' | 'image' | 'start' | 'hostMounts' | 'diskFull' | 'died' | 'cutOff' | 'phpUnknown' | 'badResult' | 'notSupported'
   /** The engine it is about; `null` when none was asked yet. */
   engine: 'docker' | 'podman' | null
 }
