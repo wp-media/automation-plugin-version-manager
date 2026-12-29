@@ -10,9 +10,6 @@ on:
   schedule:
     - cron: "41 5 * * 1"
   workflow_dispatch:
-  # TEMPORARY: to be removed before the merge
-  push:
-    branches: [ci/container-p6.1b-builds]
 
 permissions:
   contents: read

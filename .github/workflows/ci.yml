@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    # TEMPORARY: the second branch, to be removed before the merge
-    branches: [develop, ci/container-p6.1b-builds]
+    branches: [develop]
   pull_request:
     branches: [develop]
 
