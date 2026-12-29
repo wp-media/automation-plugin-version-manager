@@ -7,7 +7,7 @@ name: Container pins
 # anything anew.
 #
 # The jobs are in container-pins-try.yml. One that does not succeed gets a second try, the
-# last one; the run is red only if that fails too, which the job `result` decides. GitHub then mails, for a scheduled run,
+# last one; the run is red only if that fails too. GitHub then mails, for a scheduled run,
 # who last changed the cron line below, or enabled this workflow again. It switches the
 # schedule off after 60 days without activity in the repository: enable it in the Actions tab.
 
@@ -69,9 +69,8 @@ jobs:
       jobs: ${{ needs.decide.outputs.jobs }}
       last: true
 
-  # Red unless every job said that it succeeded. A job of its own, as one at its time limit
-  # makes the run cancelled, which is no failure for GitHub's mails. Without a list from
-  # `decide` it fails too.
+  # A failed second try is red by itself. This is against a green run in which something was
+  # never tried again: `decide` left no list, or a job on it was skipped.
   result:
     name: Result
     needs: [decide, second]

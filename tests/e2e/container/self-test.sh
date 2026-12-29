@@ -13,7 +13,7 @@ unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY
 ROOT="$HERE/../../.."
 WORKFLOWS="$ROOT/.github/workflows"
 TRY="$WORKFLOWS/container-pins-try.yml"
-SCHEDULED=(container-pins.yml container-pins-try.yml qa-pins.yml)
+SCHEDULED=(container-pins.yml container-pins-try.yml qa-pins.yml cancelled-is-failed.yml)
 PASSED=0
 FAILED=0
 
@@ -147,7 +147,7 @@ for script in "ci.sh logs" "builds.sh clean" "pins.sh measure"; do
 done
 
 # A step that hangs must end before its job does: as a failure, and the others run then. A
-# job at its limit makes the run cancelled, whatever follows
+# job at its own limit makes the run cancelled, not red, whatever follows
 for file in "${SCHEDULED[@]}"; do
 	for job in $(jobs_of "$file"); do
 		limits=$(job_of "$file" "$job")
@@ -607,7 +607,7 @@ has "second-try.sh wants a command" '^status 2$' "$(again '{}' nothing)"
 # --- the workflows ----------------------------------------------------------------------
 check "no workflow writes issues" "" "$(grep -nE 'issues: *write|write-all|gh issue' "$WORKFLOWS"/*.yml || true)"
 check "the scheduled workflows only read" "" \
-	"$(grep -nE '^ *[a-z-]+: *write|secrets|github\.token|GITHUB_TOKEN' "$WORKFLOWS"/container-pins*.yml "$WORKFLOWS/qa-pins.yml" || true)"
+	"$(grep -nE '^ *[a-z-]+: *write|secrets|github\.token|GITHUB_TOKEN' "$WORKFLOWS"/{container-pins,container-pins-try,qa-pins,cancelled-is-failed}.yml || true)"
 # Nothing may hide a failure but `continue-on-error` of a job in the first try
 hidden=$(cd "$WORKFLOWS" && sed 's/\${{[^}]*}}//g' "${SCHEDULED[@]}" | grep -nE '\|\||set \+e|exit 0|(;|&&) *(true|:)( |$)' || true)
 check "no command hides a failure" "" "$hidden"
@@ -622,7 +622,7 @@ line() {
 }
 # shellcheck disable=SC2016 # GitHub's expressions
 {
-	for job in "container-pins.yml decide" "container-pins.yml result" "qa-pins.yml result"; do
+	for job in "container-pins.yml decide" "container-pins.yml result"; do
 		# shellcheck disable=SC2086 # the workflow and its job
 		check "$job: always, but for a run that was cancelled" '${{ !cancelled() }}' "$(when $job)"
 	done
@@ -653,21 +653,21 @@ line() {
 		'        run: echo "succeeded=true" >> "$GITHUB_OUTPUT"' "$(tail -1 <<<"$text")"
 	check "QA pins: no step has a condition" "" "$(grep '^        if:' <<<"$text" || true)"
 	text=$(job_of qa-pins.yml second)
-	line "QA pins, second" '    outputs: *outputs' "$text"
 	line "QA pins, second" '    steps: *steps' "$text"
 	check "QA pins, second: a failure counts" "" "$(grep 'continue-on-error' <<<"$text" || true)"
-	text=$(job_of qa-pins.yml result)
-	line "QA pins, result" '    needs: [first, second]' "$text"
-	line "QA pins, result" '          FIRST: ${{ needs.first.outputs.succeeded }}' "$text"
-	line "QA pins, result" '          SECOND: ${{ needs.second.outputs.succeeded }}' "$text"
+	text=$(job_of cancelled-is-failed.yml tell)
+	check "a cancelled run is told" \
+		"\${{ github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'timed_out' }}" \
+		"$(when cancelled-is-failed.yml tell)"
+	line "a cancelled run" '          exit 1' "$text"
+	line "a cancelled run" '    types: [completed]' "$(cat "$WORKFLOWS/cancelled-is-failed.yml")"
+	line "a cancelled run: no rights" 'permissions: {}' "$(cat "$WORKFLOWS/cancelled-is-failed.yml")"
+	check "a cancelled run: nothing of the event in the script" "" \
+		"$(sed -n '/^        run: |$/,/^        env:$/p' <<<"$text" | grep -F '${{' || true)"
 }
-# The script of that job, as it is there
-script=$(job_of qa-pins.yml result | sed -n '/^        run: |$/,/^        env:$/p' | sed '1d;$d')
-# result FIRST SECOND — its status.
-result() {
-	FIRST=$1 SECOND=$2 bash -e -c "$script" >/dev/null 2>&1 && echo 0 || echo $?
-}
-check "QA pins, result: none, first, second" "1 0 0" "$(result '' '') $(result true '') $(result '' true)"
+check "each workflow with a schedule is told when it is cancelled" \
+	"$(grep -lE '^  schedule:' "$WORKFLOWS"/*.yml | xargs sed -n 's/^name: //p' | sort)" \
+	"$(sed -n 's/^    workflows: \[\(.*\)\]$/\1/p' "$WORKFLOWS/cancelled-is-failed.yml" | sed 's/, */\n/g' | sort)"
 # What the caller lists, and what a job can say: with an entry in only one of them, a job
 # would always, or never, get its second try. As `job entry`
 all=$(sed -n '/jobs: &all >-$/,/^        }$/p' "$WORKFLOWS/container-pins.yml" | sed 1d)

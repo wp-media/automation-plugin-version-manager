@@ -6,7 +6,8 @@ name: Container pins (one try)
 # A job says that it succeeded with an output of its matrix entry's name, set by its last
 # step. Each step has a time limit, and the job a longer one (self-test.sh adds them up): a
 # step that hangs then ends as a failure, and what follows it still runs. A job at its own
-# limit ends as cancelled, and so does the run, even if the second try is good.
+# limit makes the whole run cancelled, whatever follows (tried 2026-12-29). Only the runner's
+# own set-up and clean-up can still lead to that; cancelled-is-failed.yml tells it.
 
 on:
   workflow_call:
