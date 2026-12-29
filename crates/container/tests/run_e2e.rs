@@ -376,6 +376,60 @@ async fn what_podmans_settings_add_is_told() {
     nothing_is_left(&engine, "added").await;
 }
 
+/// Places that every container has, with something of this machine: one that
+/// looks alike must not count as the container's own.
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn what_podmans_settings_put_over_its_own_places_is_told() {
+    const NAME: &str = "what_podmans_settings_put_over_its_own_places_is_told";
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    // A remote Podman does not take `volumes` from the settings on this side
+    let which = ["version", "--format", "{{if .Server}}remote{{end}}"];
+    if engine.kind() != Kind::Podman
+        || !Path::new("/dev/shm").is_dir()
+        || ask(&engine, &which).await.as_deref() == Ok("remote")
+    {
+        return;
+    }
+    if let Some(place) = std::env::var_os(CHILD) {
+        // Or the runtime itself refuses it, as runc does below /proc
+        match engine.start(&image(&engine).await, Limits::of(None)).await {
+            Ok(container) => {
+                let added = container.added_mounts().iter();
+                let added: Vec<_> = added.map(|it| it.as_str().to_string()).collect();
+                println!("added: {added:?}");
+                assert!(added.iter().any(|it| **it == *place), "{added:?}");
+                container.finish().await;
+            }
+            Err(error) => println!("refused: {error}"),
+        }
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    let settings = folder.path().join("containers.conf");
+    for (from, place) in [
+        ("/proc", "/proc"),
+        ("/proc/fs", "/proc/fs"),
+        ("/dev/shm", "/proc/fs"),
+        ("/dev/shm", "/sys/block"),
+        ("/etc/hostname", "/dev/console"),
+        ("/sys/fs/cgroup", "/sys/fs/cgroup"),
+        ("/dev/shm", "/sys/fs/cgroup"),
+    ] {
+        let setting = format!("[containers]\nvolumes = [\"{from}:{place}\"]\n");
+        std::fs::write(&settings, setting).expect("the settings");
+        let mut copy = this_test(NAME);
+        copy.env(CHILD, place).env("CONTAINERS_CONF", &settings);
+        let done = copy.output().expect("a copy of this test");
+        let said = [done.stdout, done.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(done.status.success(), "{from} at {place}: {said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
+    nothing_is_left(&engine, "over its own places").await;
+}
+
 /// The places of Podman's own empty mounts, where a folder of this machine that
 /// is in memory too could not be told from them.
 #[tokio::test]

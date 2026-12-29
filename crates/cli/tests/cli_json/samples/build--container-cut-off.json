@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "container_failed",
+    "message": "'Cleaning previous artifacts' was cut off: the connection to the engine ended before the command did. A relay or proxy in between does that, such as the one of Windows from 127.0.0.1 to WSL 2: connect without it (an ssh:// address), or run apvm where the engine runs",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ 1784bab"
+    },
+    {
+      "kind": "container_image",
+      "message": "Making the build image, once: about 90 MB to download, 370 MB of disk while it is made, 210 MB kept by docker (apvm container clean removes it)"
+    },
+    {
+      "kind": "hint",
+      "message": "Or use --no-container: it builds on this machine, with your permissions"
+    }
+  ]
+}

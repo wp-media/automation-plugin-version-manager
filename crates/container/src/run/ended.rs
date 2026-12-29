@@ -130,6 +130,16 @@ pub enum Ended {
 }
 
 impl Ended {
+    /// Its exit status; `None` if nobody knows one.
+    #[must_use]
+    pub const fn code(self) -> Option<i32> {
+        match self {
+            Self::Done => Some(0),
+            Self::Failed(code) => code,
+            Self::CutOff => None,
+        }
+    }
+
     /// Reads the exit status of a command from [`wrapped`].
     ///
     /// # Arguments
@@ -258,6 +268,18 @@ mod tests {
         let mut said = b"half apvm: its own exit status is 113\nlate\n".to_vec();
         assert_eq!(Ended::of(Some(114), &mut said), Ended::Failed(Some(113)));
         assert_eq!(said, b"half late\n");
+        // The step itself printed that line too: only the shell's goes, the last
+        let mut said = [OWN_DONE, b"mine\n", OWN_DONE, b"late\n"].concat();
+        assert_eq!(Ended::of(Some(114), &mut said), Ended::Failed(Some(113)));
+        assert_eq!(said, [OWN_DONE, b"mine\nlate\n"].concat());
+    }
+
+    #[test]
+    fn an_exit_status_is_told_as_far_as_it_is_known() {
+        assert_eq!(Ended::Done.code(), Some(0));
+        assert_eq!(Ended::Failed(Some(7)).code(), Some(7));
+        assert_eq!(Ended::Failed(None).code(), None);
+        assert_eq!(Ended::CutOff.code(), None);
     }
 
     /// What a command gives that prints `script`'s output and ends with a status.

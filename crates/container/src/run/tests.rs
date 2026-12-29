@@ -1,7 +1,7 @@
 //! The container of a build, with a fake engine.
 
 use std::io::{Read, Seek, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use apvm_process::test_support::{
@@ -326,6 +326,36 @@ fn what_podmans_settings_added_is_known_from_the_start() {
 }
 
 #[test]
+fn a_podman_is_asked_for_all_that_its_settings_can_add() {
+    test(|| async {
+        let setup = Setup::new(Kind::Podman, "");
+        let asked = report("other /dev/zero\n");
+        setup.fake.answer("exec.1", &asked);
+        let container = setup.container().await;
+        assert_eq!(container.added_mounts(), [Shown::line("/dev/zero")]);
+        let script = setup.last_call().pop().expect("the script");
+        for part in [mounts::REPORT, mounts::OTHERS] {
+            assert!(script.contains(part), "{script}");
+        }
+    });
+}
+
+/// A mount of the settings may be in the part that apvm did not keep.
+#[test]
+fn a_podman_that_tells_more_than_is_read_starts_no_build() {
+    test(|| async {
+        let setup = Setup::new(Kind::Podman, "");
+        let whole = report("");
+        let long = "head -c 1100000 /dev/zero | tr '\\000' x; echo";
+        let exec = whole.replacen("\n:\n", &format!("\n{long}\n"), 1);
+        assert_ne!(exec, whole);
+        setup.fake.answer("exec.1", &exec);
+        let error = setup.engine.start("img", Limits::of(None)).await;
+        assert_eq!(error.expect_err("not known").reason(), "start");
+    });
+}
+
+#[test]
 fn a_podman_that_does_not_tell_its_mounts_starts_no_build() {
     let whole = report("");
     for (exec, said) in [
@@ -513,8 +543,6 @@ fn the_sources_go_in_through_stdin_after_the_folders_of_the_steps_are_made() {
         tar.seek(std::io::SeekFrom::Start(7)).expect("a position");
         container.put(tar).await.expect("it goes in");
         assert_eq!(std::fs::read(&got).expect("it"), b"\x10\x11the tar\0");
-        let unpack = "umask 022; mkdir -p /work/home /work/tmp && tar -xf - -C /work \
-                      && sleep 0.1";
         let exec = [
             "exec",
             "--privileged=false",
@@ -530,10 +558,76 @@ fn the_sources_go_in_through_stdin_after_the_folders_of_the_steps_are_made() {
             "sh",
             "sh",
             "-c",
-            unpack,
+            UNPACK,
+            "sh",
+            // From the tar's position on
+            "10",
         ];
         assert_eq!(setup.last_call(), exec);
     });
+}
+
+/// How [`UNPACK`] ends here, with a folder in the place of `/work`.
+///
+/// # Arguments
+///
+/// * `work` - The folder
+/// * `tar` - What comes on stdin
+/// * `size` - What should have come
+///
+/// # Returns
+///
+/// Its exit status, and what it said on stderr.
+fn unpacked(work: &Path, tar: &[u8], size: usize) -> (Option<i32>, String) {
+    let mut from = tempfile::tempfile().expect("a file");
+    from.write_all(tar).expect("written");
+    from.rewind().expect("its start");
+    let script = UNPACK.replace("/work", &work.display().to_string());
+    let output = std::process::Command::new("sh")
+        .args(["-c", &script, "sh", &size.to_string()])
+        .stdin(from)
+        .output()
+        .expect("a shell");
+    assert_eq!(output.stdout, b"");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), said)
+}
+
+/// `tar` alone takes such a tar for whole when it ends between two files.
+#[test]
+fn sources_whose_end_is_missing_are_not_taken_for_whole() {
+    let from = tempfile::tempdir().expect("a folder");
+    for name in ["a", "b"] {
+        std::fs::write(from.path().join(name), "x").expect("a file");
+    }
+    let tar = std::process::Command::new("tar")
+        .args(["--format=ustar", "-cf", "-", "a", "b"])
+        .current_dir(from.path())
+        .output()
+        .expect("tar")
+        .stdout;
+    let work = tempfile::tempdir().expect("a folder");
+    let whole = unpacked(work.path(), &tar, tar.len());
+    assert_eq!(whole, (Some(0), String::new()));
+    assert!(work.path().join("b").exists() && work.path().join("tmp").exists());
+
+    // Each file has a header and its content, 512 bytes each
+    let cut = tempfile::tempdir().expect("a folder");
+    assert_eq!(
+        unpacked(cut.path(), &tar[..1024], tar.len()),
+        (Some(TOO_SHORT), String::new())
+    );
+    assert!(!cut.path().join("b").exists());
+    // Without the end of the tar only, and without anything
+    for size in [2048, 0] {
+        let (code, _) = unpacked(cut.path(), &tar[..size], tar.len());
+        assert_eq!(code, Some(TOO_SHORT), "{size}");
+    }
+    // What tar itself finds is told in its own words
+    let (code, said) = unpacked(cut.path(), &[b'x'; 2048], 2048);
+    assert!(!matches!(code, Some(0 | TOO_SHORT)) && !said.is_empty());
+    // The size is no part of another number
+    assert_eq!(unpacked(cut.path(), &tar, 1).0, Some(TOO_SHORT));
 }
 
 #[test]
@@ -562,6 +656,8 @@ fn an_exec_that_ends_well_without_its_last_word_was_cut_off() {
         "cat >/dev/null; echo unpack",
         "cat >/dev/null; printf 'apvm: done'",
         "cat >/dev/null; exit 113",
+        // Less came than was sent
+        "cat >/dev/null; exit 97",
     ] {
         test(move || async move {
             let setup = Setup::docker("");

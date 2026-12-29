@@ -709,7 +709,7 @@ pub(super) struct Captured {
 }
 
 impl From<Ran> for Captured {
-    /// A step in a container. One that was cut off has no exit status.
+    /// A step in a container.
     fn from(ran: Ran) -> Self {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         Self {
@@ -717,11 +717,7 @@ impl From<Ran> for Captured {
                 success: ran.ended == Ended::Done,
                 stdout: text(&ran.stdout),
                 stderr: text(&ran.stderr),
-                exit_code: match ran.ended {
-                    Ended::Done => Some(0),
-                    Ended::Failed(code) => code,
-                    Ended::CutOff => None,
-                },
+                exit_code: ran.ended.code(),
             },
             stderr_cut: ran.stderr_cut,
         }

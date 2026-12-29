@@ -35,7 +35,7 @@ mod unlimited;
 mod volumes;
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek};
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -101,12 +101,33 @@ const WITHOUT_NAMESPACES: [&str; 3] = [
 /// The programs of the image, as `--unsetenv-all` drops the image's own.
 const IMAGE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Makes the `HOME` and `TMPDIR` of the steps and unpacks the sources. The
-/// pause: also a small tar is still at work when the engine's program has passed
-/// on the end of its stdin, so a relay that then ends the connection
+/// Makes the `HOME` and `TMPDIR` of the steps and unpacks the sources; its
+/// argument is their size.
+///
+/// `tar` takes a tar that ends between two files for whole, so `dd` counts what
+/// comes; its report is caught, and what `tar` says goes to stderr. Too little
+/// ends with [`TOO_SHORT`], also when `tar` noticed it, unless `dd` got rid of
+/// less than came, or was killed for it: then `tar` failed by itself.
+///
+/// The pause: also a small tar is still at work when the engine's program has
+/// passed on the end of its stdin, so a relay that then ends the connection
 /// ([`CUT_OFF`]) is noticed before the first step.
-const UNPACK: &str = "umask 022; mkdir -p /work/home /work/tmp && tar -xf - -C /work \
-                      && sleep 0.1";
+const UNPACK: &str = r#"umask 022; mkdir -p /work/home /work/tmp || exit
+came=$({ LC_ALL=C dd bs=65536 | tar -xf - -C /work 2>&3; } 3>&2 2>&1)
+status=$?
+case $came in
+*" out
+$1 byte"*) [ $status != 0 ] || exec sleep 0.1 ;;
+*"dd: "*) ;;
+*" out
+"*) status=0 ;;
+esac
+[ $status = 0 ] || exit $status
+exit 97"#;
+
+/// How [`UNPACK`] ends when not all of the sources came. No program in it has
+/// this exit status.
+const TOO_SHORT: i32 = 97;
 
 /// When process 1 ends a container that apvm did not end itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,7 +435,13 @@ impl Container {
     /// [`Error::Start`] when it does not tell: then nobody knows what a step
     /// could reach.
     async fn look_around(&self) -> Result<(Vec<Shown>, Unlimited)> {
-        let script = [mounts::REPORT, unlimited::REPORT, "\nexit 0"].concat();
+        let script = [
+            mounts::REPORT,
+            mounts::OTHERS,
+            unlimited::REPORT,
+            "\nexit 0",
+        ]
+        .concat();
         let mut report = self.command(&[], &["sh", "-c", &script], Proof::Word);
         let report = apvm_process::output_tail(&mut report, REPORT_KEPT);
         let said = match timeout(READY_LIMIT, report).await {
@@ -505,16 +532,24 @@ impl Container {
     ///
     /// As [`Self::failure`], or [`Error::Start`] when the tar cannot be read
     /// or unpacked.
-    pub async fn put(&mut self, tar: File) -> Result<()> {
-        let mut unpack = self.command(&["-i"], &["sh", "-c", UNPACK], Proof::Word);
-        let (ended, said) = match apvm_process::feed(&mut unpack, tar).await {
+    pub async fn put(&mut self, mut tar: File) -> Result<()> {
+        let unknown = Ended::Failed(None);
+        let fed = match left_in(&mut tar) {
+            Ok(size) => {
+                let unpack = ["sh", "-c", UNPACK, "sh", &size.to_string()];
+                let mut unpack = self.command(&["-i"], &unpack, Proof::Word);
+                apvm_process::feed(&mut unpack, tar).await
+            }
+            Err(error) => Err(error),
+        };
+        let (ended, said) = match fed {
             Ok(mut done) => match answered(&mut done) {
                 Ended::Done => return Ok(()),
                 // Told with the words of this error
-                Ended::CutOff => (Ended::Failed(None), Shown::text(CUT_OFF)),
+                Ended::CutOff | Ended::Failed(Some(TOO_SHORT)) => (unknown, Shown::text(CUT_OFF)),
                 ended => (ended, message(&done)),
             },
-            Err(error) => (Ended::Failed(None), Shown::text(&error.to_string())),
+            Err(error) => (unknown, Shown::text(&error.to_string())),
         };
         let reason = self.failure("copying the sources in", ended).await;
         Err(reason.unwrap_or_else(|| Error::Start {
@@ -792,6 +827,22 @@ fn run_args(
         .chain(limits.arguments())
         .chain([String::from("/work")])
         .collect()
+}
+
+/// How many bytes a file has from its current position on.
+///
+/// # Arguments
+///
+/// * `file` - The file
+///
+/// # Errors
+///
+/// When it cannot tell.
+fn left_in(file: &mut File) -> io::Result<u64> {
+    Ok(file
+        .metadata()?
+        .len()
+        .saturating_sub(file.stream_position()?))
 }
 
 /// The name in the answer of `find -print0`, if it is a single one that can be

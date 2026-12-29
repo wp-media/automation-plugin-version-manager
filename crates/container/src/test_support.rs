@@ -220,7 +220,7 @@ const BUILDS: [(&str, &str); 6] = [
         r##"for last; do :; done
         case "$*" in
             *" apvm-image-"*)
-                if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; else echo PATH=/bin; fi
+                if [ "$2" = -i ]; then cat >/dev/null; elif [ "$last" != env ]; then echo php; echo 'apvm: 4 bytes' >&2; else echo PATH=/bin; fi
                 echo 'apvm: done' >&2
                 exit 0 ;;
             *mountinfo*) cat "$state/mounts"; printf 'apvm: done'; exit 113 ;;

@@ -96,7 +96,7 @@ pub enum Error {
     },
 
     /// A container did not start.
-    #[error("the container could not be started: {detail}")]
+    #[error("the container could not be started: {detail}{}", start_advice(detail))]
     Start {
         /// The engine.
         engine: Kind,
@@ -384,6 +384,24 @@ fn access_advice(system: &str) -> &'static str {
     }
 }
 
+/// The line that follows the engine's message in [`Error::Start`], with the
+/// newline before it; empty when there is nothing to advise.
+///
+/// Podman refuses its own setting `mounts` where apvm mounts something itself
+/// (`isolation` in `run.rs`), and names neither.
+///
+/// # Arguments
+///
+/// * `detail` - What the engine said
+fn start_advice(detail: &Shown) -> &'static str {
+    if detail.as_str().contains("duplicate mount destination") {
+        "\nA line of 'mounts' in containers.conf puts something in a place where apvm has a \
+         folder of the container's own: take it out, and try again"
+    } else {
+        ""
+    }
+}
+
 /// Paths with commas between them; of more than five the first ones and their
 /// number.
 ///
@@ -486,6 +504,23 @@ mod tests {
     /// The first part of a text and `detail()` as shown, and the rest.
     fn with_detail(before: &str, after: &str) -> String {
         format!("{before}it\\u{{1b}}[2J says\nno{after}")
+    }
+
+    /// Podman's words do not tell where the other mount comes from.
+    #[test]
+    fn a_setting_in_the_place_of_a_folder_of_apvms_is_named() {
+        let start = |said| Error::Start {
+            engine: Kind::Podman,
+            detail: Shown::text(said),
+        };
+        assert_eq!(
+            start("Error: /dev/shm: duplicate mount destination").to_string(),
+            "the container could not be started: Error: /dev/shm: duplicate mount destination\n\
+             A line of 'mounts' in containers.conf puts something in a place where apvm has a \
+             folder of the container's own: take it out, and try again"
+        );
+        let other = start("Error: /mnt: no such mount").to_string();
+        assert!(!other.contains("containers.conf"), "{other}");
     }
 
     #[test]

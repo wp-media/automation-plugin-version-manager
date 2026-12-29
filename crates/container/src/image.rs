@@ -341,20 +341,29 @@ impl<'a> Making<'a> {
     ///
     /// # Returns
     ///
-    /// A tar, in a file without a name: it is gone with apvm.
-    async fn take_php(&self, held: &Held, most: u64) -> Result<File> {
+    /// A tar, in a file without a name: it is gone with apvm. And its size.
+    ///
+    /// # Errors
+    ///
+    /// Also when its end is missing. The last word of the script does not tell:
+    /// it comes on stderr, which an engine may pass on before the end of stdout.
+    async fn take_php(&self, held: &Held, most: u64) -> Result<(File, u64)> {
         let mut tar = tempfile::tempfile().map_err(|e| self.failed_here(&e))?;
         let to = tar.try_clone().map_err(|e| self.failed_here(&e))?;
         let mut command = held.exec(&[], &["sh", "-c", PHP_OUT]);
         let saved = apvm_process::save(&mut command, to, most).await;
         let saved = saved.map_err(|e| self.failed_here(&e))?;
-        self.ran_to_its_end(&Output {
+        let output = Output {
             status: saved.status,
             stdout: Vec::new(),
             stderr: saved.stderr,
-        })?;
+        };
+        self.ran_to_its_end(&output)?;
+        if recipe::size_in(&String::from_utf8_lossy(&output.stderr)) != Some(saved.size) {
+            return Err(self.failed(CUT_OFF));
+        }
         tar.rewind().map_err(|e| self.failed_here(&e))?;
-        Ok(tar)
+        Ok((tar, saved.size))
     }
 
     /// Makes the image of a PHP of a container of the base.
@@ -362,10 +371,13 @@ impl<'a> Making<'a> {
     /// # Arguments
     ///
     /// * `held` - The container
-    /// * `php` - What [`Self::take_php`] took
+    /// * `php` - What [`Self::take_php`] took. The script checks its size once
+    ///   more, as its end may be lost on the way in too
     /// * `part` - The image
-    async fn fill_php(&self, held: &Held, php: File, part: Part) -> Result<()> {
-        let mut command = held.exec(&["-i"], &["sh", "-c", PHP_IN]);
+    async fn fill_php(&self, held: &Held, php: (File, u64), part: Part) -> Result<()> {
+        let (php, size) = php;
+        let size = size.to_string();
+        let mut command = held.exec(&["-i"], &["sh", "-c", PHP_IN, "sh", &size]);
         let fed = apvm_process::feed(&mut command, php).await;
         self.ran_to_its_end(&fed.map_err(|e| self.failed_here(&e))?)?;
         self.commit(held, part).await
