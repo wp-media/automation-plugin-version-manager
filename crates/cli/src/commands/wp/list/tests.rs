@@ -541,16 +541,16 @@ fn a_lock_waited_for_in_vain_tells_what_to_check_before_it_is_removed() {
     };
     assert_eq!(
         advice(Some("qa@laptop"), Some(42)),
-        "unlock: only if that run was interrupted: check that its apvm (pid 42 of 'qa@laptop') \
+        "unlock: only if that run was interrupted: check that its process (pid 42 of 'qa@laptop') \
          has ended and that no WP-CLI command of it still runs on the server, then run: apvm \
          site unlock shop; otherwise wait (the next run removes a lock not refreshed for 30 \
          minutes)"
     );
     // A holder that says less, or nothing.
     for (by, pid, named) in [
-        (Some("qa@laptop"), None, "its apvm (of 'qa@laptop') has"),
-        (None, Some(42), "its apvm (pid 42) has"),
-        (None, None, "its apvm has"),
+        (Some("qa@laptop"), None, "its process (of 'qa@laptop') has"),
+        (None, Some(42), "its process (pid 42) has"),
+        (None, None, "its process has"),
     ] {
         let line = advice(by, pid);
         assert!(line.contains(named), "{line}");

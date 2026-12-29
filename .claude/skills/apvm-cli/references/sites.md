@@ -513,12 +513,15 @@ Removed the lock of site 'shop'.
 `diagnose:` prints (`--json`: a `hint`):
 
 ```
-unlock: only if that run was interrupted: check that its apvm (pid 42 of 'qa@laptop') has ended and that no WP-CLI command of it still runs on the server, then run: apvm site unlock shop; otherwise wait (the next run removes a lock not refreshed for 30 minutes)
+unlock: only if that run was interrupted: check that its process (pid 42 of 'qa@laptop') has ended and that no WP-CLI command of it still runs on the server, then run: apvm site unlock shop; otherwise wait (the next run removes a lock not refreshed for 30 minutes)
 ```
 
 apvm cannot tell an interrupted run from a working one, and without its lock
-two runs change the site at once: do not unlock unchecked. No such line when
-the lock changed hands just now or is not the site identity's.
+two runs change the site at once: do not unlock unchecked. The line names the
+run that held the lock last, which may have taken it during the wait; without
+its pid or name when the lock's file has none or a name apvm would not write.
+No such line when the lock was gone when it was to be read, or is not the site
+identity's.
 
 ### After Ctrl-C
 
@@ -526,7 +529,8 @@ apvm cleans nothing up when Ctrl-C (or a kill) ends it during an upload or a
 change, and the server may still finish the command it was sent. These stay:
 
 - **the site's lock:** check as above, then `apvm site unlock <ID>` and
-  `apvm wp list -s <ID>`, and run the command again; or wait 30 minutes;
+  `apvm wp list -s <ID>`, and run the command again; or wait 30 minutes
+  (not on [f2fs and FreeBSD's UFS](#site-unlock): unlock it there);
 - **an install's staging folder** on the server, `<remote_tmp_dir>/apvm.*`:
   an install on that site a day or more later removes it;
 - **`apvm-ssh-*` folders** in this machine's temporary directory (ssh's
@@ -1918,10 +1922,13 @@ Each pass over the sites (one per phase: a change probes and plans, then
 applies; `wp run` probes, then runs) opens with `pass: N site(s): <ids>`
 and closes with `pass: N done, N failed` (that pass's sites, not the
 run's result). An install writes `build started` where its build starts, then
-an approval given at the prompt. A log that just stops, without the last pass's
-`pass: N done, N failed` or a `failed:` line, is of a run that was interrupted
-or still works: after `build started` in the build; right after the first
-closing `pass:` line, at the plan's question. Every report
+an approval given at the prompt, before that code runs; `advice: …` lines
+follow only when the build ended. A change that ends before it applies ends its
+log with `dry run: nothing changed`, `declined: nothing changed` or
+`failed: …`; one that applied, with a second closing `pass:` line. Without
+any of these it was interrupted, or still works: with `build started` in the
+build or at a question after it, else while it planned or at the plan's
+question; in a second pass, while it applied. Every report
 names its log (`Log: <path>`, `"log"` in `--json`); a run that fails
 before its report ends the log with `failed: <code>: <message>` and
 prints `Log: <path>` on stderr. A log that cannot be written is a `warn`

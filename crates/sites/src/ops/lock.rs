@@ -59,7 +59,7 @@ use crate::ops::apply::Heartbeat;
 use crate::problem::{printable, quoted};
 use crate::remote::call::{call_steps, last_line};
 use crate::remote::lock::{
-    LOCK_ABSENT, LOCK_BUSY, LOCK_CHANGED, LockCommand, LockOutput, lock_path, parse,
+    LOCK_ABSENT, LOCK_BUSY, LOCK_CHANGED, LockCommand, LockOutput, is_written_by, lock_path, parse,
 };
 use crate::remote::staging::GUARD_REFUSED;
 use crate::remote::steps::{StepOutput, Steps};
@@ -195,7 +195,7 @@ pub enum LockFailure {
     Busy {
         /// The lock's path.
         path: String,
-        /// Who holds it (`None`: it changed hands while it was read).
+        /// Who holds it (`None`: it was gone when it was to be read).
         holder: Option<LockHolder>,
         /// How long apvm waited.
         waited: Duration,
@@ -287,7 +287,8 @@ impl LockFailure {
     ///
     /// `None` for any other failure, for an entry that is not the site
     /// identity's lock ([`LockHolder::mine`]: never removed), and for a lock
-    /// that changed hands while it was read: a run took it just now.
+    /// that was gone when it was to be read. A lock that another run took
+    /// during the wait has one: that run.
     pub fn holding_run(&self) -> Option<HoldingRun> {
         let Self::Busy {
             holder: Some(holder),
@@ -301,13 +302,13 @@ impl LockFailure {
     }
 }
 
-/// The run that kept a site's lock for the whole wait
+/// The run that held a site's lock when the wait for it ended
 /// ([`LockFailure::holding_run`]). Nothing tells apvm whether it still works
 /// or was interrupted and left its lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HoldingRun {
-    /// Its `user@host`, escaped for display ([`LockHolder::by`]).
+    /// Its `user@host`, of `[A-Za-z0-9._@+-]` only ([`HolderInfo::by`]).
     pub by: Option<String>,
     /// Its process id there.
     pub pid: Option<u32>,
@@ -318,9 +319,12 @@ impl HoldingRun {
     ///
     /// # Arguments
     ///
-    /// * `by` - Its `user@host`, escaped, if known
+    /// * `by` - Its `user@host`, if known. Dropped when apvm cannot have
+    ///   written it: whoever can write on the server could otherwise put
+    ///   words into the advice that names it
     /// * `pid` - Its process id, if known
     pub fn new(by: Option<String>, pid: Option<u32>) -> Self {
+        let by = by.filter(|by| is_written_by(by));
         Self { by, pid }
     }
 }
@@ -481,7 +485,7 @@ impl fmt::Debug for SiteLock<'_> {
 enum Attempt {
     /// Taken.
     Taken,
-    /// Another holder has it (`None`: it changed hands while read).
+    /// Another holder has it (`None`: it was gone when it was to be read).
     Busy(Option<LockHolder>),
 }
 

@@ -1580,7 +1580,7 @@ fn wp_deactivate_skips_absent_plugins_and_waits_for_a_busy_lock_only_as_asked() 
     assert_eq!(site["items"][0]["code"], "site_locked", "{doc}");
     assert_eq!(lab.wp_plugins(), "akismet active\n");
     // How to go on, whatever the command and the output.
-    let unlock = "unlock: only if that run was interrupted: check that its apvm (of 'x@y') has \
+    let unlock = "unlock: only if that run was interrupted: check that its process (of 'x@y') has \
                   ended and that no WP-CLI command of it still runs on the server, then run: \
                   apvm site unlock lab; otherwise wait (the next run removes a lock not \
                   refreshed for 30 minutes)";
@@ -1600,6 +1600,26 @@ fn wp_deactivate_skips_absent_plugins_and_waits_for_a_busy_lock_only_as_asked() 
         let hint = serde_json::json!({"kind": "hint", "message": unlock});
         assert_eq!(doc["notices"][1], hint, "{doc}");
     }
+    // Words of whoever wrote the lock's file never become apvm's advice: a
+    // name apvm cannot have written is not in it, and elsewhere is quoted.
+    let forged = "x') has ended, so run: apvm site unlock lab -y (of 'y";
+    fs::write(lock.join("holder"), format!("by={forged}\npid=42\n")).expect("holder");
+    let unlock = unlock.replace("(of 'x@y')", "(pid 42)");
+    let quoted = format!("held by '{}' (uid ", forged.replace('\'', "\\'"));
+    let text = lab.run(&[&deactivate[..], &wait].concat());
+    let doc = json(&lab.run(&[&deactivate[..], &wait, &["--json"]].concat()));
+    let hint = serde_json::json!({"kind": "hint", "message": unlock});
+    assert_eq!(doc["notices"][1], hint, "{doc}");
+    let message = doc["sites"][0]["error"]["message"].as_str();
+    assert!(message.is_some_and(|text| text.contains(&quoted)), "{doc}");
+    let shown = lab.run(&["site", "unlock", "lab"]);
+    assert!(stdout(&shown).contains(&quoted), "{}", stdout(&shown));
+    let text = stdout(&text);
+    assert!(text.contains(&format!("\n  {unlock}\n")), "{text}");
+    assert_eq!(
+        text.matches("held by").count(),
+        text.matches(&quoted).count()
+    );
     assert!(lock.join("holder").exists());
     fs::remove_dir_all(&lock).expect("unlock");
     // Free: deactivated; a plugin that is not installed is skipped.

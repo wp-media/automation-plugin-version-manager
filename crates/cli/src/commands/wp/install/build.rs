@@ -131,7 +131,7 @@ pub trait Packager {
     ///
     /// * `note` - Takes the build's run log lines: an approval given at the
     ///   prompt before anything of that code runs, as a run interrupted
-    ///   during the build writes nothing more
+    ///   during the build writes nothing more; its advice once it ended
     ///
     /// # Errors
     ///

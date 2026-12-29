@@ -566,10 +566,10 @@ async fn until_report<E: Engine>(
     };
     found.build = engine.take_build();
     console.notices.append(&mut found.build.notices);
+    if let (Some(log), Some(line)) = (&log, end_note(&finish)) {
+        log.note(&line);
+    }
     if let Err(failure) = &finish {
-        if let Some(log) = &log {
-            log.note(&failure_note(failure));
-        }
         advise(&text::failure_advice(failure), console);
     }
     let log = log.and_then(|log| finish_log(log, console));
@@ -591,6 +591,26 @@ fn advise(advice: &[text::Advice], console: &mut Console<'_>) {
         (console.err)(&format!("{message}\n"));
     }
     note_advice(advice, console);
+}
+
+/// The run log's last line, which tells a run that ended before its apply
+/// from one that was interrupted: [`failure_note`], `dry run: nothing
+/// changed` or `declined: nothing changed` (at any question about the plan).
+///
+/// # Arguments
+///
+/// * `finish` - How the run ended
+///
+/// # Returns
+///
+/// `None` for an applied run, whose log ends with its last pass.
+fn end_note(finish: &Result<Finish, Failure>) -> Option<String> {
+    match finish {
+        Err(failure) => Some(failure_note(failure)),
+        Ok(Finish::DryRun(..)) => Some("dry run: nothing changed".into()),
+        Ok(Finish::Aborted) => Some("declined: nothing changed".into()),
+        Ok(Finish::Applied(..)) => None,
+    }
 }
 
 /// The run log's last line for a run that failed before its report (a

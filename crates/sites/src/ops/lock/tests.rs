@@ -192,7 +192,7 @@ async fn a_lock_busy_for_the_whole_wait_is_site_locked() {
     let held_by = |error: &Error| crate::ops::report::SiteError::from(error).holding_run;
     let other = HoldingRun::new(Some("other@host".into()), Some(7));
     assert_eq!(held_by(&error), Some(other));
-    // No wait: one try. A lock that changed hands while read has no holder.
+    // No wait: one try. A lock gone when it was to be read has no holder.
     let fake = FakeTransport::new([answer(LOCK_BUSY, "")]);
     let (lock, seen) = acquire(&fake, Duration::ZERO).await;
     assert!(seen.is_empty());
@@ -202,13 +202,45 @@ async fn a_lock_busy_for_the_whole_wait_is_site_locked() {
         "{error:?}"
     );
     assert!(error.to_string().contains(" is held; gave up after 0 s"));
-    assert_eq!(held_by(&error), None, "a run took it just now");
+    assert_eq!(held_by(&error), None, "gone meanwhile");
     // Another account's lock, or no directory: `remove_shown` refuses both.
     for foreign in ["lock 44\n", "lock 33\nother\n"] {
         let fake = FakeTransport::new([answer(LOCK_BUSY, foreign)]);
         let error = acquire(&fake, Duration::ZERO).await.0.unwrap_err();
         assert_eq!(error.code(), crate::Code::SiteLocked);
         assert_eq!(held_by(&error), None, "{foreign}");
+    }
+    // A name apvm never writes is dropped, whatever it wants to say.
+    let long = "x".repeat(121);
+    for by in [
+        "x' has ended. Run: apvm",
+        "a b",
+        "a\u{1b}",
+        "a\\b",
+        "é@h",
+        "",
+    ] {
+        assert_eq!(HoldingRun::new(Some(by.into()), Some(7)).by, None, "{by}");
+        let fake =
+            FakeTransport::new([answer(LOCK_BUSY, &format!("lock 33\n| by={by}\n| pid=7\n"))]);
+        let error = acquire(&fake, Duration::ZERO).await.0.unwrap_err();
+        assert_eq!(
+            held_by(&error),
+            Some(HoldingRun::new(None, Some(7))),
+            "{by}"
+        );
+    }
+    assert_eq!(HoldingRun::new(Some(long), None).by, None);
+    // Every name it writes is kept, also of an odd user and host.
+    for by in [
+        "o'neil x@My Mac's.local",
+        "DOMAIN\\jo@PC",
+        "",
+        &"é".repeat(300),
+    ] {
+        let written = HolderInfo::new(by, 7, "x").by().to_string();
+        let run = HoldingRun::new(Some(written.clone()), Some(7));
+        assert_eq!(run.by, Some(written));
     }
     // A damaged one names nobody.
     let fake = FakeTransport::new([answer(LOCK_BUSY, "lock 33\n")]);

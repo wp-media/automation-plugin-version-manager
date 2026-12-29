@@ -504,7 +504,7 @@ fn unlock_line(id: &str, run: &HoldingRun) -> String {
         false => format!(" ({})", named.join(" ")),
     };
     format!(
-        "unlock: only if that run was interrupted: check that its apvm{named} has ended and that \
+        "unlock: only if that run was interrupted: check that its process{named} has ended and that \
          no WP-CLI command of it still runs on the server, then run: apvm site unlock {id}; \
          otherwise wait (the next run removes a lock not refreshed for 30 minutes)"
     )

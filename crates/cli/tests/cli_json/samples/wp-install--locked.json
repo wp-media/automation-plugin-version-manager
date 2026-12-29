@@ -57,7 +57,7 @@
     },
     {
       "kind": "hint",
-      "message": "unlock: only if that run was interrupted: check that its apvm (pid 42 of 'qa@laptop') has ended and that no WP-CLI command of it still runs on the server, then run: apvm site unlock lab; otherwise wait (the next run removes a lock not refreshed for 30 minutes)"
+      "message": "unlock: only if that run was interrupted: check that its process (pid 42 of 'qa@laptop') has ended and that no WP-CLI command of it still runs on the server, then run: apvm site unlock lab; otherwise wait (the next run removes a lock not refreshed for 30 minutes)"
     }
   ]
 }
