@@ -35,16 +35,34 @@ stand_in() {
 	chmod +x "$WORK/bin/$1"
 }
 
-# call SCRIPT FUNCTION ARGUMENTS… — runs a function of a script; prints what it says, then
-# its status.
-call() {
+# functions_of SCRIPT — writes the functions of a script to a file and prints its path.
+functions_of() {
 	local file="$WORK/${1%.sh}-functions.sh"
 	# The script without its last part, which runs a command, and found from here
 	sed -e "s|\$(dirname -- \"\$0\")|$HERE|" -e '/^case "\${1:-}" in/,$d' -e '/^only_throwaway$/d' \
 		"$HERE/$1" >"$file"
+	echo "$file"
+}
+
+# call SCRIPT FUNCTION ARGUMENTS… — runs a function of a script; prints what it says, then
+# its status.
+call() {
+	local file
+	file=$(functions_of "$1")
 	# shellcheck disable=SC2016 # for the inner shell
 	PATH="$WORK/bin:$PATH" bash -c '. "$1"; shift; "$@"' "$1" "$file" "${@:2}" 2>&1 &&
 		echo "status 0" || echo "status $?"
+}
+
+# call_to_end SCRIPT FUNCTION ARGUMENTS… — like `call`, for a function that starts programs
+# in the background: also waits, however the function ends, until they have ended, so that
+# all they write is there. Status 124 if that takes a minute.
+call_to_end() {
+	local file
+	file=$(functions_of "$1")
+	# shellcheck disable=SC2016 # for the inner shell
+	PATH="$WORK/bin:$PATH" timeout -k 10 60 bash -c '. "$1"; shift; trap wait EXIT; "$@"' \
+		"$1" "$file" "${@:2}" 2>&1 && echo "status 0" || echo "status $?"
 }
 
 stand_in cargo <<'SH'
@@ -504,8 +522,9 @@ has "Windows: an extension that is not there" 'No extension' "$(NEVER=sodium com
 has "Windows: a file is missing" 'Two results' "$(compared 2 MINGW64_NT-10.0 another)"
 
 # --- windows.sh -------------------------------------------------------------------------
-has "in time" '^status 3$' "$(call windows.sh at_most 9 sh -c 'exit 3')"
-said=$(call windows.sh at_most 0.2 "$(type -P sleep)" 5)
+has "in time" '^status 3$' "$(call windows.sh at_most 60 sh -c 'exit 3')"
+# Far apart, for a busy machine; the program is stopped at once
+said=$(call windows.sh at_most 0.2 "$(type -P sleep)" 60)
 has "too slow" 'title=Too slow::more than 0.2 s' "$said"
 has "too slow: a failure" '^status 124$' "$said"
 
@@ -516,13 +535,16 @@ echo "$*" >>"$CALLS"
 case "$*" in *"hostname -I"*) echo "192.0.2.7 172.17.0.1" ;; *"iptables -I"*) exit "${NO_RULE:-0}" ;; esac
 SH
 export GITHUB_ENV="$WORK/github-env"
+# Each case has a file of its own. Docker is started in the background
+CALLS="$WORK/calls-rule"
 : >"$CALLS"
-has "Docker in WSL" '^status 0$' "$(call windows.sh start_docker)"
+has "Docker in WSL" '^status 0$' "$(call_to_end windows.sh start_docker)"
 check "Docker in WSL: its address" "DOCKER_HOST=tcp://192.0.2.7:2375" "$(cat "$GITHUB_ENV")"
 check "Docker in WSL: closed to containers, then started" "iptables dockerd " \
 	"$(sed -n 's/.*\(iptables\) -I INPUT -i docker0 -p tcp --dport 2375 -j DROP$/\1/p; s/.*-- \(dockerd\) .*/\1/p' "$CALLS" | tr '\n' ' ')"
+CALLS="$WORK/calls-no-rule"
 : >"$CALLS"
-has "Docker in WSL: no rule" '^status 1$' "$(NO_RULE=1 call windows.sh start_docker)"
+has "Docker in WSL: no rule" '^status 1$' "$(NO_RULE=1 call_to_end windows.sh start_docker)"
 check "Docker in WSL: no rule, no Docker" 0 "$(grep -c -- '-- dockerd' "$CALLS" || true)"
 
 # --- pins.sh ----------------------------------------------------------------------------
