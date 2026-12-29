@@ -812,22 +812,27 @@ async fn why_it_ended_is_known_before_its_many_files_are_removed() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     // It must end after all files are there. A slow machine needs more than
-    // 30 s for them, and gets a second try with more time
-    let run = async |seconds| {
+    // 30 s for them, and gets a second try with more time. A container that
+    // ended before its time gets none: that is a fault
+    let run = async |time: Duration| {
         let limits = Limits {
-            time: Duration::from_secs(seconds),
+            time,
             ..Limits::of(None)
         };
+        let started = Instant::now();
         let container = start_within(&engine, limits).await;
         let many = "seq 200000 | xargs touch; echo made; sleep 600";
         let (ended, out, _) = step(&container, "/work", many).await;
+        let took = started.elapsed();
+        println!("{ended:?} after {took:?} of {time:?}, said {out:?}");
+        assert!(took >= time, "it ended before its time");
         (container, ended, out)
     };
-    let (mut container, mut ended, mut out) = run(30).await;
+    let (mut container, mut ended, mut out) = run(Duration::from_secs(30)).await;
     if out != "made" {
         println!("not all files within 30 s: once more");
         container.finish().await;
-        (container, ended, out) = run(180).await;
+        (container, ended, out) = run(Duration::from_secs(180)).await;
     }
     assert_eq!(out, "made", "too slow for this test");
     let error = container.failure("npm ci", ended).await.expect("a reason");

@@ -2,10 +2,12 @@
 //! Ignored, and never for the engine of a development machine:
 //!
 //! ```text
-//! APVM_E2E_CONTAINER=docker cargo test -p apvm-core --lib real_tests -- --ignored --nocapture
+//! APVM_E2E_CONTAINER=docker APVM_E2E_THROWAWAY=1 cargo test -p apvm-core --lib real_tests -- --ignored --nocapture
 //! ```
 //!
 //! - `APVM_E2E_CONTAINER`: `docker` or `podman`; without it nothing runs.
+//! - `APVM_E2E_THROWAWAY=1`, elsewhere than in GitHub Actions: apvm makes its
+//!   images in that engine and removes older ones of its own.
 //! - `APVM_E2E_SYSTEM`: set to build on the system too, which needs the
 //!   plugins' tools, and to print each file that differs.
 //! - `APVM_E2E_PHP`: the lowest PHP the plugins are to need, such as the
@@ -62,8 +64,18 @@ fn print_differences(container: &Path, system: &Path) {
 }
 
 /// The engine to test with, if any is named.
-fn wanted() -> Option<Kind> {
+///
+/// # Panics
+///
+/// If the variable has another value, or this is no throwaway machine: the same
+/// rule as in `crates/container/tests/common/mod.rs`.
+pub(super) fn wanted() -> Option<Kind> {
     let name = std::env::var("APVM_E2E_CONTAINER").ok()?;
+    let is = |variable, value| std::env::var(variable).is_ok_and(|has| has == value);
+    assert!(
+        is("GITHUB_ACTIONS", "true") || is("APVM_E2E_THROWAWAY", "1"),
+        "not a throwaway machine: this makes and removes apvm's images"
+    );
     let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
     Some(kind.expect("APVM_E2E_CONTAINER is docker or podman"))
 }

@@ -536,11 +536,9 @@ const NO_TOKEN: &str = "! env | grep -qE 'fake-token|eC1hY2Nlc3MtdG9rZW46' && ! 
 #[test]
 #[ignore = "needs APVM_E2E_CONTAINER, an engine and the internet"]
 fn composer_finds_them_in_a_real_container() {
-    let Ok(engine) = std::env::var("APVM_E2E_CONTAINER") else {
+    let Some(kind) = super::super::real_tests::wanted() else {
         return;
     };
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == engine);
-    let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
     in_child(
         module_path!(),
         "composer_finds_them_in_a_real_container",

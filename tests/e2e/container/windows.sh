@@ -83,8 +83,9 @@ answers_docker() {
 }
 
 # start_docker — see the usage. Its address is the distribution's own: Windows' relay from
-# 127.0.0.1 ends a command's output when its input ends (F74 in the plan). No one else gets
-# to that network, and the machine goes with the job, so there is no TLS.
+# 127.0.0.1 ends a command's output when its input ends (F74 in the plan). There is no TLS:
+# only this machine is in that network, and its containers, some of which run code that
+# means harm, are kept out by a rule. The machine goes with the job.
 start_docker() {
 	local address
 	at_most 240 wsl --install "$DISTRIBUTION" --no-launch --web-download ||
@@ -94,8 +95,11 @@ start_docker() {
 	[ -n "$address" ] || fail "No address" "WSL's distribution has none"
 	address=$address:$DOCKER_PORT
 	in_wsl 'uname -a; export DEBIAN_FRONTEND=noninteractive
-		apt-get update -qq && apt-get install -y -qq docker.io >/dev/null
+		apt-get update -qq && apt-get install -y -qq docker.io iptables >/dev/null
 		systemctl disable --now docker.service docker.socket 2>/dev/null; true'
+	# Containers get to every address of the distribution by this interface. hostile/try.sh
+	# tries it
+	in_wsl "iptables -I INPUT -i docker0 -p tcp --dport $DOCKER_PORT -j DROP"
 	# WSL stops a distribution that nobody uses: this program stays in it
 	MSYS_NO_PATHCONV=1 nohup wsl -d "$DISTRIBUTION" -u root -- dockerd \
 		-H unix:///var/run/docker.sock -H "tcp://0.0.0.0:$DOCKER_PORT" --tls=false >"$STATE/dockerd.log" 2>&1 </dev/null &

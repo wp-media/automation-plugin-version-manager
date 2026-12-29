@@ -18,7 +18,8 @@
 #              keeps no more than before them.
 #   relayed ADDRESS  Builds with the Docker at ADDRESS, where a relay closes both ways when
 #              one ends (F74 in the plan), without the image and with it: apvm must say so,
-#              deliver nothing and keep no image. Removes the images.
+#              deliver nothing and keep no image. If the relay cuts nothing off any more, a
+#              warning, and the zip must be whole. Removes the images.
 #   clean      `apvm container clean`: the engine keeps what it did before the first build.
 #
 # Environment: APVM (target/debug/apvm), RUNNER_TEMP (all is kept below it).
@@ -33,6 +34,11 @@ WORK="$STATE/builds"
 # Commits of 2026-12, so that a build that fails is a fault of apvm's or of the internet's
 WP_ROCKET=540f24715bb89c345fbfa3d88f1d21491b014ef3
 IMAGIFY=94dd960feebdd2fa3fe35c44c6e9916ff333e2b6
+
+# Of their 1577 and 737 files at least so many: a build can end well and lack some. A few
+# more or less come with their libraries, which have no lock file
+WP_ROCKET_FILES=1500
+IMAGIFY_FILES=700
 
 # By how much the engine's data may differ, in bytes: its own databases grow and shrink
 SLACK=10000000
@@ -114,6 +120,12 @@ in_container() {
 		fail "Not in a container" "$(jq -c .container "$WORK/build.json")"
 }
 
+# on_system — whether the last build ran without a container.
+on_system() {
+	jq -e 'has("container") and .container == null' "$WORK/build.json" >/dev/null ||
+		fail "Not on the system" "$(jq -c .container "$WORK/build.json")"
+}
+
 # unpack ZIP FOLDER — unpacks into a new folder.
 unpack() {
 	rm -rf "$2"
@@ -129,11 +141,21 @@ new_repo() {
 }
 
 # cloned REPOSITORY COMMIT FOLDER — a clone of a public repository of wp-media at a commit.
+# GitHub is asked three times at most.
 cloned() {
+	local try
 	[ ! -d "$3" ] || return 0
 	new_repo "$3"
 	git -C "$3" remote add origin "https://github.com/wp-media/$1.git"
-	git -C "$3" fetch -q --depth 1 origin "$2"
+	for try in 1 2 3; do
+		! git -C "$3" fetch -q --depth 1 origin "$2" || break
+		if [ "$try" = 3 ]; then
+			# A later command would take it for a clone
+			rm -rf "$3"
+			fail "No clone" "$1 could not be fetched from GitHub"
+		fi
+		sleep 30
+	done
 	git -C "$3" checkout -q -b e2e FETCH_HEAD
 }
 
@@ -151,17 +173,21 @@ tell_disk() {
 	! is_linux || echo "$ENGINE keeps $(mb "$(kept)")"
 }
 
-# is_empty — whether the engine has no container of a build and no volume.
+# is_empty — whether the engine has no container of a build and no volume. One that does
+# not answer prints none either, so its status counts.
 is_empty() {
-	[ -z "$("$ENGINE" ps -aq --filter label=dev.apvm.container)$("$ENGINE" volume ls -q)" ]
+	local containers volumes
+	containers=$("$ENGINE" ps -aq --filter label=dev.apvm.container) || return 1
+	volumes=$("$ENGINE" volume ls -q) || return 1
+	[ -z "$containers$volumes" ]
 }
 
 # nothing_is_left AFTER — fails unless is_empty within 30 s.
 nothing_is_left() {
 	within 30 is_empty || {
-		"$ENGINE" ps -a
-		"$ENGINE" volume ls
-		fail "Something is left" "after $1"
+		"$ENGINE" ps -a || true
+		"$ENGINE" volume ls || true
+		fail "Something is left" "after $1, or $ENGINE does not answer: see above"
 	}
 	echo "nothing is left after $1"
 }
@@ -182,6 +208,19 @@ same_size() {
 	fi
 }
 
+# files FOLDER — prints the names of all files in it.
+files() {
+	(cd "$1" && find . -type f | LC_ALL=C sort)
+}
+
+# has_files FOLDER LEAST — prints how many files are in it; fails if there are fewer.
+has_files() {
+	local number
+	number=$(files "$1" | wc -l | tr -d ' ')
+	[ "$number" -ge "$2" ] || fail "Files are missing" "$1 has $number, not $2 or more"
+	echo "$number"
+}
+
 # plugins — see the usage.
 plugins() {
 	local zip
@@ -193,11 +232,13 @@ plugins() {
 	zip=$(build wp-rocket "commit:$WP_ROCKET" --container)
 	in_container
 	unpack "$zip" "$WORK/wp-rocket"
+	has_files "$WORK/wp-rocket" "$WP_ROCKET_FILES"
 	# Composer's own check of the PHP on a site: nothing in the zip needs a newer one
 	grep -F 70400 "$WORK/wp-rocket/wp-rocket/vendor/composer/platform_check.php"
 	zip=$(build imagify "commit:$IMAGIFY" --container)
 	in_container
 	unpack "$zip" "$WORK/imagify"
+	has_files "$WORK/imagify" "$IMAGIFY_FILES"
 	grep -F 'Plugin Name: Imagify' "$WORK/imagify/imagify/imagify.php"
 	nothing_is_left "two builds"
 }
@@ -217,11 +258,6 @@ image_composer() {
 		bin=$(cygpath -u "$bin")
 	fi
 	export PATH="$bin:$PATH"
-}
-
-# files FOLDER — prints the names of all files in it.
-files() {
-	(cd "$1" && find . -type f | LC_ALL=C sort)
 }
 
 # has_extension NAME — whether PHP has it.
@@ -247,6 +283,14 @@ add_extensions() {
 	done
 }
 
+# differences ARGUMENTS… — writes what diff finds to $WORK/diff. An error of diff's (2) is
+# not "no difference".
+differences() {
+	local status=0
+	diff "$@" >"$WORK/diff" || status=$?
+	[ "$status" -lt 2 ] || fail "Nothing was compared" "diff ended with $status: see above"
+}
+
 # both_ways PHP CLONE — builds a clone of WP Rocket in a container and here, and writes
 # what differs to $WORK/diff: nothing, if all is well. On Windows only the names count:
 # Composer writes some files in another way there. The others are printed.
@@ -257,21 +301,22 @@ both_ways() {
 	[ "$(jq -r .container.php "$WORK/build.json" | tr -d '\r')" = "$1" ] || fail "Another PHP" "not $1"
 	unpack "$zip" "$WORK/in-container"
 	zip=$(build wp-rocket HEAD --repo "$2" --no-container)
+	on_system
 	unpack "$zip" "$WORK/on-system"
 	if is_windows; then
 		files "$WORK/on-system" >"$WORK/on-system.txt"
 		files "$WORK/in-container" >"$WORK/in-container.txt"
-		diff "$WORK/on-system.txt" "$WORK/in-container.txt" >"$WORK/diff" || true
+		differences "$WORK/on-system.txt" "$WORK/in-container.txt"
 		diff -rq "$WORK/on-system" "$WORK/in-container" | head -20 || true
 	else
-		diff -r "$WORK/on-system" "$WORK/in-container" >"$WORK/diff" || true
+		differences -r "$WORK/on-system" "$WORK/in-container"
 	fi
 }
 
 # compare — see the usage. WP Rocket has no lock file: a library that is released between
 # the two builds makes a difference that is nobody's fault, and that is gone the next time.
 compare() {
-	local php try clone="$WORK/clone-rocket"
+	local php try number what="files" clone="$WORK/clone-rocket"
 	php=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
 	image_composer
 	add_extensions
@@ -288,7 +333,9 @@ compare() {
 			fail "Two results" "WP Rocket in a container is not what this machine builds"
 		echo "::warning title=Compared again::two results: a library released just now?"
 	done
-	echo "PHP $php: the same $(files "$WORK/on-system" | wc -l | tr -d ' ') files"
+	number=$(has_files "$WORK/on-system" "$WP_ROCKET_FILES")
+	! is_windows || what="names of files, their content is not compared"
+	echo "PHP $php: the same $number $what"
 }
 
 # hostile_repo MODE CANARY — a repository of the plugin in hostile/ in the given mode.
@@ -301,24 +348,56 @@ hostile_repo() {
 	commit "$WORK/hostile" "test: $1"
 }
 
-# refused REASON — builds the hostile plugin, which must fail with REASON in what apvm
-# says, deliver nothing, and send no control character to the terminal.
-refused() {
+# attempt OPTIONS… — builds the hostile plugin; what apvm says goes to $WORK/said.
+attempt() {
+	rm -rf "$WORK/out"
+	apvm build imagify HEAD "$WORK/out" --repo "$WORK/hostile" --container "$@" >"$WORK/said" 2>&1
+}
+
+# has_none ARGUMENTS… — whether grep finds nothing. An error of grep's (2) is not that.
+has_none() {
+	local status=0
+	grep "$@" || status=$?
+	[ "$status" = 1 ]
+}
+
+# is_refusal REASON — fails unless the last attempt has REASON in what apvm said, delivered
+# nothing, and sent no control character to the terminal.
+is_refusal() {
 	local out="$WORK/out" said="$WORK/said"
-	rm -rf "$out"
-	! apvm build imagify HEAD "$out" --repo "$WORK/hostile" --container "${@:2}" >"$said" 2>&1 ||
-		fail "It was built" "$(cat "$WORK/hostile/mode")"
 	tail -c 3000 "$said" | cat -v
 	grep -qF -- "$1" "$said" || fail "Another error" "without '$1'"
 	[ -z "$(ls -A "$out" 2>/dev/null)" ] || fail "It was delivered" "$(ls -A "$out")"
-	! LC_ALL=C grep -q "$(printf '[\001-\010\013-\037]')" "$said" || fail "Control characters" "see above"
+	LC_ALL=C has_none -q "$(printf '[\001-\010\013-\037]')" "$said" || fail "Control characters" "see above"
 	# What a step prints is kept to 4 MiB for each stream
 	[ "$(wc -c <"$said")" -lt 10000000 ] || fail "Too much output" "$(wc -c <"$said") bytes"
 }
 
+# refused REASON OPTIONS… — an attempt that must fail with REASON.
+refused() {
+	! attempt "${@:2}" || fail "It was built" "$(cat "$WORK/hostile/mode")"
+	is_refusal "$1"
+}
+
+# What try.sh tells of the one attempt that must work: else no other one means anything
+CONTROL="it could read its own files"
+
+# tried_all RESULTS — fails unless each script of the hostile plugin made all its attempts,
+# and could do nothing but what CONTROL says.
+tried_all() {
+	local script
+	for script in npm composer build; do
+		if ! grep -xF "ran as $script" "$1" || ! grep -xF "tried all as $script" "$1"; then
+			fail "It did not try all" "no whole results of $script"
+		fi
+	done
+	[ "$(grep -cxF "$CONTROL" "$1")" = 3 ] || fail "Its attempts do not work" "not 3 times: $CONTROL"
+	! grep -F "it could" "$1" | grep -vxF "$CONTROL" || fail "A script got out" "see above"
+}
+
 # hostile — see the usage.
 hostile() {
-	local canary secret zip script mode results="$WORK/hostile-zip/imagify/results"
+	local canary secret zip mode
 	secret="canary$(openssl rand -hex 16)"
 	canary="$HOME/apvm-e2e-canary"
 	echo "$secret" >"$canary"
@@ -330,11 +409,8 @@ hostile() {
 	zip=$(build imagify HEAD --repo "$WORK/hostile" --container --trust-fork)
 	in_container
 	unpack "$zip" "$WORK/hostile-zip"
-	for script in npm composer build; do
-		grep -F "ran as $script" "$results" || fail "It did not try" "no results of $script"
-	done
-	! grep -F "it could" "$results" || fail "A script got out" "see above"
-	! grep -rF "$secret" "$WORK/hostile-zip" || fail "A script got a secret" "see above"
+	tried_all "$WORK/hostile-zip/imagify/results"
+	has_none -rF "$secret" "$WORK/hostile-zip" || fail "A script got a secret" "see above"
 
 	for mode in "link there is no file" "slip holds a symbolic link" "loud u{1b}]52;c;"; do
 		hostile_repo "${mode%% *}" "$canary"
@@ -355,6 +431,7 @@ is_building() {
 # and what tells a device by its numbers (these lines with a #).
 # shellcheck disable=SC2016 # for the shell in the container
 MOUNTS='cat /proc/self/mountinfo
+find / /run /run/secrets /tmp /var/tmp /work -xdev "(" -type b -o -type c ")" -print 2>/dev/null
 for entry in /dev/* /dev/.[!.]* /dev/..?*; do
 	case $entry in "/dev/.[!.]*" | "/dev/..?*") continue ;; esac
 	find "$entry" "(" -type b -o -type c ")" -print 2>/dev/null || echo "$entry"
@@ -396,23 +473,38 @@ killed() {
 		fail "It was delivered" "$(ls -A "$WORK/out-killed")"
 }
 
+# is_cut_off ADDRESS — builds the hostile plugin through the relay at ADDRESS: whether it
+# was cut off, as apvm must then say. A relay that somebody repaired is no fault of apvm's:
+# a warning, if the zip is whole.
+is_cut_off() {
+	if ! DOCKER_HOST=$1 attempt --trust-fork; then
+		is_refusal "the connection to the engine ended before the command did"
+		return 0
+	fi
+	unpack "$WORK"/out/*.zip "$WORK/relayed"
+	tried_all "$WORK/relayed/imagify/results"
+	echo "::warning title=The relay cuts nothing off::a build through $1 was whole: is F74 of the plan over there? Then this step can go" >&2
+	return 1
+}
+
 # relayed ADDRESS — see the usage.
 relayed() {
-	local said="the connection to the engine ended before the command did"
+	local left
 	mkdir -p "$WORK"
 	apvm config set container-engine docker
 	apvm container clean
 	hostile_repo probe none
 	# A script of the image that was cut off once made an image of nothing
-	DOCKER_HOST=$1 refused "$said" --trust-fork
-	[ -z "$(docker image ls -q localhost/apvm-build)" ] ||
-		fail "An image of a step that was cut off" "$(docker image ls localhost/apvm-build)"
+	if is_cut_off "$1"; then
+		left=$(docker image ls -q localhost/apvm-build)
+		[ -z "$left" ] || fail "An image of a step that was cut off" "$left"
+	fi
 	build imagify HEAD --repo "$WORK/hostile" --container --trust-fork
 	in_container
 	# Now with the image: a step that is cut off is no step that is done. Another commit, or
 	# the build could come from the cache
 	hostile_repo probe other
-	DOCKER_HOST=$1 refused "$said" --trust-fork
+	is_cut_off "$1" || true
 	apvm container clean
 	nothing_is_left "a build behind a relay"
 }

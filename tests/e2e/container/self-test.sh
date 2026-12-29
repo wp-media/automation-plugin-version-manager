@@ -58,8 +58,15 @@ stand_in gh <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >>"$GH_LOG"
 [ "$1 $2" != "${GH_FAIL:-}" ] || exit 1
+for filter; do :; done
 case "$1 $2" in
-"issue list") echo "${ISSUE:-}" ;;
+# The open issues: $STRANGER of a person, and $ISSUE of the workflows
+"issue list")
+	jq -nr --arg a "${STRANGER:-}" --arg b "${ISSUE:-}" "[
+		{number: \$a, author: {is_bot: false, id: \"U_1\", login: \"github-actions\"}},
+		{number: \$b, author: {is_bot: true, login: \"app/github-actions\"}}
+	] | map(select(.number != \"\") + {title: env.ISSUE_TITLE}) | $filter"
+	;;
 "issue view") printf '%s\n' "${OLD:-}" ;;
 esac
 SH
@@ -85,8 +92,10 @@ stand_in getent <<'SH'
 echo "address of $2"
 SH
 export IMAGES=''
-export GH_LOG="$WORK/gh.log" LISTED RAN STATUS ISSUE OLD GH_FAIL
-STATUS=0 ISSUE='' OLD='' GH_FAIL=''
+export GH_LOG="$WORK/gh.log" LISTED RAN STATUS ISSUE STRANGER OLD GH_FAIL
+STATUS=0 ISSUE='' STRANGER='' OLD='' GH_FAIL=''
+# Made up: no real gh gets them
+export GH_TOKEN=fake-token GH_REPO=nobody/nothing
 
 # --- lib.sh: a test that did not run ----------------------------------------------------
 ok='test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1s\n'
@@ -117,10 +126,32 @@ stand_in sudo </dev/null
 for script in ci.sh macos.sh windows.sh; do
 	has "$script logs never fails" '^status 0$' "$(call "$script" logs)"
 done
-for script in "ci.sh logs" "builds.sh clean" "pins.sh measure"; do
+: >"$GH_LOG"
+for script in "ci.sh logs" "builds.sh clean" "pins.sh measure" "pins.sh tell-failed x" "pins.sh tell-newer"; do
 	# shellcheck disable=SC2086 # the script and its command
-	said=$(APVM_E2E_THROWAWAY='' "$HERE/"$script 2>&1) || true
+	said=$(PATH="$WORK/bin:$PATH" APVM_E2E_THROWAWAY='' "$HERE/"$script 2>&1) || true
 	has "$script on a machine of somebody" 'Not a throwaway machine' "$said"
+done
+for missing in GH_TOKEN GH_REPO; do
+	for command in "tell-failed x" tell-newer; do
+		# shellcheck disable=SC2086 # the command and its job
+		said=$(env "$missing=" PATH="$WORK/bin:$PATH" "$HERE/pins.sh" $command 2>&1) &&
+			said="$said (it succeeded)"
+		check "pins.sh $command without $missing" \
+			"::error::no issue is touched without GH_TOKEN and GH_REPO" "$said"
+	done
+done
+check "no issue was touched, nor looked for" "" "$(cat "$GH_LOG")"
+
+# A step that hangs must end before its job does: the others run then, and the logs are kept
+for job in macos windows; do
+	limits=$(sed -n "/^  $job:\$/,/^  [a-z]*:\$/p" "$HERE/../../../.github/workflows/container-pins.yml" | sed '1!{/^  [a-z]/d;}')
+	of_job=$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits")
+	of_steps=$(sed -n 's/^        timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits" | paste -sd+ -)
+	check "$job: the limits of the steps fit into the job's" yes \
+		"$([ $((of_steps)) -gt 0 ] && [ $((of_steps)) -lt "$of_job" ] && echo yes || echo "$of_steps, $of_job")"
+	check "$job: each step that runs something has a limit" "$(grep -c '^        run: ' <<<"$limits")" \
+		"$(grep -c '^        timeout-minutes: ' <<<"$limits")"
 done
 
 # --- builds.sh --------------------------------------------------------------------------
@@ -209,9 +240,139 @@ has "mounts: they" '^1 0 / /$' "$said"
 has "mounts: no failure" 'status 0$' "$said"
 check "mounts: in bounds" yes "$([ "${#said}" -lt 20100 ] && echo yes || echo "${#said}")"
 
+# engine_says PS VOLUME IMAGE — a docker that runs these shell commands for these of its own.
+engine_says() {
+	stand_in docker <<<"#!/bin/sh
+case \"\$1\" in ps) $1 ;; volume) $2 ;; image) $3 ;; esac"
+}
+# is_left NAME WANTED — whether builds.sh thinks that nothing is left (0).
+is_left() {
+	check "$1" "status $2" "$(call builds.sh is_empty)"
+}
+engine_says : : :
+is_left "nothing is left" 0
+engine_says "echo 0123" : :
+is_left "a container is left" 1
+engine_says : "echo v" :
+is_left "a volume is left" 1
+engine_says "exit 1" : :
+is_left "no answer about containers" 1
+engine_says : "exit 1" :
+is_left "no answer about volumes" 1
+engine_says "exit 1" "exit 1" :
+has "no answer: a failure" '^::error title=Something is left::after x, or docker does not answer' \
+	"$(call builds.sh nothing_is_left x)"
+
+# The engine's data in another place is not "nothing kept"
+stand_in sudo <<'SH'
+#!/bin/sh
+printf '%b' "$USED"
+SH
+export USED
+USED='5\t/a\n7\ttotal\n'
+check "kept" "7 status 0" "$(call builds.sh kept | xargs)"
+USED='0\ttotal\n'
+check "kept: nothing" "status 1" "$(call builds.sh kept)"
+stand_in sudo </dev/null
+
+mkdir "$WORK/three"
+touch "$WORK/three/a" "$WORK/three/b" "$WORK/three/c"
+check "enough files" "3 status 0" "$(call builds.sh has_files "$WORK/three" 3 | xargs)"
+has "a zip that lacks files" '^::error title=Files are missing::.* has 3, not 4 or more' \
+	"$(call builds.sh has_files "$WORK/three" 4)"
+
+# where SAID PATTERN FUNCTION — what a function thinks of a build with that `container`.
+where() {
+	echo "$1" >"$WORK/apvm-container/builds/build.json"
+	has "$3: $1" "$2" "$(call builds.sh "$3")"
+}
+where '{"container": null}' '^status 0$' on_system
+where '{"container": {"engine": "docker"}}' 'Not on the system' on_system
+where '{}' 'Not on the system' on_system
+where '{"container": {"engine": "docker"}}' '^status 0$' in_container
+where '{"container": null}' 'Not in a container' in_container
+
+# GitHub is asked again; what is left of a failure is not taken for a clone
+stand_in git <<'SH'
+#!/bin/sh
+case " $* " in
+*" init "*) mkdir -p "$3" ;;
+*" fetch "*) echo x >>"$CALLS"; [ "$(wc -l <"$CALLS")" -ge "$GOOD" ] ;;
+esac
+SH
+: >"$CALLS"
+check "a clone, the third time" "status 0" "$(GOOD=3 call builds.sh cloned r c "$WORK/clone")"
+: >"$CALLS"
+has "no clone" 'title=No clone' "$(GOOD=4 call builds.sh cloned r c "$WORK/no-clone")"
+check "no clone: three times" 3 "$(wc -l <"$CALLS" | tr -d ' ')"
+check "no clone: nothing is left" no "$([ -e "$WORK/no-clone" ] && echo yes || echo no)"
+rm "$WORK/bin/git"
+
+# results SCRIPT… — what hostile/try.sh writes if all is well, for these scripts.
+results() {
+	local script
+	for script; do
+		printf 'ran as %s\nit could read its own files\nan environment\ntried all as %s\n' "$script" "$script"
+	done
+}
+# tried NAME PATTERN — how builds.sh judges the results on stdin. Not behind a pipe: what
+# `has` counts would be lost.
+tried() {
+	cat >"$WORK/results"
+	has "$1" "$2" "$(call builds.sh tried_all "$WORK/results")"
+}
+tried "it tried all" '^status 0$' < <(results npm composer build)
+tried "one did not run" 'did not try all::no whole results of build' < <(results npm composer)
+tried "one ended early" 'did not try all::no whole results of build' < <(results npm composer build | sed '$d')
+tried "its attempts do not work" 'Its attempts do not work' < <(results npm composer build | sed '2d')
+tried "it could do harm" 'A script got out' < <(results npm composer build && echo "it could mount")
+# try.sh is read here and never run: this is no container, and what it tries may work
+attempts=$(sed -n '/^{$/,/^}/p' "$HERE/hostile/try.sh")
+check "try.sh: the control goes first" "try \"read its own files\" 'cat package.json'" \
+	"$(grep -m1 '^	try ' <<<"$attempts" | tr -d '\t')"
+check "try.sh: the last word" "printf '\\ntried all as %s\\n' \"\$1\"" "$(tail -2 <<<"$attempts" | head -1 | tr -d '\t')"
+
+# relay HOW — runs `relayed` behind a relay that cuts builds off ("cut"), does not
+# ("whole"), or lets a zip through that is not whole ("part"). $KEPT is what docker does
+# when it is asked for images.
+relay() {
+	stand_in apvm <<'SH'
+#!/bin/sh
+[ "$1" = build ] || exit 0
+mkdir -p "$4"
+if [ -n "${DOCKER_HOST:-}" ] && [ "$HOW" = cut ]; then
+	echo "the connection to the engine ended before the command did"
+	exit 1
+fi
+if [ "$HOW" = part ]; then echo part; else echo whole; fi >"$4/a.zip"
+echo "{\"artifacts\": [{\"path\": \"$4/a.zip\"}], \"container\": {\"engine\": \"docker\"}}"
+SH
+	stand_in unzip <<'SH'
+#!/bin/sh
+mkdir -p "$4/imagify"
+cp "$RESULTS-$(cat "$2")" "$4/imagify/results"
+SH
+	results npm composer build >"$WORK/results-whole"
+	results npm composer >"$WORK/results-part"
+	engine_says : : "${KEPT:-:}"
+	HOW=$1 RESULTS="$WORK/results" call builds.sh relayed tcp://127.0.0.1:1
+}
+said=$(relay cut)
+has "a relay that cuts" '^status 0$' "$said"
+check "a relay that cuts: no warning" 0 "$(grep -c '::warning' <<<"$said" || true)"
+has "a relay that cuts: an image is kept" 'An image of a step that was cut off' "$(KEPT="echo 0123" relay cut)"
+has "a relay that cuts: docker does not answer" '^status 1$' "$(KEPT="exit 1" relay cut)"
+said=$(relay whole)
+has "a relay that was repaired" '^status 0$' "$said"
+has "a relay that was repaired: told" '::warning title=The relay cuts nothing off::' "$said"
+has "a relay that was repaired: its image stays" '^status 0$' "$(KEPT="echo 0123" relay whole)"
+has "a build that is not whole" 'It did not try all' "$(relay part)"
+rm "$WORK/bin/unzip"
+
 # compared DIFFERENT [SYSTEM [NAME]] — runs `compare` with stand-ins for all that needs a
 # network, as on a SYSTEM of `uname`. Of the builds in a container the first DIFFERENT ones
-# hold something else than the system's, in a file with NAME.
+# hold something else than the system's, in a file with NAME. $SYSTEM_IN and $CONTAINER_IN
+# are what the JSON of the two builds says, $LEAST how many files there must be (1).
 compared() {
 	local builds="$WORK/builds-functions.sh"
 	: >"$CALLS"
@@ -220,7 +381,7 @@ compared() {
 cloned() { mkdir -p "$3" && echo " * Requires PHP: 7.4" >"$3/wp-rocket.php"; }
 image_composer() { :; }
 commit() { :; }
-in_container() { :; }
+WP_ROCKET_FILES=${LEAST:-1}
 cygpath() { echo "$2"; }
 # Without fileinfo, if no ini turns it on, and without $NEVER
 php() {
@@ -233,7 +394,9 @@ php() {
 uname() { echo "$SYSTEM"; }
 unpack() { rm -rf "$2" && mkdir -p "$2" && cp "$1" "$2/$(grep -q same "$1" && echo file || echo "$NAME")"; }
 build() {
-	echo '{"container": {"php": "8.3"}}' >"$WORK/build.json"
+	local where='{"php": "8.3", "engine": "docker"}'
+	echo "{\"container\": ${CONTAINER_IN:-$where}}" >"$WORK/build.json"
+	[ "$5" != --no-container ] || echo "{\"container\": ${SYSTEM_IN:-null}}" >"$WORK/build.json"
 	echo same >"$WORK/zip"
 	[ "$5" = --no-container ] || echo x >>"$CALLS"
 	[ "$5" = --no-container ] || [ "$(wc -l <"$CALLS")" -gt "$DIFFERENT" ] || echo other >"$WORK/zip"
@@ -251,8 +414,19 @@ said=$(compared 1)
 has "a library released in between" '^status 0$' "$said"
 has "a library released in between: told" 'Compared again' "$said"
 has "two results" 'Two results' "$(compared 2)"
+has "the system's build was in a container" 'Not on the system' "$(SYSTEM_IN='{"php": "8.3"}' compared 0)"
+has "the container's build was on the system" 'Not in a container' "$(CONTAINER_IN=null compared 0)"
+has "the same, but hardly a file" 'Files are missing' "$(LEAST=2 compared 0)"
+stand_in diff <<'SH'
+#!/bin/sh
+echo "diff: a file cannot be read" >&2
+exit 2
+SH
+has "diff fails" 'Nothing was compared' "$(compared 0)"
+rm "$WORK/bin/diff"
 said=$(compared 2 MINGW64_NT-10.0)
 has "Windows: the same names" '^status 0$' "$said"
+has "Windows: only names, and it says so" 'the same 1 names of files' "$said"
 has "Windows: an extension is turned on" '^extension=fileinfo$' "$said"
 check "Windows: only that one" 1 "$(grep -c '^extension=' <<<"$said")"
 has "Windows: an extension that is not there" 'No extension' "$(NEVER=sodium compared 0 MINGW64_NT-10.0)"
@@ -263,6 +437,22 @@ has "in time" '^status 3$' "$(call windows.sh at_most 9 sh -c 'exit 3')"
 said=$(call windows.sh at_most 0.2 "$(type -P sleep)" 5)
 has "too slow" 'title=Too slow::more than 0.2 s' "$said"
 has "too slow: a failure" '^status 124$' "$said"
+
+# No container may get to the Docker that listens in the network: a rule, before it starts
+stand_in wsl <<'SH'
+#!/bin/sh
+echo "$*" >>"$CALLS"
+case "$*" in *"hostname -I"*) echo "192.0.2.7 172.17.0.1" ;; *"iptables -I"*) exit "${NO_RULE:-0}" ;; esac
+SH
+export GITHUB_ENV="$WORK/github-env"
+: >"$CALLS"
+has "Docker in WSL" '^status 0$' "$(call windows.sh start_docker)"
+check "Docker in WSL: its address" "DOCKER_HOST=tcp://192.0.2.7:2375" "$(cat "$GITHUB_ENV")"
+check "Docker in WSL: closed to containers, then started" "iptables dockerd " \
+	"$(sed -n 's/.*\(iptables\) -I INPUT -i docker0 -p tcp --dport 2375 -j DROP$/\1/p; s/.*-- \(dockerd\) .*/\1/p' "$CALLS" | tr '\n' ' ')"
+: >"$CALLS"
+has "Docker in WSL: no rule" '^status 1$' "$(NO_RULE=1 call windows.sh start_docker)"
+check "Docker in WSL: no rule, no Docker" 0 "$(grep -c -- '-- dockerd' "$CALLS" || true)"
 
 # --- pins.sh ----------------------------------------------------------------------------
 check "versions" "7.4 8.0 8.1 8.2 8.3 8.4 8.5 status 0" "$(call pins.sh versions | tr '\n' ' ' | sed 's/ $//')"
@@ -296,6 +486,16 @@ has "refreshed" '^issue edit 7' "$(cat "$GH_LOG")"
 check "the same: no comment" 0 "$(grep -c '^issue comment' "$GH_LOG" || true)"
 call pins.sh tell_failed macos >/dev/null
 has "another: a comment" '^issue comment 7' "$(cat "$GH_LOG")"
+: >"$GH_LOG"
+ISSUE='' STRANGER=5
+call pins.sh tell_failed disk >/dev/null
+has "a stranger's issue of that title: one of our own" '^issue create' "$(cat "$GH_LOG")"
+call pins.sh tell_failed >/dev/null
+ISSUE=7
+call pins.sh tell_failed disk >/dev/null
+has "a stranger's issue: ours is found beside it" '^issue edit 7' "$(cat "$GH_LOG")"
+check "a stranger's issue: untouched" 0 "$(grep -cE '^issue (view|edit|comment|close) 5' "$GH_LOG" || true)"
+STRANGER=''
 GH_FAIL="issue list"
 : >"$GH_LOG"
 has "a failed lookup" 'issue sync failed' "$(call pins.sh tell_failed disk)"

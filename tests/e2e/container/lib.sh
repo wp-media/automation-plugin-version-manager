@@ -76,12 +76,12 @@ set_docker() {
 }
 
 # kept — prints how many bytes the engine keeps on the disk, with all its images,
-# containers and volumes.
+# containers and volumes. Fails if that is nothing: its data is elsewhere then.
 kept() {
 	local folders="/var/lib/docker /var/lib/containerd"
 	[ "$ENGINE" = docker ] || folders="$HOME/.local/share/containers"
 	# shellcheck disable=SC2086 # two folders. One that vanishes meanwhile is no error
-	{ sudo du -scxB1 $folders 2>/dev/null || true; } | awk 'END { print $1 }'
+	{ sudo du -scxB1 $folders 2>/dev/null || true; } | awk 'END { if ($1 + 0 == 0) exit 1; print $1 }'
 }
 
 # mb BYTES — prints them as MB (10⁶).

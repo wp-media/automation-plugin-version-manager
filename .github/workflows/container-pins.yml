@@ -94,7 +94,9 @@ jobs:
           - machine: podman-machine
             engine: podman
     runs-on: macos-15-intel
-    timeout-minutes: 105
+    # More than all steps together may take, so that a step that hangs ends as one and the
+    # others still run (self-test.sh adds them up). A run takes 35 to 45 minutes.
+    timeout-minutes: 155
     env:
       APVM_E2E_CONTAINER: ${{ matrix.engine }}
     steps:
@@ -103,6 +105,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Build apvm and the container tests
+        timeout-minutes: 20
         run: |
           cargo build -p apvm --locked
           cargo test -p apvm-container --test run_e2e --locked --no-run
@@ -145,7 +148,8 @@ jobs:
       matrix:
         engine: [podman, docker]
     runs-on: windows-2025
-    timeout-minutes: 90
+    # As on macOS. A run takes 8 to 15 minutes.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -156,7 +160,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build -p apvm --locked
+      - name: Build apvm
+        timeout-minutes: 15
+        run: cargo build -p apvm --locked
       - name: Start the engine
         id: start
         timeout-minutes: 15
