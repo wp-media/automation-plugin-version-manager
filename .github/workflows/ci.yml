@@ -481,8 +481,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Lint the script
-        run: shellcheck tests/e2e/container/ci.sh
+      # Also: every test file has a step below.
+      - name: Check the scripts
+        run: |
+          shellcheck -x tests/e2e/container/*.sh tests/e2e/container/hostile/*.sh tests/e2e/container/hostile/bin/*.sh tests/support/issue.sh
+          tests/e2e/container/self-test.sh
+          tests/e2e/container/ci.sh check
       - uses: dtolnay/rust-toolchain@stable
       # Built before the engine is touched, so a compile error fails fast.
       - name: Build the engine, image and container tests
@@ -492,7 +496,7 @@ jobs:
       # limit of Docker Hub ends the job here, under that name.
       - name: Prepare the engine
         id: prepare
-        run: tests/e2e/container/ci.sh prepare
+        run: tests/e2e/container/ci.sh prepare 7.4 8.4
       # The rest runs even if one of them fails: they do not build on each other.
       # Finding the engine; a container is gone however apvm ends.
       - name: Engine E2E
@@ -513,6 +517,71 @@ jobs:
       - name: Upkeep E2E
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: tests/e2e/container/ci.sh test upkeep_e2e
+      - name: Engine logs
+        if: failure()
+        run: tests/e2e/container/ci.sh logs
+
+  # Real builds of real plugins in the same engines (docs/plans/container-builds.md,
+  # P6.1b). A job of its own, as `container` removes apvm's images again and again, and
+  # here they are made once. BackWPup is not here: its repository is private, and this
+  # has no access to it. More builds in a row, macOS and the costs: container-pins.yml.
+  container-builds:
+    name: Container builds (${{ matrix.engine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      APVM_E2E_CONTAINER: ${{ matrix.engine }}
+      # Compiles faster; only the line numbers in a backtrace are lost
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build apvm and the core's tests
+        run: |
+          cargo build -p apvm --locked
+          cargo test -p apvm-core --lib --locked --no-run
+      # PHP 7.4 is the plugins' lowest, the other one this runner's: `compare` needs both.
+      - name: Prepare the engine
+        run: |
+          php --version
+          node --version
+          tests/e2e/container/ci.sh prepare 7.4 "$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')"
+      # At a fixed commit, from GitHub. The image is made here, once.
+      - name: Build WP Rocket and Imagify
+        id: plugins
+        run: tests/e2e/container/builds.sh plugins
+      # The rest runs even if one of them fails: they need only the image.
+      # Composer with stand-ins for BackWPup's private libraries. The core's builds of
+      # what upstream has today are in container-pins.yml: they would stop a push here
+      # for a change there.
+      - name: Private libraries
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: tests/e2e/container/ci.sh core composer_finds_them
+      # Every file of the zip is what a build on this runner has.
+      - name: Compare with a build on the system
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: tests/e2e/container/builds.sh compare
+      - name: Build a hostile repository
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: tests/e2e/container/builds.sh hostile
+      - name: Kill apvm in the middle of a build
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: tests/e2e/container/builds.sh killed
+      - name: Builds in a row
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: tests/e2e/container/builds.sh disk 2
+      # Last: it removes the images.
+      - name: Clean up
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: tests/e2e/container/builds.sh clean
       - name: Engine logs
         if: failure()
         run: tests/e2e/container/ci.sh logs
@@ -548,7 +617,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, container, commit-artifacts]
+    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, container, container-builds, commit-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -560,6 +629,7 @@ jobs:
           needs.e2e-sites.result != 'success' ||
           needs.e2e-qa-mirror.result != 'success' ||
           needs.container.result != 'success' ||
+          needs.container-builds.result != 'success' ||
           (needs.commit-artifacts.result != 'success' &&
            needs.commit-artifacts.result != 'skipped')
         run: exit 1

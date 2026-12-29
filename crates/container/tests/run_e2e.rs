@@ -2,10 +2,12 @@
 //! Ignored, as `engine_e2e.rs`, and run the same way:
 //!
 //! ```text
-//! APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test run_e2e -- --ignored
+//! APVM_E2E_THROWAWAY=1 APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test run_e2e -- --ignored
 //! ```
 //!
 //! - `APVM_E2E_CONTAINER`: `docker` or `podman`; without it nothing runs.
+//! - `GITHUB_ACTIONS=true` or `APVM_E2E_THROWAWAY=1`: this machine may lose
+//!   apvm's images and containers; without it the tests fail.
 //! - `APVM_E2E_RESTART`: a command that starts Docker anew, such as
 //!   `sudo systemctl restart docker`, for the test that needs it.
 //!
@@ -14,6 +16,8 @@
 //! Each looks at everything the engine has left at its end, so they run one
 //! after the other ([`TURN`]), and need an engine without other containers.
 #![cfg(unix)]
+
+mod common;
 
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -24,6 +28,8 @@ use std::time::{Duration, Instant};
 use apvm_container::run::{Container, End, Ended, Limits};
 use apvm_container::{Engine, Error, Kind, Php};
 use tokio::sync::Mutex;
+
+use common::{engine, this_test};
 
 /// Held by the test that runs.
 static TURN: Mutex<()> = Mutex::const_new(());
@@ -36,14 +42,6 @@ const MOST: u64 = 5 << 20;
 
 /// A step that ignores every signal it can.
 const STAY: &str = "trap '' TERM INT HUP QUIT; echo in; while :; do sleep 1; done";
-
-/// The engine to test with, if any is named.
-async fn engine() -> Option<Engine> {
-    let name = std::env::var("APVM_E2E_CONTAINER").ok()?;
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
-    let kind = kind.expect("APVM_E2E_CONTAINER is docker or podman");
-    Some(Engine::find(Some(kind), &[]).await.expect("an engine"))
-}
 
 /// The image the containers have. The tests that only want to know what is
 /// left after them ask for it first.
@@ -151,12 +149,56 @@ async fn copy(container: &mut Container, path: &str) -> Result<Vec<u8>, Error> {
     Ok(content)
 }
 
-/// A copy of this program that runs one test, as a [`CHILD`].
-fn this_test(name: &str) -> std::process::Command {
-    let mut copy = std::process::Command::new(std::env::current_exe().expect("this program"));
-    copy.args([name, "--exact", "--ignored", "--nocapture"])
-        .env(CHILD, "1");
-    copy
+/// Runs a test once more in a process of its own, as a [`CHILD`], whose Podman
+/// has other settings.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `name` - The test
+/// * `settings` - The content of `containers.conf`
+///
+/// # Panics
+///
+/// If it fails. Its containers are removed before: with the settings gone, the
+/// program that Podman has beside each container cannot clean up, and what
+/// stays would fail every later test.
+async fn passes_with(engine: &Engine, name: &str, settings: &str) {
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("containers.conf");
+    std::fs::write(&file, settings).expect("the settings");
+    let done = this_test(name)
+        .env(CHILD, "1")
+        .env("CONTAINERS_CONF", &file)
+        .output()
+        .expect("a copy of this test");
+    let said = [done.stdout, done.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    let is_good = done.status.success() && said.contains("1 passed");
+    if !is_good {
+        remove_builds(engine, &file).await;
+    }
+    assert!(is_good, "with {settings}{said}");
+}
+
+/// Removes the containers of builds with the Podman settings they were made with.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `settings` - The path of `containers.conf`
+async fn remove_builds(engine: &Engine, settings: &Path) {
+    let podman = async |args: &[&str]| {
+        let mut command = engine.command();
+        command.args(args).env("CONTAINERS_CONF", settings);
+        apvm_process::output(&mut command).await.expect("podman")
+    };
+    let ours = ["ps", "-aq", "--filter", "name=^apvm-build-"];
+    let listed = podman(&ours).await.stdout;
+    for id in String::from_utf8_lossy(&listed).lines() {
+        let removed = podman(&["rm", "-f", "-v", "-t", "0", id]).await;
+        println!("removed {id}: {:?}", removed.status);
+    }
 }
 
 #[tokio::test]
@@ -242,6 +284,110 @@ try 'get hold of the program that forbids it' 'cat "$(command -v setpriv)"'
 const RIGHTS: &str = "grep -E '^(Cap...|NoNewPrivs|Seccomp|Uid|Gid):' /proc/self/status \
                       | tr -s '\\t ' ' '";
 
+/// What of a disk a container of a build has: its system, its volume, and the
+/// files that the engine writes for it.
+const ON_DISK: [&str; 7] = [
+    "/",
+    "/work",
+    "/etc/hostname",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    // Podman's
+    "/etc/passwd",
+    "/run/.containerenv",
+];
+
+/// Where it has file systems of the kernel's or in memory, and below.
+const NOT_ON_DISK: [&str; 6] = ["/dev", "/proc", "/run", "/sys", "/tmp", "/var/tmp"];
+
+/// Those file systems.
+const KERNELS: [&str; 7] = [
+    "cgroup2", "devpts", "devtmpfs", "mqueue", "proc", "sysfs", "tmpfs",
+];
+
+/// The mounts that no container of a build should have, each as its line of
+/// `/proc/self/mountinfo` (proc_pid_mountinfo(5)): one more, one of this
+/// machine's in the place of another, and a system that can be written.
+///
+/// # Arguments
+///
+/// * `report` - All lines
+fn odd_mounts(report: &str) -> Vec<&str> {
+    let is_below = |at: &str, folder: &str| {
+        at.strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let is_odd = |line: &&str| {
+        let (mount, system) = line.split_once(" - ").expect("its file system");
+        let words: Vec<&str> = mount.split(' ').collect();
+        let (at, options) = (words[4], words[5]);
+        let kind = system.split(' ').next().expect("its type");
+        let is_kernels = KERNELS.contains(&kind);
+        if at == "/" {
+            return !options.split(',').any(|option| option == "ro");
+        }
+        let is_expected = NOT_ON_DISK.iter().any(|folder| is_below(at, folder));
+        !(ON_DISK.contains(&at) || is_kernels && is_expected)
+    };
+    report.lines().filter(is_odd).collect()
+}
+
+/// Checks what the options of `run` do, inside the container: the arguments
+/// alone are pinned by unit tests.
+async fn is_apart(container: &Container) {
+    let mounts = does(container, "cat /proc/self/mountinfo").await;
+    assert_eq!(odd_mounts(&mounts), Vec::<&str>::new(), "{mounts}");
+
+    // The engine's filters, which process 1 has too, and apvm's on top. The
+    // kernel tells their number since 5.9
+    let filters = "sed -n 's/^Seccomp_filters:.//p' /proc/1/status /proc/self/status";
+    let filters = does(container, filters).await;
+    let filters: Vec<u32> = filters.lines().map(|n| n.parse().expect("it")).collect();
+    println!("filters of process 1 and of a step: {filters:?}");
+    assert!(
+        filters[0] >= 1 && filters[1] == filters[0] + 1,
+        "{filters:?}"
+    );
+
+    let interfaces = does(container, "ls /sys/class/net").await;
+    println!("interfaces: {}", interfaces.replace('\n', " "));
+    for of_engines in ["docker", "podman", "veth", "br-"] {
+        let mut names = interfaces.lines();
+        assert!(
+            !names.any(|name| name.starts_with(of_engines)),
+            "{interfaces}"
+        );
+    }
+    for namespace in ["cgroup", "ipc", "mnt", "net", "pid", "uts"] {
+        let link = format!("/proc/self/ns/{namespace}");
+        // On macOS the engine's machine is another one, which cannot be asked
+        let Ok(machines) = std::fs::read_link(&link) else {
+            println!("not compared: {link}");
+            continue;
+        };
+        let containers = does(container, &format!("readlink {link}")).await;
+        assert!(containers.starts_with(namespace), "{containers}");
+        assert_ne!(machines.to_string_lossy(), containers);
+    }
+}
+
+#[test]
+fn a_mount_too_many_is_seen() {
+    let usual = "1 0 0:1 / / ro,relatime - overlay overlay rw\n\
+                 2 1 0:2 /v/_data /work rw - ext4 /dev/sda1 rw\n\
+                 3 1 0:3 / /proc rw - proc proc rw\n";
+    assert_eq!(odd_mounts(usual), Vec::<&str>::new());
+    for odd in [
+        "1 0 0:1 / / rw,relatime - overlay overlay rw",
+        "4 1 0:4 /home /mnt ro - ext4 /dev/sda1 rw",
+        "4 1 0:4 /home /proc/acpi ro - ext4 /dev/sda1 rw",
+        "4 1 0:4 / /process ro - tmpfs tmpfs rw",
+        "4 1 0:4 /home /tmp rw - ext4 /dev/sda1 rw",
+    ] {
+        assert_eq!(odd_mounts(&format!("{usual}{odd}\n")), [odd]);
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs a real engine"]
 async fn a_step_has_no_rights_and_sees_nothing_of_this_machine() {
@@ -275,12 +421,15 @@ async fn has_no_rights(engine: &Engine) {
     assert!(keeper.contains("Uid:\t0\t"), "{keeper}");
     assert_eq!(keeper.matches(none).count(), 5, "{keeper}");
 
+    is_apart(&container).await;
+
     let limits = "cd /sys/fs/cgroup; cat pids.max memory.max memory.swap.max";
     assert_eq!(does(&container, limits).await, "2048\n4294967296\n0");
 
     let seen = "env; hostname; cat /etc/hosts; cat /proc/self/cgroup; ls /sys/class/net";
     let seen = does(&container, seen).await;
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("its name");
+    let hostname = std::process::Command::new("uname").arg("-n").output();
+    let hostname = String::from_utf8(hostname.expect("uname").stdout).expect("a name");
     for secret in ["APVM_E2E", "leak", "libpod", "slice", hostname.trim()] {
         assert!(!seen.contains(secret), "'{secret}' in {seen}");
     }
@@ -363,15 +512,8 @@ async fn what_podmans_settings_add_is_told() {
     assert_eq!(container.added_mounts(), []);
     container.finish().await;
     if engine.kind() == Kind::Podman {
-        let folder = tempfile::tempdir().expect("a folder");
-        let settings = folder.path().join("containers.conf");
-        std::fs::write(&settings, ADDING_PODMAN).expect("the settings");
-        let mut copy = this_test("what_podmans_settings_add_is_told");
-        let done = copy.env("CONTAINERS_CONF", &settings).output();
-        let done = done.expect("a copy of this test");
-        let said = [done.stdout, done.stderr].concat();
-        let said = String::from_utf8_lossy(&said);
-        assert!(done.status.success(), "{said}");
+        let name = "what_podmans_settings_add_is_told";
+        passes_with(&engine, name, ADDING_PODMAN).await;
     }
     nothing_is_left(&engine, "added").await;
 }
@@ -508,16 +650,8 @@ async fn podmans_own_settings_weaken_nothing() {
         return has_no_rights(&engine).await;
     }
     for cgroups in ["enabled", "disabled"] {
-        let folder = tempfile::tempdir().expect("a folder");
-        let settings = folder.path().join("containers.conf");
-        std::fs::write(&settings, LAX_PODMAN.replace("CGROUPS", cgroups)).expect("the settings");
-        let mut copy = this_test("podmans_own_settings_weaken_nothing");
-        let done = copy.env("CONTAINERS_CONF", &settings).output();
-        let done = done.expect("a copy of this test");
-        let said = [done.stdout, done.stderr].concat();
-        let said = String::from_utf8_lossy(&said);
-        assert!(done.status.success(), "cgroups {cgroups}: {said}");
-        assert!(said.contains("1 passed"), "{said}");
+        let settings = LAX_PODMAN.replace("CGROUPS", cgroups);
+        passes_with(&engine, "podmans_own_settings_weaken_nothing", &settings).await;
     }
 }
 
@@ -677,13 +811,29 @@ async fn it_ends_by_itself_at_its_limits() {
 async fn why_it_ended_is_known_before_its_many_files_are_removed() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
-    let limits = Limits {
-        time: Duration::from_secs(30),
-        ..Limits::of(None)
+    // It must end after all files are there. A slow machine needs more than
+    // 30 s for them, and gets a second try with more time. A container that
+    // ended before its time gets none: that is a fault
+    let run = async |time: Duration| {
+        let limits = Limits {
+            time,
+            ..Limits::of(None)
+        };
+        let started = Instant::now();
+        let container = start_within(&engine, limits).await;
+        let many = "seq 200000 | xargs touch; echo made; sleep 600";
+        let (ended, out, _) = step(&container, "/work", many).await;
+        let took = started.elapsed();
+        println!("{ended:?} after {took:?} of {time:?}, said {out:?}");
+        assert!(took >= time, "it ended before its time");
+        (container, ended, out)
     };
-    let mut container = start_within(&engine, limits).await;
-    let many = "seq 200000 | xargs touch; echo made; sleep 60";
-    let (ended, out, _) = step(&container, "/work", many).await;
+    let (mut container, mut ended, mut out) = run(Duration::from_secs(30)).await;
+    if out != "made" {
+        println!("not all files within 30 s: once more");
+        container.finish().await;
+        (container, ended, out) = run(Duration::from_secs(180)).await;
+    }
     assert_eq!(out, "made", "too slow for this test");
     let error = container.failure("npm ci", ended).await.expect("a reason");
     assert_eq!(error.to_string(), "the container ended during 'npm ci'");
@@ -700,6 +850,7 @@ async fn a_docker_that_is_started_anew_leaves_nothing_for_good() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     let Ok(restart) = std::env::var("APVM_E2E_RESTART") else {
+        println!("not tested: no APVM_E2E_RESTART");
         return;
     };
     let mut container = start(&engine).await;
@@ -749,7 +900,11 @@ async fn it_ends_with_apvm() {
 
     // Killed: nothing of apvm can act any more
     let mut apvm = this_test("it_ends_with_apvm");
-    let mut apvm = apvm.stdout(Stdio::piped()).spawn().expect("a copy");
+    let mut apvm = apvm
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("a copy");
     let mut said = Vec::new();
     let mut out = apvm.stdout.take().expect("its stdout");
     while !String::from_utf8_lossy(&said).contains("in\n") {
@@ -816,6 +971,116 @@ async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
         assert_eq!(volumes.lines().count(), 3, "{volumes}");
     }
     nothing_is_left(&engine, "leftovers").await;
+}
+
+/// Starts a relay to a socket of this machine, as socat is one: when one side
+/// ends its half of a connection it passes that on, and some time later ends
+/// both. Lives as long as this program.
+///
+/// # Arguments
+///
+/// * `socket` - The path of the socket
+/// * `linger` - That time
+///
+/// # Returns
+///
+/// Its port at 127.0.0.1.
+fn relay(socket: &str, linger: Duration) -> u16 {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("its address").port();
+    let socket = socket.to_string();
+    // A side that is gone already is no matter
+    let serve = move |client: TcpStream| {
+        let engine = UnixStream::connect(&socket).expect("the engine");
+        let (mut from, mut to) = (
+            client.try_clone().expect("it"),
+            engine.try_clone().expect("it"),
+        );
+        let mut answers = (
+            engine.try_clone().expect("it"),
+            client.try_clone().expect("it"),
+        );
+        let close = move || {
+            std::thread::sleep(linger);
+            let _ = (
+                client.shutdown(Shutdown::Both),
+                engine.shutdown(Shutdown::Both),
+            );
+        };
+        let close = std::sync::Arc::new(close);
+        let close_too = close.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+            close();
+        });
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut answers.0, &mut answers.1);
+            let _ = answers.1.shutdown(Shutdown::Write);
+            close_too();
+        });
+    };
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            serve(client.expect("a connection"));
+        }
+    });
+    port
+}
+
+/// Docker's program ends with 0 when a relay closes the connection while the
+/// command still runs. The sources are in by then, unlike with a relay that
+/// closes at once (`tests/e2e/container/builds.sh relayed`).
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn a_step_that_a_relay_cuts_off_does_not_count_as_done() {
+    const NAME: &str = "a_step_that_a_relay_cuts_off_does_not_count_as_done";
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    if engine.kind() != Kind::Docker {
+        return;
+    }
+    if std::env::var_os(CHILD).is_some() {
+        let mut container = start(&engine).await;
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("file"), "here").expect("a file");
+        let sources = container.put(tar_of(folder.path())).await;
+        sources.expect("the sources go in before the relay closes");
+        let (ended, said, _) = step(&container, "/work", "echo quick").await;
+        assert_eq!((ended, said.as_str()), (Ended::Done, "quick"));
+        let (ended, said, _) = step(&container, "/work", "echo began; sleep 20; exit 7").await;
+        assert_eq!((ended, said.as_str()), (Ended::CutOff, "began"));
+        let error = container.failure("npm ci", ended).await.expect("a reason");
+        println!("{error}");
+        assert!(error.to_string().starts_with("'npm ci' was cut off: "));
+        return container.finish().await;
+    }
+    // The program's own address: that of its context, if no variable names one
+    let context = [
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ];
+    let address = match std::env::var("DOCKER_HOST") {
+        Ok(address) => address,
+        Err(_) => ask(&engine, &context).await.expect("its address"),
+    };
+    let socket = address.trim().strip_prefix("unix://").expect("a socket");
+    image(&engine).await;
+    let port = relay(socket, Duration::from_secs(4));
+    let mut copy = this_test(NAME);
+    copy.env(CHILD, "1");
+    copy.env("DOCKER_HOST", format!("tcp://127.0.0.1:{port}"));
+    let done = copy.output().expect("a copy of this test");
+    let said = [done.stdout, done.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    println!("{said}");
+    assert!(done.status.success() && said.contains("1 passed"));
+    nothing_is_left(&engine, "cut off").await;
 }
 
 /// Not `tokio::test`: it ends the runtime itself, as the CLI does.

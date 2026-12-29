@@ -152,10 +152,10 @@ probably its metadata service), and put anything into the zip, which then runs o
 untrusted code still asks first, and the question says this. It also gets what the
 engine's own settings give to every container: a proxy's address, maybe with its password; with
 Podman the `volumes`, `mounts` and `devices` of `containers.conf` and `mounts.conf` (untrusted
-code is refused then, but for what looks like the container's own, such as your `/sys`, which
-names your network devices, or, where Podman itself runs in a container, a `/dev/pts` without an open
-terminal; on macOS, Windows and with a remote Podman those files are also in the
-Podman machine or on the server). At `/dev/shm`, `/dev/mqueue`, `/run`, `/tmp` and `/var/tmp` none of
+code is refused then, but for what looks like the container's own, above all your `/sys`, which
+names your network devices, and, on NixOS or where Podman itself runs in a container, your `/dev/pts`
+with the terminals that you open during the build: keep both out of these settings; on macOS,
+Windows and with a remote Podman those files are also in the Podman machine or on the server). At `/dev/shm`, `/dev/mqueue`, `/run`, `/tmp` and `/var/tmp` none of
 them gets in: `volumes` are ignored there, and with `mounts` the container does not start (`duplicate mount destination`: take that line out of
 `containers.conf`). With a rootless engine it can see your user name in a path. The limits (4 GiB
 of memory, 2 048 processes) are for accidents; there is none for the disk of the

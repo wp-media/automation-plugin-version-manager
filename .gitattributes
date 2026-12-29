@@ -11,5 +11,8 @@ crates/storage/tests/fixtures/** -text
 # and the image would get another name than on other systems.
 crates/container/src/**/*.sh text eol=lf
 
+# The same for a test's plugin, whose scripts run in containers too.
+tests/e2e/container/hostile/** text eol=lf
+
 # What a container printed: a test input that must stay as it was.
 crates/container/src/run/fixtures/** -text

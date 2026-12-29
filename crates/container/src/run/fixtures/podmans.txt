@@ -332,3 +332,133 @@
 /dev/tty
 /dev/urandom
 /dev/zero
+== Ubuntu 24.04 of GitHub, Podman 4.9.3, rootless, crun 1.14.1
+464 468 259:1 /home/runner/.local/share/containers/storage/volumes/e18fee062bc5611fd5f985df1a422ce3a87399ac9ce4f2b4ecc1a63ec1c0cd45/_data /work rw,nosuid,nodev,relatime - ext4 /dev/root rw,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+465 468 0:50 /containers/overlay-containers/4c734f87d6a874e04072fbb69e3d920f3723ad502af60df1ecbfc0f5ff38808f/userdata/resolv.conf /etc/resolv.conf ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=1636648k,nr_inodes=409162,mode=700,uid=1001,gid=1001,inode64
+466 471 0:50 /containers/overlay-containers/4c734f87d6a874e04072fbb69e3d920f3723ad502af60df1ecbfc0f5ff38808f/userdata/.containerenv /run/.containerenv ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=1636648k,nr_inodes=409162,mode=700,uid=1001,gid=1001,inode64
+467 468 0:50 /containers/overlay-containers/4c734f87d6a874e04072fbb69e3d920f3723ad502af60df1ecbfc0f5ff38808f/userdata/hostname /etc/hostname ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=1636648k,nr_inodes=409162,mode=700,uid=1001,gid=1001,inode64
+468 403 0:51 / / ro,relatime - overlay overlay rw,lowerdir=/home/runner/.local/share/containers/storage/overlay/l/O6E2SXYTX5KUWOAO6NLTOCEA6U:/home/runner/.local/share/containers/storage/overlay/l/6V62PVE4BMJBVDVQX4UAYUW7HZ:/home/runner/.local/share/containers/storage/overlay/l/X2SHPU6OICHXA5GJL25OPFUNZ6,upperdir=/home/runner/.local/share/containers/storage/overlay/0ad12fcb11afe4f6bdec5fde9a681ff186c71beca318da12141416b42a612cde/diff,workdir=/home/runner/.local/share/containers/storage/overlay/0ad12fcb11afe4f6bdec5fde9a681ff186c71beca318da12141416b42a612cde/work,redirect_dir=nofollow,uuid=on,fsync=volatile,userxattr
+469 468 0:55 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+470 468 0:56 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,uid=1001,gid=1001,inode64
+471 468 0:57 / /run rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=755,uid=1001,gid=1001,inode64
+472 468 0:58 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw
+473 468 0:59 / /tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=65536k,uid=1001,gid=1001,inode64
+474 470 0:60 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=165540,mode=620,ptmxmode=666
+475 470 0:61 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=65536k,uid=1001,gid=1001,inode64
+476 471 0:62 / /run/secrets ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=4k,uid=1001,gid=1001,inode64
+477 468 0:63 / /var/tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,uid=1001,gid=1001,inode64
+478 470 0:64 / /dev/mqueue ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=4k,uid=1001,gid=1001,inode64
+479 472 0:31 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot
+480 470 0:7 /null /dev/null rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+481 470 0:7 /zero /dev/zero rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+482 470 0:7 /full /dev/full rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+483 470 0:7 /tty /dev/tty rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+484 470 0:7 /random /dev/random rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+485 470 0:7 /urandom /dev/urandom rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+486 469 0:65 / /proc/acpi ro,relatime - tmpfs tmpfs rw,size=0k,uid=1001,gid=1001,inode64
+487 469 0:7 /null /proc/kcore ro,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+488 469 0:7 /null /proc/keys ro,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+489 469 0:7 /null /proc/latency_stats ro,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+490 469 0:7 /null /proc/timer_list ro,nosuid,noexec,relatime - devtmpfs devtmpfs rw,size=7422084k,nr_inodes=1855521,mode=755,inode64
+491 469 0:66 / /proc/scsi ro,relatime - tmpfs tmpfs rw,size=0k,uid=1001,gid=1001,inode64
+492 472 0:67 / /sys/firmware ro,relatime - tmpfs tmpfs rw,size=0k,uid=1001,gid=1001,inode64
+493 472 0:68 / /sys/dev/block ro,relatime - tmpfs tmpfs rw,size=0k,uid=1001,gid=1001,inode64
+494 469 0:55 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw
+495 469 0:55 /fs /proc/fs ro,nosuid,nodev,noexec,relatime - proc proc rw
+496 469 0:55 /irq /proc/irq ro,nosuid,nodev,noexec,relatime - proc proc rw
+497 469 0:55 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw
+498 469 0:55 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime - proc proc rw
+/dev/full
+/dev/null
+/dev/pts/ptmx
+/dev/random
+/dev/tty
+/dev/urandom
+/dev/zero
+== Podman machine on macOS (Fedora CoreOS 44, SELinux), Podman 5.8.11, rootless, crun 1.31
+214 587 253:4 /ostree/deploy/fedora-coreos/var/home/core/.local/share/containers/storage/volumes/2629fe01e1ba9bf67ec903517810da0f3bce207a49a90a14f2b7b69af9a0889f/_data /work rw,nosuid,nodev,relatime - xfs /dev/vda4 rw,seclabel,inode64,logbufs=8,logbsize=32k,prjquota
+215 587 0:51 /containers/overlay-containers/52a526605ed1d4121cf4be7849d06d881fac3c7b76d1312e3b011b266f0306cb/userdata/hostname /etc/hostname ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+231 587 0:51 /containers/overlay-containers/52a526605ed1d4121cf4be7849d06d881fac3c7b76d1312e3b011b266f0306cb/userdata/resolv.conf /etc/resolv.conf ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+244 246 0:51 /containers/overlay-containers/52a526605ed1d4121cf4be7849d06d881fac3c7b76d1312e3b011b266f0306cb/userdata/.containerenv /run/.containerenv ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+245 587 0:60 / /tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",size=65536k,uid=501,gid=1000,inode64
+246 587 0:61 / /run rw,nosuid,nodev,relatime - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",mode=755,uid=501,gid=1000,inode64
+247 587 0:62 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+248 587 0:63 / /dev rw,nosuid - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",size=65536k,mode=755,uid=501,gid=1000,inode64
+249 587 0:64 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw,seclabel
+251 587 0:65 / /var/tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",uid=501,gid=1000,inode64
+267 246 0:66 / /run/secrets ro,nosuid,nodev,relatime - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",size=4k,uid=501,gid=1000,inode64
+269 248 0:68 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",size=65536k,uid=501,gid=1000,inode64
+270 248 0:69 / /dev/mqueue ro,nosuid,nodev,relatime - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c106,c979",size=4k,uid=501,gid=1000,inode64
+271 248 0:70 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,context="system_u:object_r:container_file_t:s0:c106,c979",gid=100004,mode=620,ptmxmode=666
+272 249 0:28 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,seclabel,nsdelegate,memory_recursiveprot,memory_hugetlb_accounting
+359 247 0:51 /crun/.empty-directory /proc/acpi ro,nosuid,nodev,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+587 415 0:50 / / ro,relatime - overlay overlay rw,context="system_u:object_r:container_file_t:s0:c106,c979",lowerdir=/var/home/core/.local/share/containers/storage/overlay/l/S32S6J2Y4Q2URSUUPEQWHVQUHN:/var/home/core/.local/share/containers/storage/overlay/l/DKCICQH52FDJZT5FHF2B5R4DKY:/var/home/core/.local/share/containers/storage/overlay/l/SX2F5NB6YSIADZ7M3GMBXUUMPV,upperdir=/var/home/core/.local/share/containers/storage/overlay/35fd2749ee0600b72f06a661866d7b69767c82b57c776c034b008248b5f0b4cf/diff,workdir=/var/home/core/.local/share/containers/storage/overlay/35fd2749ee0600b72f06a661866d7b69767c82b57c776c034b008248b5f0b4cf/work,redirect_dir=nofollow,uuid=on,fsync=volatile,userxattr
+588 248 0:7 /null /dev/null rw,nosuid,noexec - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+589 248 0:7 /zero /dev/zero rw,nosuid,noexec - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+590 248 0:7 /full /dev/full rw,nosuid,noexec - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+591 248 0:7 /tty /dev/tty rw,nosuid,noexec - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+592 248 0:7 /random /dev/random rw,nosuid,noexec - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+593 248 0:7 /urandom /dev/urandom rw,nosuid,noexec - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+594 247 0:51 /crun/.empty-directory /proc/scsi ro,nosuid,nodev,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+595 247 0:7 /null /proc/kcore ro,nosuid - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+596 247 0:7 /null /proc/keys ro,nosuid - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+597 247 0:7 /null /proc/latency_stats ro,nosuid - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+598 249 0:51 /crun/.empty-directory /sys/firmware ro,nosuid,nodev,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+599 247 0:7 /null /proc/timer_list ro,nosuid - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+600 249 0:51 /crun/.empty-directory /sys/fs/selinux ro,nosuid,nodev,relatime - tmpfs tmpfs rw,seclabel,size=605120k,nr_inodes=151280,mode=700,uid=501,gid=1000,inode64
+602 247 0:7 /null /proc/interrupts ro,nosuid - devtmpfs devtmpfs rw,seclabel,size=2952072k,nr_inodes=738018,mode=755,inode64
+603 247 0:62 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw
+604 247 0:62 /fs /proc/fs ro,nosuid,nodev,noexec,relatime - proc proc rw
+605 247 0:62 /irq /proc/irq ro,nosuid,nodev,noexec,relatime - proc proc rw
+606 247 0:62 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw
+607 247 0:62 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime - proc proc rw
+/dev/full
+/dev/null
+/dev/pts/ptmx
+/dev/random
+/dev/tty
+/dev/urandom
+/dev/zero
+== Podman machine on Windows (Fedora 44 in WSL 2), Podman 5.8.11, rootless, crun 1.30
+591 669 8:48 /home/user/.local/share/containers/storage/volumes/b1eb7c0c0c27828194f204215c5227e3460d21705655e97d389b44130e6e5a50/_data /work rw,nosuid,nodev,relatime - ext4 /dev/sdd rw,discard,errors=remount-ro,data=ordered
+592 669 0:85 /containers/overlay-containers/048e7d6a959b498a3cb2c6ae59f6e913f2b9d22354d45c1c4c0f823a4f7aba01/userdata/hostname /etc/hostname ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+593 669 0:85 /containers/overlay-containers/048e7d6a959b498a3cb2c6ae59f6e913f2b9d22354d45c1c4c0f823a4f7aba01/userdata/resolv.conf /etc/resolv.conf ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+594 597 0:85 /containers/overlay-containers/048e7d6a959b498a3cb2c6ae59f6e913f2b9d22354d45c1c4c0f823a4f7aba01/userdata/.containerenv /run/.containerenv ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+596 669 0:92 / /tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,size=65536k,uid=1000,gid=1000
+597 669 0:93 / /run rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=755,uid=1000,gid=1000
+598 669 0:94 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+599 669 0:95 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,uid=1000,gid=1000
+600 669 0:96 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw
+601 669 0:97 / /var/tmp rw,nosuid,nodev,relatime - tmpfs tmpfs rw,uid=1000,gid=1000
+602 597 0:98 / /run/secrets ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=4k,uid=1000,gid=1000
+604 599 0:100 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=65536k,uid=1000,gid=1000
+605 599 0:101 / /dev/mqueue ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=4k,uid=1000,gid=1000
+606 599 0:102 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=524292,mode=620,ptmxmode=666
+607 600 0:25 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate
+608 598 0:85 /crun/.empty-directory /proc/acpi ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+669 611 0:86 / / ro,relatime - overlay overlay rw,lowerdir=/home/user/.local/share/containers/storage/overlay/l/LLKOQZI6VCNY5HRAOU674RSL6P:/home/user/.local/share/containers/storage/overlay/l/Z57E3YFHHIA7G4T3A7A6G2OPH7:/home/user/.local/share/containers/storage/overlay/l/D2XD5RUDLNW253VFJGDDRNHBS7,upperdir=/home/user/.local/share/containers/storage/overlay/a20d35a89b73622e24147a31eb6ccdee6800500f7a327d01a0468df5db9c8b19/diff,workdir=/home/user/.local/share/containers/storage/overlay/a20d35a89b73622e24147a31eb6ccdee6800500f7a327d01a0468df5db9c8b19/work,redirect_dir=nofollow,uuid=on,fsync=volatile,userxattr
+670 599 0:6 /null /dev/null rw,nosuid,noexec,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+671 599 0:6 /zero /dev/zero rw,nosuid,noexec,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+672 599 0:6 /full /dev/full rw,nosuid,noexec,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+673 599 0:6 /tty /dev/tty rw,nosuid,noexec,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+674 599 0:6 /random /dev/random rw,nosuid,noexec,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+675 599 0:6 /urandom /dev/urandom rw,nosuid,noexec,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+676 598 0:85 /crun/.empty-directory /proc/scsi ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+677 598 0:6 /null /proc/kcore ro,nosuid,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+678 598 0:6 /null /proc/keys ro,nosuid,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+679 600 0:85 /crun/.empty-directory /sys/firmware ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+680 598 0:6 /null /proc/timer_list ro,nosuid,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+681 600 0:85 /crun/.empty-directory /sys/fs/selinux ro,nosuid,nodev,relatime - tmpfs tmpfs rw,size=813008k,nr_inodes=203252,mode=700,uid=1000,gid=1000
+683 598 0:6 /null /proc/interrupts ro,nosuid,relatime - devtmpfs none rw,size=4059932k,nr_inodes=1014983,mode=755
+684 598 0:94 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw
+685 598 0:94 /fs /proc/fs ro,nosuid,nodev,noexec,relatime - proc proc rw
+686 598 0:94 /irq /proc/irq ro,nosuid,nodev,noexec,relatime - proc proc rw
+687 598 0:94 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw
+688 598 0:94 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime - proc proc rw
+/dev/full
+/dev/null
+/dev/pts/ptmx
+/dev/random
+/dev/tty
+/dev/urandom
+/dev/zero

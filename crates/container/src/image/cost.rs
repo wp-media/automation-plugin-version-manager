@@ -44,8 +44,8 @@ impl Cost {
 
     /// The cost of one image: the table. Measured with `du` for every PHP on
     /// amd64 and arm64 with Docker 29, which keeps each layer twice,
-    /// compressed and unpacked; the larger numbers, and some room, as packages
-    /// grow. The peak has the PHP on its way in it, a file of this machine.
+    /// compressed and unpacked; the larger numbers, and more than 1 MB of room, as
+    /// packages grow. The peak has the PHP on its way in it, a file of this machine.
     /// Podman needs less disk, and has no table of its own.
     ///
     /// # Arguments
@@ -56,12 +56,12 @@ impl Cost {
         let (download, peak, kept) = match part {
             Part::Base => (56, 190, 168),
             Part::Php(Php::V7_4) => (34, 195, 37),
-            Part::Php(Php::V8_0) => (37, 205, 38),
-            Part::Php(Php::V8_1) => (41, 235, 48),
-            Part::Php(Php::V8_2) => (43, 240, 50),
+            Part::Php(Php::V8_0) => (39, 205, 40),
+            Part::Php(Php::V8_1) => (43, 235, 50),
+            Part::Php(Php::V8_2) => (44, 240, 50),
             Part::Php(Php::V8_3) => (45, 250, 52),
-            Part::Php(Php::V8_4) => (49, 265, 54),
-            Part::Php(Php::V8_5) => (52, 315, 63),
+            Part::Php(Php::V8_4) => (49, 265, 55),
+            Part::Php(Php::V8_5) => (52, 315, 65),
         };
         Self::mb(engine, download, peak, kept)
     }

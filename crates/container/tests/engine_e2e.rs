@@ -2,31 +2,30 @@
 //! CI and in the lab, never with the engine of a development machine:
 //!
 //! ```text
-//! APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test engine_e2e -- --ignored
+//! APVM_E2E_THROWAWAY=1 APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test engine_e2e -- --ignored
 //! ```
 //!
 //! - `APVM_E2E_CONTAINER`: `docker` or `podman`; without it nothing runs.
+//! - `GITHUB_ACTIONS=true` or `APVM_E2E_THROWAWAY=1`: this machine may lose
+//!   apvm's images and containers; without it the tests fail.
 //! - `APVM_E2E_IMAGE`: an image with a shell, downloaded if it is missing.
 //! - `APVM_E2E_REASON`: for an engine that cannot be used, the expected
 //!   `err.reason` (`notRunning`, `noPermission`, `tooOld`, or `notDocker` with
 //!   `DOCKER_HOST` at `podman system service`); then only that is checked.
 
+mod common;
+
 use std::time::{Duration, Instant};
 
-use apvm_container::{Engine, Error, Kind, Presence, held::Held, presence};
+use apvm_container::{Engine, Error, Presence, held::Held, presence};
+
+use common::{this_test, wanted};
 
 /// How long a container may take to start.
 const WAIT: Duration = Duration::from_secs(60);
 
 /// What a container runs that ends with its stdin.
 const HOLD: &str = "echo up; cat >/dev/null";
-
-/// The engine to test with, if any is named.
-fn wanted() -> Option<Kind> {
-    let name = std::env::var("APVM_E2E_CONTAINER").ok()?;
-    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
-    Some(kind.expect("APVM_E2E_CONTAINER is docker or podman"))
-}
 
 /// The usable engine of a test, with the image; `None` to skip the test.
 async fn engine() -> Option<Engine> {
@@ -188,6 +187,10 @@ async fn a_start_that_is_given_up_at_any_moment_leaves_no_container() {
 /// many milliseconds.
 const APVM: &str = "APVM_TEST_ENDING";
 
+/// The exit status of that process: the harness, which would end with 0 also
+/// if it ran no test, does not have it.
+const ENDED: i32 = 42;
+
 /// apvm may end in the middle of a start: the CLI after a time limit (its
 /// runtime waits 2 s for blocking tasks), Node.js with `process.exit()` (the
 /// scope is killed, nothing is dropped).
@@ -211,11 +214,11 @@ fn an_apvm_that_ends_at_any_moment_leaves_no_container() {
             let _ = work.as_mut().await;
             if how == "node" {
                 scope.kill_all();
-                std::process::exit(0);
+                std::process::exit(ENDED);
             }
         });
         apvm.shutdown_timeout(Duration::from_secs(2));
-        std::process::exit(0);
+        std::process::exit(ENDED);
     }
     let Some(engine) = runtime().block_on(engine()) else {
         return;
@@ -225,12 +228,11 @@ fn an_apvm_that_ends_at_any_moment_leaves_no_container() {
         for delay in (0..300).step_by(10) {
             let started = Instant::now();
             let name = "an_apvm_that_ends_at_any_moment_leaves_no_container";
-            let ended = std::process::Command::new(std::env::current_exe().expect("this program"))
-                .args([name, "--exact", "--ignored"])
+            let ended = this_test(name)
                 .env(APVM, format!("{how} {delay}"))
                 .output()
                 .expect("it runs");
-            assert!(ended.status.success(), "{ended:?}");
+            assert_eq!(ended.status.code(), Some(ENDED), "{ended:?}");
             slowest = slowest.max(started.elapsed());
         }
         runtime().block_on(nothing_is_left(&engine, how));
