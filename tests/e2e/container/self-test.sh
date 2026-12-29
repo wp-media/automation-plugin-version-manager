@@ -3,6 +3,7 @@
 # self-test.sh — tests of this folder's scripts without an engine, the network or GitHub:
 # the guards that notice a test that did not run, the judgement of costs, what gets a second
 # try, and the workflows. Stand-ins for `cargo`, `skopeo` and `curl` come first on PATH.
+# CI lints with ubuntu-24.04's shellcheck 0.9.0, which reports more than newer ones: try it.
 set -euo pipefail
 
 HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" >/dev/null && pwd)"
@@ -355,6 +356,76 @@ USED='5\t/a\n7\ttotal\n'
 check "kept" "7 status 0" "$(call builds.sh kept | xargs)"
 USED='0\ttotal\n'
 check "kept: nothing" "status 1" "$(call builds.sh kept)"
+
+# What the engine keeps, in MB, each time it is asked; the last one for good
+stand_in sudo <<'SH'
+#!/bin/sh
+echo x >>"$CALLS"
+now=$(echo "$SIZES" | awk -v n="$(wc -l <"$CALLS")" '{ print $(n < NF ? n : NF) }')
+[ "$now" = none ] || printf '%s000000\ttotal\n' "$now"
+SH
+CALLS="$WORK/calls-kept"
+export SIZES
+# grown NAME PATTERN SIZES [BEFORE] — what `not_grown` says with a slack of 100 MB, if
+# before it were 626 MB.
+grown() {
+	: >"$CALLS"
+	has "$1" "$2" "$(SIZES=$3 call builds.sh not_grown x "${4-626000000}" 100000000)"
+}
+grown "kept: less" '^status 0$' 602
+grown "kept: much less" '^status 0$' 141
+grown "kept: the same" '^status 0$' 626
+grown "kept: a little more" '^status 0$' 726
+grown "kept: too much more" "^::error title=The engine's data grew::x: 727 MB instead of 626 MB" 727
+check "kept: too much more: asked for 2 minutes" 25 "$(wc -l <"$CALLS" | tr -d ' ')"
+grown "kept: more, until it is removed" '^status 0$' "1400 900 640"
+grown "kept: no number" '^::error title=Size not known' none
+grown "kept: no number after the first" '^::error title=Size not known' "1400 none"
+grown "kept: no number before" '^::error title=Size not known' 626 ''
+# at_rest NAME WANTED SIZES — what `kept_at_rest` waits for.
+at_rest() {
+	: >"$CALLS"
+	check "$1" "$2" "$(SIZES=$3 call builds.sh kept_at_rest | xargs)"
+}
+at_rest "at rest: at once" "141000000 status 0" 141
+at_rest "at rest: when it falls no more" "141000000 status 0" "626 611 300 142 141 1"
+at_rest "at rest: no number" "status 1" none
+at_rest "at rest: no number after the first" "status 1" "626 none"
+at_rest "at rest: after 2 minutes" "152000000 status 0" "$(seq 200 -2 2 | xargs)"
+
+# in_a_row SIZES IMAGES — runs `disk 2` without real builds; IMAGES is a shell command of
+# the engine's stand-in for its images, $ROW a file that is there after the first build.
+in_a_row() {
+	: >"$CALLS"
+	rm -f "$WORK/row"
+	engine_says : : "$2"
+	cat >"$WORK/row.sh" <<'SH'
+. "$1"
+df() { :; }
+stat() { echo "1 * 1"; }
+cloned() { :; }
+build() { touch "$ROW"; }
+disk 2
+SH
+	SIZES=$1 ROW="$WORK/row" PATH="$WORK/bin:$PATH" bash "$WORK/row.sh" "$(functions_of builds.sh)" 2>&1 &&
+		echo "status 0" || echo "status $?"
+}
+two='echo b; echo a'
+has "builds in a row" '^status 0$' "$(in_a_row "626 141" "$two")"
+has "builds in a row: compared with the engine at rest" 'grew::after 2 builds: 626 MB instead of 141 MB' \
+	"$(in_a_row "626 141 141 626" "$two")"
+# shellcheck disable=SC2016 # for the stand-in
+{
+	has "builds in a row: an image is gone" "^::error title=The engine's images changed::after 2 builds: a instead of a b" \
+		"$(in_a_row 141 'echo a; [ -e "$ROW" ] || echo b')"
+	has "builds in a row: an image is new" "^::error title=The engine's images changed" \
+		"$(in_a_row 141 'echo a; [ ! -e "$ROW" ] || echo b')"
+	has "builds in a row: no answer about images" '^::error title=Images not known::after' \
+		"$(in_a_row 141 'echo a; [ ! -e "$ROW" ] || exit 1')"
+}
+has "builds in a row: no image before" '^::error title=Images not known::before' "$(in_a_row 141 :)"
+has "builds in a row: no number before" '^::error title=Size not known::before' "$(in_a_row none "$two")"
+CALLS="$WORK/calls"
 stand_in sudo </dev/null
 
 mkdir "$WORK/three"
@@ -661,12 +732,19 @@ has "second-try.sh wants a command" '^status 2$' "$(again '{}' nothing)"
 check "no workflow writes issues" "" "$(grep -nE 'issues: *write|write-all|gh issue' "$WORKFLOWS"/*.yml || true)"
 check "the scheduled workflows only read" "" \
 	"$(grep -nE '^ *[a-z-]+: *write|secrets|github\.token|GITHUB_TOKEN' "$WORKFLOWS"/{container-pins,container-pins-try,qa-pins,cancelled-is-failed}.yml || true)"
+# found PATTERN [FILE…] — prints the lines of the workflows (or stdin) that match; also says
+# if it could not look, which is not "none".
+found() {
+	local status=0
+	(cd "$WORKFLOWS" || exit 2; grep -nE -- "$@") || status=$?
+	[ "$status" -le 1 ] || echo "it could not look: $status"
+}
 # Nothing may hide a failure but `continue-on-error` of a job in the first try
-hidden=$(cd "$WORKFLOWS" && sed 's/\${{[^}]*}}//g' "${SCHEDULED[@]}" | grep -nE '\|\||set \+e|exit 0|(;|&&) *(true|:)( |$)' || true)
+hidden=$(cd "$WORKFLOWS" && sed 's/\${{[^}]*}}//g' "${SCHEDULED[@]}" | found '\|\||set \+e|exit 0|(;|&&) *(true|:)( |$)')
 check "no command hides a failure" "" "$hidden"
-check "no step may fail" "" "$(cd "$WORKFLOWS" && grep -nE '^     .*continue-on-error' "${SCHEDULED[@]}" || true)"
+check "no step may fail" "" "$(found '^     .*continue-on-error' "${SCHEDULED[@]}")"
 check "no job may fail outside the tries" "" \
-	"$(cd "$WORKFLOWS" && grep -n 'continue-on-error' container-pins.yml cancelled-is-failed.yml || true)"
+	"$(found 'continue-on-error' container-pins.yml cancelled-is-failed.yml)"
 # steps_when WORKFLOW… — prints the conditions of the steps, each once.
 steps_when() {
 	(cd "$WORKFLOWS" && sed -nE 's/^ {6,}(- )?if: *//p' "$@" | LC_ALL=C sort -u)
@@ -734,6 +812,10 @@ line() {
 	check "a cancelled run: nothing of the event in the script" "" \
 		"$(sed -n '/^        run: |$/,/^        env:$/p' <<<"$text" | grep -F '${{' || true)"
 }
+check "CI: its last job waits for each other one" "$(jobs_of ci.yml | sed '/^ci$/d' | sort)" \
+	"$(job_of ci.yml ci | sed -n 's/^    needs: \[\(.*\)\]$/\1/p' | sed 's/, */\n/g' | sort)"
+check "CI: its last job looks at the result of each" "$(jobs_of ci.yml | sed '/^ci$/d' | sort)" \
+	"$(job_of ci.yml ci | grep -oE "needs\.[a-z0-9-]+\.result != 'success'" | cut -d. -f2 | sort)"
 check "each workflow with a schedule is told when it is cancelled" \
 	"$(grep -lE '^  schedule:' "$WORKFLOWS"/*.yml | xargs sed -n 's/^name: //p' | sort)" \
 	"$(sed -n 's/^    workflows: \[\(.*\)\]$/\1/p' "$WORKFLOWS/cancelled-is-failed.yml" | sed 's/, */\n/g' | sort)"
