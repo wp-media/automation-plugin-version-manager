@@ -128,6 +128,9 @@ is built), so the zip runs on all sites the plugin is made for. Everything else 
 the system: GitHub, the clone, your token, licenses, the cache, the delivery. All other
 options work as without it.
 
+**On Windows this is the recommended way to build**, for every plugin
+([why, and how to set it up](../../README.md#builds-on-windows)).
+
 ```text
 Building imagify from branch:develop
   Output: /home/me/out
@@ -208,7 +211,8 @@ switches, asks or waits.
 | of [untrusted code](#git-reference-formats) | `Safer: add --container. The scripts then run in a container and cannot read your files, keys or token. They still reach the internet and your network, and the zip still holds this code.` In the question; after the refusal when nobody can be asked; before the build commands with `--trust-fork` |
 | with [another PHP](#the-systems-php) than the plugin's lowest one | `To build with PHP 7.4, add --container (docker is ready).` After the warning |
 | on Windows, of Imagify, which cannot be built there | `Add --container (docker is ready).` After the error |
-| on Windows, of WP Rocket, which is packaged in another way there | `On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and Linux make, add --container (docker is ready).` |
+| on Windows, of WP Rocket, which is packaged in another way there | `On Windows apvm packages wp-rocket in another way than on macOS and Linux, so building in a container is recommended: add --container (docker is ready).` |
+| on Windows, of any other plugin | `On Windows, building in a container is recommended: add --container (docker is ready).` |
 
 - Of `backwpup`, untrusted code would also get private libraries, so the advice adds `They also get the 3
   private libraries backwpup needs, with their history, and could send them out.`
@@ -1456,6 +1460,8 @@ curl -fsSL https://raw.githubusercontent.com/wp-media/automation-plugin-version-
 ```powershell
 irm https://raw.githubusercontent.com/wp-media/automation-plugin-version-manager/develop/install.ps1 | iex
 ```
+
+Then set up [builds in a container](../../README.md#builds-on-windows), the recommended way on Windows.
 
 ### From Source
 

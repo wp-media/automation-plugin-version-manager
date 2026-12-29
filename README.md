@@ -39,7 +39,7 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 - **Multi-variant builds** — e.g., BackWPup produces `free`, `pro-de`, and `pro-en` variants. You can choose which ones to build (`free` and `pro-en` are the defaults for BackWPup)
 - **Persistent artifact cache** — builds and release downloads are cached (SQLite-indexed, on by default): rebuilding the same commit **at the same version** is served from the cache, and a partial request reuses cached variants and builds only the rest. Per-artifact provenance (`built`/`cache`/`downloaded`), a `--no-cache` override, a `--warm-cache` mode that primes the cache without producing output, and an `apvm cache` maintenance command
 - **Version handling** — required or optional per plugin (BackWPup passes a version to its build and defaults to `9.99.99` when `--ver` is omitted; WP Rocket and Imagify auto-detect it from source, and when you pass `--ver` the requested version is rewritten into the plugin's source so the built artifact actually carries it)
-- **Builds in a container** — `apvm build … --container` runs the plugin's npm/composer scripts in a throwaway Docker or Podman container, with the lowest PHP the plugin supports: no PHP, Composer or npm on your system. The scripts cannot read your files, keys or token, but they still reach the internet, your network and services on your machine, and what they put into the zip runs on your sites ([what it protects, and what not](crates/cli/README.md#in-a-container))
+- **Builds in a container** (the recommended way [on Windows](#builds-on-windows)) — `apvm build … --container` runs the plugin's npm/composer scripts in a throwaway Docker or Podman container, with the lowest PHP the plugin supports: no PHP, Composer or npm on your system. The scripts cannot read your files, keys or token, but they still reach the internet, your network and services on your machine, and what they put into the zip runs on your sites ([what it protects, and what not](crates/cli/README.md#in-a-container))
 - **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Plugin changes are planned (`--dry-run` shows the plan), verified by re-reading WordPress, and logged. Removing or replacing plugin files or data, or switching a sibling variant off, asks first (`-y` skips), as does a `wp run` that may write; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
 - **WP Rocket with its license** — `apvm license add reseller` keeps a license (email and key, under a name you choose) in a private file, `~/.apvm/licenses.json`; `apvm build wp-rocket pr:12 ./out --license reseller` puts it into the delivered zip, `wp-rocket-<version>-licensed-reseller.zip`. The key is asked for without showing it, never printed and never cached, but it is in that zip: do not share it. `apvm wp install … --license reseller` installs it on sites, and Node.js takes `license: 'reseller'`. `apvm license default reseller` lets a build typed at a terminal use it without `--license`; put `--no-license` into scripts ([details](crates/cli/README.md#license-in-the-zip))
 - **Agent skill** — `apvm skill install` installs the bundled [agent skill](https://agentskills.io/specification) (`apvm-cli`) for Claude Code (`.claude/skills/`) and for Codex, OpenCode, Gemini CLI and GitHub Copilot (`.agents/skills/`), into the current project (`./`) or globally with `-g` (`~/`), so the agent knows the full CLI surface; `--target claude|agents` picks one. The skill is embedded in the binary — no network needed, always version-matched
@@ -66,7 +66,7 @@ from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
 - [**Rust**](https://www.rust-lang.org/tools/install) ≥ 1.97.0 (2024 edition)
 - **Git** installed and in `PATH` (≥ 2.31 for private repositories: apvm passes the token through `GIT_CONFIG_COUNT`)
 - **GitHub authentication** for private repositories (optional for public). The tool auto-detects tokens from multiple sources (config file, environment variables, `gh` CLI)
-- Plugin-specific build tools (npm, composer, gulp, rsync, zip, etc.) as needed (try `apvm info [plugin-name]` to learn more about a specific plugin). A build warns when the system's PHP is not the plugin's lowest one and that may matter to the zip ([details](crates/cli/README.md#the-systems-php)). With [`--container`](crates/cli/README.md#in-a-container) Docker or Podman (4.0 or later) replaces them all, on Windows Docker Desktop with Linux containers
+- Plugin-specific build tools (npm, composer, gulp, rsync, zip, etc.) as needed (try `apvm info [plugin-name]` to learn more about a specific plugin). A build warns when the system's PHP is not the plugin's lowest one and that may matter to the zip ([details](crates/cli/README.md#the-systems-php)). With [`--container`](crates/cli/README.md#in-a-container) Docker or Podman (4.0 or later) replaces them all: the recommended way [on Windows](#builds-on-windows), with Docker Desktop set to Linux containers, its default
 - For site deployment: the OpenSSH client, and on each server key-based SSH, POSIX `sh`, WP-CLI and, when the plugin files belong to another user, password-less `sudo` ([details](.claude/skills/apvm-cli/references/sites.md#requirements))
 
 ## Installation
@@ -89,6 +89,8 @@ curl -fsSL https://raw.githubusercontent.com/wp-media/automation-plugin-version-
 irm https://raw.githubusercontent.com/wp-media/automation-plugin-version-manager/develop/install.ps1 | iex
 ```
 
+Then set up [builds in a container](#builds-on-windows), the recommended way on Windows.
+
 The installer will:
 - Detect your OS and architecture
 - Download the correct binary from the [latest GitHub release](https://github.com/wp-media/automation-plugin-version-manager/releases/latest)
@@ -100,6 +102,22 @@ To override the install directory, set `APVM_INSTALL` before running:
 ```sh
 APVM_INSTALL=/opt/apvm curl -fsSL https://raw.githubusercontent.com/wp-media/automation-plugin-version-manager/develop/install.sh | sh
 ```
+
+### Builds on Windows
+
+**On Windows, build in a container (recommended).** Install [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/), start it, and run this once:
+
+```powershell
+apvm config set container true
+```
+
+The commands of every build then run in a Linux container, the same way as in a container on macOS or Linux. Builds directly on Windows are little tested in real use, WP Rocket is packaged in another way there, and Imagify can't be built there at all.
+
+- It is a recommendation: `--no-container` builds on Windows itself, as does every build without this setting or `--container`.
+- Node.js does not read this setting: pass `container: true` [there](crates/napi/README.md#builds-in-a-container).
+- Everything else (downloads of releases, sites, licenses, the cache) runs on Windows directly, with or without a container.
+
+[What a container protects, needs and costs](crates/cli/README.md#in-a-container)
 
 ### Install from Source
 

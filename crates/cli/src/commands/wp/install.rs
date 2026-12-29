@@ -280,7 +280,8 @@ const CONTAINER_LONG_HELP: &str = "With <PLUGIN>: run the plugin's build command
      Docker or Podman is asked once the plan is confirmed; without one nothing is built and no \
      site is changed. A cached build needs neither, and a release is only downloaded. Not \
      where apvm runs in a container itself: refused before any site is reached.\n\n\
-     Make it the default with `apvm config set container true`, for `apvm build` too.";
+     Make it the default with `apvm config set container true`, for `apvm build` too \
+     (recommended on Windows).";
 
 /// `--no-container`'s help in `wp install`.
 const NO_CONTAINER_HELP: &str = "With <PLUGIN>: build on this system, though `container` is \

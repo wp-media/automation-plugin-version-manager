@@ -1033,8 +1033,9 @@ pub struct BuildOptions<'a> {
     /// absent: that default.
     ///
     /// Use it for code of others, when this system's PHP is not the lowest the
-    /// plugin supports, and on Windows, where `imagify` is built no other way
-    /// and `wp-rocket` is packaged in a way of its own.
+    /// plugin supports, and on Windows for every plugin: builds directly on it
+    /// are little tested in real use, `imagify` is built no other way there and
+    /// `wp-rocket` is packaged in a way of its own.
     ///
     /// - **What it protects:** the scripts cannot read this machine's files,
     ///   environment and keys, nor apvm's token, licenses and cache. Nothing of

@@ -182,6 +182,13 @@ PHP, Composer or npm. Git, the token, licenses, the cache and the delivery stay 
 All options above work with it. **Suggest it** for untrusted code, when the system's PHP is not the
 plugin's lowest one, and when build tools are missing.
 
+**On Windows it is the recommended way, for every plugin:** builds directly on Windows are little tested
+in real use, WP Rocket is packaged in another way there, and Imagify cannot be built there at all. So on
+Windows pass `--container` by default if an engine is there (`apvm container` tells), and suggest
+`apvm config set container true` to the user, once. Without an engine suggest Docker Desktop; with
+`--no-container` WP Rocket and BackWPup build on Windows itself (never suggest it for code of others).
+Only builds need a container: release downloads, sites, licenses and the cache run on Windows directly.
+
 - Precedence: `--container`/`--no-container`, then config `container`, else the system. Engine:
   config `container-engine`, else Docker, or Podman if Docker cannot be used.
 - PHP: always the lowest the plugin supports (`Requires PHP` of the commit; none given: 7.4 and a `⚠`).
@@ -225,8 +232,9 @@ plugin's lowest one, and when build tools are missing.
   log), once per build at most, for the first of: untrusted code (`Safer: add --container. The scripts then
   run in a container and …`: in the question, after the refusal without a terminal, before the
   commands with `--trust-fork`); another PHP (`To build with PHP 7.4, add --container (docker is ready).`);
-  WP Rocket on Windows (`On Windows apvm packages wp-rocket in a way of its own. For the build that macOS and
-  Linux make, add --container …`). Imagify cannot be built on Windows itself: after that error `Add --container
+  Windows (`On Windows, building in a container is recommended: add --container …`; WP Rocket: `On Windows
+  apvm packages wp-rocket in another way than on macOS and Linux, so building in a container is recommended:
+  add --container …`). Imagify cannot be built on Windows itself: after that error `Add --container
   (docker is ready).` For untrusted `backwpup` code it adds `They also get the 3 private libraries …`. Without a
   usable engine: `add --container (docker is installed, but gave no usable answer in time: check that it
   runs)`, `install Docker, or Podman 4.0 or later, and add --container`, or, for an engine chosen in
