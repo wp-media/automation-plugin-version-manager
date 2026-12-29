@@ -225,6 +225,77 @@ has "another failure: once" '^calls 1$' "$said"
 check "another failure: nothing about the network" 0 "$(grep -c '^address of' <<<"$said" || true)"
 has "another failure" 'Build failed' "$said"
 
+# A runner that sends a host to a proxy of its own, which Podman's containers cannot reach.
+# $HERE_IS and $THERE_IS are the addresses that the runner and a container get.
+stand_in getent <<'SH'
+#!/bin/sh
+printf '%b' "$HERE_IS"
+SH
+stand_in podman <<'SH'
+#!/bin/sh
+case "$1" in
+image) printf '%b' "$IMAGES" ;;
+run)
+	[ -n "$THERE_IS" ] || exit 125
+	echo "* connect to $THERE_IS port 443 from 127.0.0.1 port 39382 failed: ${ENDS:-Connection refused}" ;;
+esac
+SH
+cp "$WORK/bin/podman" "$WORK/bin/docker"
+export HERE_IS THERE_IS ENDS=''
+refused="Command 'cd /work && composer install' failed with exit code Some(100): x\\n  Failed to download a from dist: curl error 7 while downloading https://api.github.com/a: Failed to connect to api.github.com:443 after 0 ms: Could not connect to server\\n\\nIn CurlDownloader.php line 580:"
+# proxied NAME CALLS PATTERN WHY [ENGINE] — a build that fails with WHY each time: how often
+# apvm is called, and a pattern of what is said.
+proxied() {
+	: >"$CALLS"
+	stand_in apvm <<'SH'
+#!/bin/sh
+echo x >>"$CALLS"
+echo "{\"error\": {\"message\": \"$WHY\"}}"
+exit 1
+SH
+	said=$(WHY=${4//\\n/\\\\n} APVM_E2E_CONTAINER=${5:-podman} call builds.sh build p ref)
+	check "$1: calls" "$2" "$(wc -l <"$CALLS" | tr -d ' ')"
+	has "$1" "$3" "$said"
+}
+# at HERE THERE — the addresses.
+at() {
+	HERE_IS="$1 STREAM api.github.com\n$1 DGRAM\n" THERE_IS=$2
+}
+at 127.0.0.2 127.0.0.2
+proxied "a proxy of the runner" 1 '^::warning title=Not tested on this runner::.* ended at: p ref\. The runner sends api.github.com' "$refused"
+has "a proxy of the runner: no failure" '^status 0$' "$said"
+check "a proxy of the runner: no error" 0 "$(grep -c '::error' <<<"$said" || true)"
+# As Imagify's own script and another curl say it
+other=${refused/cd \/work && composer install/bash bin/build-zip.sh a.zip}
+other=${other/com:443/com port 443}
+proxied "in other words" 1 '^status 0$' "${other/Could not connect to server/Connection refused}"
+at ::1 ::1
+proxied "a proxy at ::1" 1 '^status 0$' "$refused"
+at 127.0.0.2 127.0.0.2
+proxied "Docker" 2 'title=Build failed' "$refused" docker
+at 127.0.0.2 192.0.2.1
+proxied "a loopback only on the runner" 2 'title=Build failed' "$refused"
+at 192.0.2.1 127.0.0.2
+proxied "a loopback only in the container" 2 'title=Build failed' "$refused"
+HERE_IS='127.0.0.2 STREAM\n192.0.2.1 STREAM\n'
+proxied "a loopback beside a real address" 2 'title=Build failed' "$refused"
+HERE_IS=''
+proxied "no address on the runner" 2 'title=Build failed' "$refused"
+at 127.0.0.2 ''
+proxied "a container that does not start" 2 'title=Build failed' "$refused"
+at 127.0.0.2 127.0.0.2
+ENDS='Connection timed out' proxied "not refused, but silent" 2 'title=Build failed' "$refused"
+IMAGES='' proxied "no image to ask from" 2 'title=Build failed' "$refused"
+proxied "another failure" 1 'title=Build failed' "No space left on device"
+proxied "refused on the way, failed for something else" 2 'title=Build failed' "${refused/Some(100)/Some(1)}"
+proxied "no route is not refused" 2 'title=Build failed' "${refused/Could not connect to server/No route to host}"
+proxied "refused, but Composer did not end for it" 2 'title=Build failed' "${refused/In CurlDownloader/In Other}"
+proxied "refused, and another download timed out" 2 'title=Build failed' "$refused\\ncurl error 28 while downloading https://a.example"
+proxied "refused, and a package is not there" 2 'title=Build failed' "$refused\\nThe file could not be downloaded (HTTP/2 404)"
+proxied "refused by two hosts" 2 'title=Build failed' "$refused\\n${refused//api.github.com/b.example}"
+# The status alone is no excuse
+check "a status of 75 by itself" "status 75" "$(call builds.sh exit 75)"
+
 # The mounts of a running container are printed, in bounds, and are never a failure
 stand_in podman <<'SH'
 #!/bin/sh

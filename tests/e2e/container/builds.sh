@@ -21,6 +21,8 @@
 #              deliver nothing and keep no image. If the relay cuts nothing off any more, a
 #              warning, and the zip must be whole. Removes the images.
 #   clean      `apvm container clean`: the engine keeps what it did before the first build.
+# On a runner whose own proxy keeps Podman's containers from GitHub a command ends early,
+# with a warning and without failure: see unreachable_host.
 #
 # Environment: APVM (target/debug/apvm), RUNNER_TEMP (all is kept below it).
 set -euo pipefail
@@ -70,6 +72,11 @@ failed_host() {
 	echo "${host:-api.github.com}"
 }
 
+# an_image — prints the name of a build image that the engine has; fails if it has none.
+an_image() {
+	"$ENGINE" image ls --format '{{.Repository}}:{{.Tag}}' | grep -m1 '^localhost/apvm-build:'
+}
+
 # What tell_network runs: the resolver, the host's addresses, and a request to it. A Mac and
 # Git's bash have no getent.
 # shellcheck disable=SC2016 # for the inner shell
@@ -84,25 +91,96 @@ tell_network() {
 	host=$(failed_host)
 	echo "== $host from this machine"
 	sh -c "$LOOK" look "$host" 2>&1 || true
-	image=$("$ENGINE" image ls --format '{{.Repository}}:{{.Tag}}' | grep -m1 '^localhost/apvm-build:') || true
+	image=$(an_image) || true
 	echo "== $host from a container of ${image:-no image: the build did not get that far}"
 	# Without the variable Git's bash turns /… in arguments into paths of Windows
 	[ -z "$image" ] ||
 		MSYS_NO_PATHCONV=1 "$ENGINE" run --rm "$image" sh -c "$LOOK" look "$host" 2>&1 || true
 }
 
+# An address of the machine itself, or in a container of that one
+LOOPBACK='(127(\.[0-9]+){3}|::1)'
+
+# The status of a command that ends because this runner cannot test it, and the file that
+# says so: both are needed (the trap at the end)
+UNTESTED=75
+
+# refused_host FILE — prints the host, if the build whose error is in FILE failed for
+# nothing but refused connections to one host: Composer's downloader ended the step (100,
+# also through a plugin's own script), and all it could not download was refused (curl's 7,
+# in the words of one curl or another).
+refused_host() {
+	local errors hosts tries
+	grep -qF 'failed with exit code Some(100)' "$1" || return 1
+	grep -qE '^In CurlDownloader\.php line' "$1" || return 1
+	! grep -qiE 'could not be downloaded|HTTP/[0-9.]+"? [45]' "$1" || return 1
+	errors=$(grep -oiE 'curl error [0-9]+' "$1" | sort -u) || return 1
+	[ "$errors" = "curl error 7" ] || return 1
+	tries=$(grep -oE 'Failed to connect to [a-z0-9.-]+(:| port )[0-9]+ after .*' "$1") || return 1
+	! grep -qvE ' ms: (Could not connect to server|Connection refused) *$' <<<"$tries" || return 1
+	hosts=$(awk '{ sub(/:.*/, "", $5); print $5 }' <<<"$tries" | sort -u)
+	[ "$(wc -l <<<"$hosts")" -eq 1 ] || return 1
+	echo "$hosts"
+}
+
+# is_loopback_here HOST — whether this machine has nothing but addresses of itself for it.
+is_loopback_here() {
+	local found
+	found=$(getent ahosts "$1" | awk '{ print $1 }') || return 1
+	# No address at all is an empty line, which is none either
+	! grep -qvxE "$LOOPBACK" <<<"$found"
+}
+
+# is_loopback_in_container HOST — whether a container is sent to itself for HOST and is
+# refused there; prints curl's line. Asked ten times, as it has a second resolver, and the
+# one that answers first counts.
+is_loopback_in_container() {
+	local image said
+	image=$(an_image) || return 1
+	# shellcheck disable=SC2016 # for the shell in the container
+	said=$("$ENGINE" run --rm "$image" sh -c 'for try in 1 2 3 4 5 6 7 8 9 10; do
+		curl -sv --connect-timeout 5 --max-time 10 -o /dev/null "https://$1/" 2>&1
+	done; true' ask "$1") || return 1
+	grep -m1 -E "connect to $LOOPBACK port [0-9]+ .*failed: Connection refused" <<<"$said"
+}
+
+# unreachable_host FILE — prints the host, if the build whose error is in FILE failed
+# because of this runner. Some of GitHub's have a proxy of their own at 127.0.0.2, to which
+# their resolver sends api.github.com. A rootless Podman's containers ask that resolver
+# too, and look for the proxy in themselves; Docker leaves such a resolver out. All of it
+# is measured, so that no fault of apvm's gets by. No way around the proxy is taken: what
+# it is for is not known.
+unreachable_host() {
+	local host
+	[ "$ENGINE" = podman ] || return 1
+	host=$(refused_host "$1") || return 1
+	is_loopback_here "$host" || return 1
+	is_loopback_in_container "$host" >&2 || return 1
+	echo "$host"
+}
+
+# end_untested HOST WHAT — ends the script as one that could not be tested here.
+end_untested() {
+	echo "::warning title=Not tested on this runner::\`$TASK\` ended at: $2. The runner sends $1 to a proxy of its own at 127.0.0.x, which Podman's containers cannot reach. Not checked: the rest of this command. The same with Docker and the tests of the job Container (podman) do not depend on it" >&2
+	touch "$WORK/untested"
+	exit "$UNTESTED"
+}
+
 # build PLUGIN REF OPTIONS… — builds, and prints the path of the zip. What apvm says goes
 # to stderr, its JSON to $WORK/build.json. Once more, and with a warning in the run, if a
 # download failed: a build needs some hundred from GitHub, npm and Packagist. After a
-# pause, as such a failure has lasted for 45 s.
+# pause, as such a failure may last. If it is this runner's (unreachable_host), the script
+# ends.
 build() {
-	local out="$WORK/out" started=$SECONDS try
+	local out="$WORK/out" started=$SECONDS try host
 	for try in 1 2; do
 		rm -rf "$out"
 		apvm build "$1" "$2" "$out" --json "${@:3}" >"$WORK/build.json" && break
 		cat "$WORK/build.json" >&2
 		tell_disk >&2 || true
 		! is_network || tell_network >&2
+		jq -r '.error.message // empty' "$WORK/build.json" >"$WORK/error" || true
+		! host=$(unreachable_host "$WORK/error") || end_untested "$host" "$*"
 		if [ "$try" = 2 ] || ! is_network; then
 			fail "Build failed" "$*"
 		fi
@@ -525,7 +603,7 @@ watch_disk() {
 # disk N — see the usage. A cause seen in the lab was its own quota, on btrfs (F61); this
 # is for the file system of the runner, ext4.
 disk() {
-	local n before start watcher
+	local n before start watcher status
 	df -T "$WORK"
 	cloned imagify-plugin "$IMAGIFY" "$WORK/clone-imagify"
 	before=$(kept)
@@ -535,7 +613,9 @@ disk() {
 		watcher=$!
 		# In a shell of its own, as it ends that when it fails
 		(build imagify HEAD --repo "$WORK/clone-imagify" --container >/dev/null) || {
+			status=$?
 			kill "$watcher"
+			[ "$status" != "$UNTESTED" ] || exit "$UNTESTED"
 			fail "Build $n of $1 failed" "see above; least free: $(mb "$(cat "$WORK/least")")"
 		}
 		kill "$watcher"
@@ -553,6 +633,9 @@ clean() {
 	same_size "after clean" "$(cat "$WORK/before")"
 }
 
+TASK=${1:-}
+rm -f "$WORK/untested"
+trap '[ $? != "$UNTESTED" ] || [ ! -e "$WORK/untested" ] || exit 0' EXIT
 only_throwaway
 use_session
 case "${1:-}" in
