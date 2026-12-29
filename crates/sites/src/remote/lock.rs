@@ -457,6 +457,26 @@ impl HolderInfo {
     }
 }
 
+/// Whether [`HolderInfo::by`] can have `c`: one of `[A-Za-z0-9._@+-]`.
+///
+/// # Arguments
+///
+/// * `c` - A character
+fn is_field_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-')
+}
+
+/// Whether `by`, read from a server, is one apvm can have written
+/// ([`HolderInfo::by`]): then it holds no quote, space or escape with which
+/// it could pass for the text around it.
+///
+/// # Arguments
+///
+/// * `by` - What a holder file says
+pub(crate) fn is_written_by(by: &str) -> bool {
+    (1..=FIELD_CHARS).contains(&by.len()) && by.chars().all(is_field_char)
+}
+
 /// `text` as a holder field: characters outside `[A-Za-z0-9._@+-]` as `_`,
 /// at most [`FIELD_CHARS`] characters, `unknown` when empty.
 ///
@@ -464,11 +484,10 @@ impl HolderInfo {
 ///
 /// * `text` - A local value
 fn clean(text: &str) -> String {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-');
     let cleaned: String = text
         .chars()
         .take(FIELD_CHARS)
-        .map(|c| if allowed(c) { c } else { '_' })
+        .map(|c| if is_field_char(c) { c } else { '_' })
         .collect();
     if cleaned.is_empty() {
         "unknown".into()

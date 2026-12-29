@@ -34,7 +34,7 @@ use super::record::PlanRecord;
 use super::words::{self, SiteUser};
 use crate::commands::build::approval::{INSTALL_LIMITS, raise_advice};
 use crate::commands::inventory::{Failure, HINT, count, table};
-use crate::commands::wp::list::{code_diagnosis, diagnose_line};
+use crate::commands::wp::list::failed_site_advice;
 use crate::commands::wp::ownership;
 
 /// The note printed once after a run that changed plugin files (plan
@@ -272,7 +272,7 @@ fn site_notes(site: &SitePlan) -> String {
     text
 }
 
-/// `✗ <site>: <code>: <message>` and where to look next.
+/// `✗ <site>: <code>: <message>` and what to do next ([`failed_site_advice`]).
 ///
 /// # Arguments
 ///
@@ -281,27 +281,26 @@ fn site_notes(site: &SitePlan) -> String {
 /// * `log` - The run log, if one is written
 fn site_failure(site: &str, error: &SiteError, log: Option<&Path>) -> String {
     let mut text = format!("✗ {site}: {}: {}\n", error.code, printable(&error.message));
-    if let Some(diagnosis) = code_diagnosis(site, error.code, true, log) {
-        text.push_str(&format!("  {}\n", diagnose_line(&diagnosis)));
+    for advice in failed_site_advice(site, error, log) {
+        text.push_str(&format!("  {advice}\n"));
     }
     text
 }
 
-/// A failed site's `diagnose: …` line as a notice, as [`site_failure`]
-/// shows it.
+/// A failed site's advice as notices, as [`site_failure`] shows it.
 ///
 /// # Arguments
 ///
 /// * `site` - The site id
 /// * `error` - Why it failed
 /// * `log` - The run log, if one was written
-fn diagnose_hint(site: &str, error: &SiteError, log: Option<&Path>) -> Option<Advice> {
-    let diagnosis = code_diagnosis(site, error.code, true, log)?;
-    Some((HINT, diagnose_line(&diagnosis)))
+fn failure_hints(site: &str, error: &SiteError, log: Option<&Path>) -> Vec<Advice> {
+    let advice = failed_site_advice(site, error, log).into_iter();
+    advice.map(|line| (HINT, line)).collect()
 }
 
 /// The advice in [`plan_text`] that the dry run's `--json` document has no
-/// field for: where to look next for each failed site.
+/// field for: what to do next about each failed site.
 ///
 /// # Arguments
 ///
@@ -310,7 +309,7 @@ fn diagnose_hint(site: &str, error: &SiteError, log: Option<&Path>) -> Option<Ad
 pub fn plan_advice(plan: PlanParts<'_>, log: Option<&Path>) -> Vec<Advice> {
     let failed = plan.failed.iter();
     failed
-        .filter_map(|failure| diagnose_hint(&failure.site, &failure.error, log))
+        .flat_map(|failure| failure_hints(&failure.site, &failure.error, log))
         .collect()
 }
 
@@ -365,7 +364,7 @@ pub fn result_text(report: &Report, steps: &PlanRecord, log: Option<&Path>) -> S
 /// The advice in [`result_text`] that the `--json` document has no field
 /// for, in the text's order: how to recover a site that no longer boots,
 /// what an ownership report advises ([`ownership::render::advice`]), then
-/// where to look next for each failed site.
+/// what to do next about each failed site.
 ///
 /// # Arguments
 ///
@@ -379,7 +378,8 @@ pub fn result_advice(report: &Report, log: Option<&Path>) -> Vec<Advice> {
     let failed = report
         .sites
         .iter()
-        .filter_map(|site| diagnose_hint(&site.site, site.error.as_ref()?, log));
+        .filter_map(|site| Some(failure_hints(&site.site, site.error.as_ref()?, log)))
+        .flatten();
     items.chain(failed).collect()
 }
 

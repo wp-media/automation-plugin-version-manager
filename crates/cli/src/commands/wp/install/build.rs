@@ -54,8 +54,13 @@ use crate::commands::build::{
 };
 use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::Failure;
-use crate::commands::wp::lifecycle::{Engine, RunWarning};
+use crate::commands::wp::lifecycle::{Engine, Note, RunWarning};
 use crate::status;
+
+/// The run log's line where a build starts. Without it the log of a run
+/// interrupted there would end with the planning's `pass: 1 done, 0 failed`,
+/// as one interrupted at the plan's question does, though code had run.
+const BUILD_STARTED: &str = "build started";
 
 /// Kind of the warning that the config file cannot be read.
 const CONFIG_UNREADABLE: &str = "config_unreadable";
@@ -122,10 +127,16 @@ pub trait Packager {
 
     /// Build the packages.
     ///
+    /// # Arguments
+    ///
+    /// * `note` - Takes the build's run log lines: an approval given at the
+    ///   prompt before anything of that code runs, as a run interrupted
+    ///   during the build writes nothing more; its advice once it ended
+    ///
     /// # Errors
     ///
     /// Why they could not be built (nothing on a site changed).
-    async fn make(&self) -> Result<Self::Built, Failure>;
+    async fn make(&self, note: Note<'_>) -> Result<Self::Built, Failure>;
 
     /// Bind `built` to the confirmed `plan`'s build sources.
     ///
@@ -138,13 +149,6 @@ pub trait Packager {
     ///
     /// The binding's refusal (a package that matches no source).
     fn bind(built: &Self::Built, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure>;
-
-    /// Take the run log lines [`Self::make`] produced (an approval given
-    /// at the prompt, what was told about this system), whether it built or
-    /// failed; none by default.
-    fn take_log_notes(&self) -> Vec<String> {
-        Vec::new()
-    }
 
     /// What the run's `--json` document tells of the build; nothing by
     /// default.
@@ -204,9 +208,13 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
         self.sites.plan(request, options, targets, reporter).await
     }
 
-    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        plan: BatchPlan<Unbound>,
+        note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         if plan.pending().next().is_none() {
-            return self.sites.bind(plan).await;
+            return self.sites.bind(plan, note).await;
         }
         let Some(packager) = &self.packager else {
             // Unreachable: only a build source makes a pending source.
@@ -215,7 +223,7 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
                 reason: "it waits for a build, but none was asked for".into(),
             }));
         };
-        let made = packager.make().await;
+        let made = packager.make(note).await;
         // Before `P::bind`, which can fail: a build that finished is told.
         self.record.replace(packager.record(made.as_ref().ok()));
         let built = made?;
@@ -229,11 +237,6 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
         // The zips were uploaded during the apply: their directory goes now.
         self.built.take();
         report
-    }
-
-    fn take_log_notes(&self) -> Vec<String> {
-        let notes = self.packager.as_ref().map(P::take_log_notes);
-        notes.unwrap_or_default()
     }
 
     fn take_build(&self) -> BuildRecord {
@@ -268,8 +271,6 @@ pub struct ApvmPackager {
     unreadable: RefCell<Option<Failure>>,
     /// Whether that file alone would tell where it is built.
     is_place_unknown: bool,
-    /// Run log lines of the build ([`Packager::take_log_notes`]).
-    notes: RefCell<Vec<String>>,
     /// What the build tells that no field of the document holds.
     told: BuildNotes,
 }
@@ -300,7 +301,6 @@ impl ApvmPackager {
             advisor: Advisor::warn_only(),
             unreadable: RefCell::new(None),
             is_place_unknown: false,
-            notes: RefCell::new(Vec::new()),
             told: BuildNotes::default(),
         }
     }
@@ -593,7 +593,7 @@ impl Drop for ClearOnDrop {
 impl Packager for ApvmPackager {
     type Built = BuiltPackages;
 
-    async fn make(&self) -> Result<BuiltPackages, Failure> {
+    async fn make(&self, note: Note<'_>) -> Result<BuiltPackages, Failure> {
         if let Some(failure) = self.unreadable.take() {
             return Err(failure);
         }
@@ -601,7 +601,7 @@ impl Packager for ApvmPackager {
         let project = apvm.registry.get(&self.request.project)?;
         let registry = approval::registry_name(project);
         self.show(&format!("\n{}", build_header(&self.request)));
-        let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
+        note(BUILD_STARTED);
         let terms = Terms {
             trust: self.request.fork_approval == ForkApproval::Any,
             registry: &registry,
@@ -611,14 +611,12 @@ impl Packager for ApvmPackager {
         let built = build_approved(
             terms,
             &mut approval::ask_on_terminal,
-            &note,
+            note,
             |approval, first| self.attempt(&apvm, approval, first),
         )
         .await;
         // Logged whether it built or failed.
-        self.notes
-            .borrow_mut()
-            .extend(advice::log_lines(&self.told));
+        (advice::log_lines(&self.told).iter()).for_each(|line| note(line));
         // The text output keeps the library's own words.
         let built = built.map_err(|failure| match self.json {
             true => without_directory(failure),
@@ -630,10 +628,6 @@ impl Packager for ApvmPackager {
 
     fn bind(built: &BuiltPackages, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
         Ok(built.bind(plan)?)
-    }
-
-    fn take_log_notes(&self) -> Vec<String> {
-        self.notes.take()
     }
 
     fn record(&self, built: Option<&BuiltPackages>) -> BuildRecord {
@@ -652,7 +646,8 @@ impl Packager for ApvmPackager {
 /// [`ForkApproval::Deny`]; a fork PR the core refuses is asked about
 /// (`ask`) and, on yes, built again bound to the commit shown, `note`
 /// getting `build approved: commit <sha7>` for the run log first (plan
-/// S15). `-y` plays no part: only the answer or `--trust-fork` approves.
+/// S15), before that attempt starts. `-y` plays no part: only the answer or
+/// `--trust-fork` approves.
 ///
 /// # Arguments
 ///
@@ -675,7 +670,7 @@ impl Packager for ApvmPackager {
 pub async fn build_approved<T, F, Fut>(
     terms: Terms<'_>,
     ask: Ask<'_>,
-    note: &dyn Fn(&str),
+    note: Note<'_>,
     mut build: F,
 ) -> Result<T, Failure>
 where

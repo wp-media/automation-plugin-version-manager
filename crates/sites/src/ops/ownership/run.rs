@@ -215,10 +215,10 @@ impl<'a, 't> Ownership<'a, 't> {
         let outputs = self.read(&label, vec![statement]).await?;
         // Never let a missing listing read as clean.
         let [output] = outputs.as_slice() else {
-            return Err(SiteError {
-                code: Code::ProbeFailed,
-                message: format!("'{label}' printed {} of 1 listing", outputs.len()),
-            });
+            return Err(SiteError::new(
+                Code::ProbeFailed,
+                format!("'{label}' printed {} of 1 listing", outputs.len()),
+            ));
         };
         Ok(precheck(script::listing(output), expected, entry, allowed))
     }
@@ -244,14 +244,14 @@ impl<'a, 't> Ownership<'a, 't> {
         let outputs = self.read(&label, statements).await?;
         // Never let a missing listing read as clean.
         if outputs.len() != kinds.len() {
-            return Err(SiteError {
-                code: Code::ProbeFailed,
-                message: format!(
+            return Err(SiteError::new(
+                Code::ProbeFailed,
+                format!(
                     "'{label}' printed {} of {} listings",
                     outputs.len(),
                     kinds.len()
                 ),
-            });
+            ));
         }
         Ok(findings(&kinds, &outputs))
     }
@@ -350,10 +350,9 @@ impl<'a, 't> Ownership<'a, 't> {
         statements: Vec<Statement>,
     ) -> std::result::Result<Vec<StepOutput>, SiteError> {
         let mut rest = statements.into_iter();
-        let first = rest.next().ok_or_else(|| SiteError {
-            code: Code::InternalError,
-            message: "no check to run".into(),
-        })?;
+        let first = rest
+            .next()
+            .ok_or_else(|| SiteError::new(Code::InternalError, "no check to run"))?;
         let steps = Steps::new(first, rest);
         let result = self
             .commands
@@ -362,9 +361,11 @@ impl<'a, 't> Ownership<'a, 't> {
             })
             .await
             .map_err(|error| SiteError::from(&error))?;
-        result.map_err(|error| SiteError {
-            code: Code::ProbeFailed,
-            message: format!("the output of '{label}' could not be read: {error}"),
+        result.map_err(|error| {
+            SiteError::new(
+                Code::ProbeFailed,
+                format!("the output of '{label}' could not be read: {error}"),
+            )
         })
     }
 }

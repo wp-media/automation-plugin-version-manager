@@ -176,7 +176,7 @@ fn an_unreadable_config_file_is_warned_about_and_nothing_is_said_that_only_it_te
         assert!(!message.contains("SECRET"), "{message}");
         assert!(line.contains("ghp_SECRET"), "{line}");
         // Nor does it change its mind once the build was refused for it
-        block_on(packager.make()).expect_err("refused");
+        block_on(packager.make(&|_| ())).expect_err("refused");
         assert_eq!(packager.in_container(), in_container, "{args:?}");
     }
 }
@@ -202,7 +202,7 @@ fn an_unreadable_config_file_stops_the_build_that_would_follow_it_but_no_plan() 
         let made = Rc::new(Cell::new(false));
         let prepared = block_on(args.prepared(&context, &registry, Some(unreadable(&made))));
         let (_, _, packager) = prepared.expect("a plan needs no config");
-        let failure = block_on(packager.expect("a build").make()).expect_err("no instance");
+        let failure = block_on(packager.expect("a build").make(&|_| ())).expect_err("no instance");
         let stopped = failure.to_string() == "no config in tests";
         assert!(stopped, "{option:?}: {failure}");
         assert!(!made.get(), "{option:?}");

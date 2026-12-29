@@ -49,7 +49,11 @@ impl Engine for FakeEngine {
         Ok(self.plan.clone())
     }
 
-    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        plan: BatchPlan<Unbound>,
+        _note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         self.calls.borrow_mut().push("bind");
         Ok(plan.bind(Vec::new())?)
     }
@@ -128,6 +132,17 @@ struct Ran {
     console: Recorder,
     /// What the engine was asked.
     calls: Vec<&'static str>,
+    /// The last line of its run log, without the time (empty: no line).
+    log_end: String,
+}
+
+/// The last line of the one run log in `dir`, without its time.
+fn log_end(dir: &Path) -> String {
+    let entry = std::fs::read_dir(dir).ok().and_then(|mut logs| logs.next());
+    let log = entry.map(|log| std::fs::read_to_string(log.expect("entry").path()).expect("log"));
+    let last = log.as_deref().and_then(|log| log.lines().last());
+    let text = last.and_then(|line| line.split_once(' '));
+    text.map_or_else(String::new, |(_, text)| text.to_string())
 }
 
 /// Run `request` (planned on `sites`, reported as `report`) on `shop`
@@ -165,6 +180,7 @@ fn run_with(
         result,
         console,
         calls,
+        log_end: log_end(&fixture.logs),
     }
 }
 
@@ -330,6 +346,27 @@ fn a_declined_confirmation_changes_nothing_and_exits_0() {
     assert_eq!(ran.console.asked.len(), 1);
     assert!(ran.console.out.ends_with("Aborted. Nothing changed.\n"));
     assert!(!ran.console.out.contains("Results"));
+}
+
+#[test]
+fn the_run_log_ends_with_how_a_run_ended_before_its_apply() {
+    for (dry_run, answer, end) in [
+        (true, None, "dry run: nothing changed"),
+        (false, Some(false), "declined: nothing changed"),
+        (false, None, "failed: confirmation_required: "),
+        (false, Some(true), ""),
+    ] {
+        for json in [false, true] {
+            let (request, report) = switch();
+            let run = run_args(dry_run, false, json);
+            let ran = run_with(request, &shop(), report, run, answer);
+            assert!(ran.log_end.starts_with(end), "{end}: {}", ran.log_end);
+            assert_eq!(ran.log_end.is_empty(), end.is_empty(), "{}", ran.log_end);
+        }
+    }
+    // Declined once the packages were ready.
+    let ran = run_rebound(run_args(false, false, false), Some(false));
+    assert_eq!(ran.log_end, "declined: nothing changed");
 }
 
 #[test]
@@ -833,7 +870,7 @@ fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
     assert!(planned.is_err(), "unknown site");
     // A plan without package sources binds as is.
     let plan = plan_of(deactivate(&["akismet"]), &[]);
-    let bound = block_on(engine.bind(plan)).expect("bound");
+    let bound = block_on(engine.bind(plan, &|_| ())).expect("bound");
     assert!(bound.sites().is_empty());
     // The terminal entry point refuses before any engine or log exists.
     let job = Job {
@@ -871,7 +908,11 @@ impl Engine for RebindEngine {
         Ok(self.plan.clone())
     }
 
-    async fn bind(&self, _plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        _plan: BatchPlan<Unbound>,
+        _note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         self.calls.borrow_mut().push("bind");
         Ok(self.bound.clone())
     }
@@ -915,6 +956,7 @@ fn run_rebound(run: RunArgs, answer: Option<bool>) -> Ran {
         result,
         console,
         calls,
+        log_end: log_end(&fixture.logs),
     }
 }
 
@@ -1166,6 +1208,7 @@ fn run_noted_on(
         result,
         console,
         calls,
+        log_end: log_end(&fixture.logs),
     }
 }
 

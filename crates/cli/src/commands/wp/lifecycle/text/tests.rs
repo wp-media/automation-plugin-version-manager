@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use apvm_sites::ops::lock::HoldingRun;
 use apvm_sites::ops::model::{OperationKind, OperationRequest, SiteInput};
 use apvm_sites::ops::report::{ItemWarning, StepDone, StepFailure};
 use apvm_sites::ops::verify::Observed;
@@ -10,6 +11,7 @@ use apvm_sites::ops::verify::Observed;
 use super::*;
 use crate::commands::remote::check::WpUserSummary;
 use crate::commands::wp::lifecycle::fixtures::*;
+use crate::commands::wp::list::tests::locked_by;
 
 /// `shop` (pro-de inactive next to an active free, akismet active) and
 /// `blog` (the same, but no WordPress user may act).
@@ -464,6 +466,15 @@ fn advice_is_the_recovery_and_diagnosis_lines_of_the_text() {
             format!("diagnose: see the run log {}", log().display()),
         ]
     );
+    // A lock another run held: how to remove it, a line of the text too.
+    let run = HoldingRun::new(Some("qa@laptop".into()), Some(42));
+    let mut site = SiteReport::new("shop");
+    site.error = Some(locked_by(run));
+    let locked = Report::new(OperationKind::Install, vec![site]);
+    let text = result_text(&locked, &PlanRecord::default(), None);
+    let hints = hints_in(result_advice(&locked, None), &text);
+    assert!(hints[0].starts_with("unlock: only if "), "{hints:?}");
+    assert_eq!(hints.len(), 1);
     // Without a log, there is nowhere to look for `busy`.
     assert_eq!(plan_advice(parts, None).len(), 1);
     assert_eq!(plan_advice(PlanParts::of(&plan), Some(&log())), []);

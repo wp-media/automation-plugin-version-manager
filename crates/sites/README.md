@@ -785,7 +785,9 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   random token, local `user@host`, pid, operation, server start time.
 - **Busy:** polls (1, 2, 4, then 5 s) until the wait ends, each new holder
   shown (a `SiteStep` event), then `site_locked`: the site's acting items
-  are blocked, nothing ran. Another account's entry or a non-directory at
+  are blocked, nothing ran; `SiteError::holding_run` has the holder's
+  `user@host` and pid (only of the identity's lock), for a front end to say
+  what to check before unlocking. Another account's entry or a non-directory at
   the name is reported, never removed.
 - **Heartbeat:** stale = 30 min since taken or last refreshed (the dir's
   mtime). The executor calls `SiteLock::keep` when each step starts,

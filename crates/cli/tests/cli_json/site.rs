@@ -29,7 +29,7 @@ fn inventory_and_groups() -> Option<Scene> {
 }
 
 /// A site with a lock that a change left behind.
-fn locked() -> Option<Scene> {
+pub fn locked() -> Option<Scene> {
     let scene = ready()?;
     if let Scene::Lab(lab) = &scene {
         std::fs::create_dir(lab.lock_dir()).expect("lock");

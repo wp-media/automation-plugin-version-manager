@@ -8,7 +8,7 @@
 //! blocks:  ── <site> · exit <n>[ · as <user>]     (or `· not run`)
 //!            | <stdout line>
 //!            ! <stderr line>
-//!            ✗ <code>: <message>  /  diagnose: …  (not run)
+//!            ✗ <code>: <message>  /  diagnose: …  /  unlock: …  (not run)
 //!            warn: <site warning>
 //!          warn: <batch warning>
 //!          <n> exited 0, <n> exited non-zero, <n> not run. Log: <path>
@@ -32,7 +32,7 @@ use crate::commands::inventory::{Console, Failure, aborted_document, count, json
 use crate::commands::remote::check::WpUserSummary;
 use crate::commands::remote::render::resolved_wp_user_text;
 use crate::commands::wp::lifecycle::words;
-use crate::commands::wp::list::{code_diagnosis, diagnose_line};
+use crate::commands::wp::list::failed_site_advice;
 
 /// The `--json` operation name.
 const OPERATION: &str = "run";
@@ -131,7 +131,7 @@ pub fn batch_warning(warning: &PlanWarning) -> (&'static str, String) {
     }
 }
 
-/// `<site>: <code>: <message>` (escaped) and where to look next, for a
+/// `<site>: <code>: <message>` (escaped) and what to do next, for a
 /// site whose command did not run.
 ///
 /// # Arguments
@@ -141,24 +141,25 @@ pub fn batch_warning(warning: &PlanWarning) -> (&'static str, String) {
 /// * `log` - The run log, if one was written whole
 pub fn site_failure(site: &str, error: &SiteError, log: Option<&Path>) -> String {
     let mut text = format!("{site}: {}: {}", error.code, printable(&error.message));
-    if let Some(diagnosis) = code_diagnosis(site, error.code, true, log) {
-        text.push_str(&format!("\n  {}", diagnose_line(&diagnosis)));
+    for advice in failed_site_advice(site, error, log) {
+        text.push_str(&format!("\n  {advice}"));
     }
     text
 }
 
-/// Where to look next for each site whose command did not run, as
+/// What to do next about each site whose command did not run, as
 /// [`site_failure`] shows it.
 ///
 /// # Arguments
 ///
 /// * `report` - What happened
 /// * `log` - The run log, if one was written whole
-pub fn diagnoses(report: &RunReport, log: Option<&Path>) -> impl Iterator<Item = Option<String>> {
-    report.sites.iter().filter_map(move |site| {
+pub fn advice(report: &RunReport, log: Option<&Path>) -> impl Iterator<Item = String> {
+    let failed = report.sites.iter().filter_map(move |site| {
         let error = site.result.as_ref().err()?;
-        Some(code_diagnosis(&site.site, error.code, true, log))
-    })
+        Some(failed_site_advice(&site.site, error, log))
+    });
+    failed.flatten()
 }
 
 /// `bytes` as escaped lines: decoded (invalid UTF-8 as U+FFFD), one final

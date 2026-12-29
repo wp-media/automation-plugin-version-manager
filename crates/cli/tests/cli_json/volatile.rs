@@ -29,6 +29,9 @@ const LOG_TIME: &[u8] = b"0000-00-00T00-00-00Z";
 /// How a staging directory's name starts; `mktemp` ends it.
 const STAGING: &str = "/apvm.";
 
+/// How a site lock's name starts; a hash of the site's path ends it.
+const LOCK: &str = "/apvm-lock-";
+
 /// How the name of a damaged database's copy starts; the time in
 /// milliseconds ends it.
 const DAMAGED_COPY: &str = "/apvm.db.corrupt-";
@@ -80,7 +83,10 @@ pub fn named(text: &str, account: &Account) -> String {
         };
         named.push(match value {
             Some(name) => with_value(line, name),
-            None => uid_named(&random_named(&copies_named(&times_named(line))), account),
+            None => {
+                let line = random_named(&copies_named(&times_named(line)));
+                uid_named(&locks_named(&line), account)
+            }
         });
         at += 1;
     }
@@ -265,6 +271,16 @@ fn random_named(line: &str) -> String {
     })
 }
 
+/// `line` with the hash in a site [`LOCK`]'s name as `<HASH>`.
+fn locks_named(line: &str) -> String {
+    let mut parts = line.split(LOCK);
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |named, part| {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        format!("{named}{LOCK}<HASH>{rest}")
+    })
+}
+
 /// `line` with the account's own number as `<UID>` in the description of a
 /// lock (`held by 'a@b' (uid 501, …)`).
 fn uid_named(line: &str, account: &Account) -> String {
@@ -326,6 +342,10 @@ mod tests {
                 "\u{e9} 2026-12-26T04:51:37.123+00:00, 2026-12-26T04:51:37-05:30, \
                  2026-12-26T04:51:37Z.",
                 "\u{e9} <TIME>, <TIME>, <TIME>.",
+            ),
+            (
+                "lock '/tmp/apvm-lock-3b45ea6d50e5c651' is held",
+                "lock '/tmp/apvm-lock-<HASH>' is held",
             ),
             (
                 "wp x /tmp/apvm.aB3/package-1.zip /tmp/apvm.Zz9",

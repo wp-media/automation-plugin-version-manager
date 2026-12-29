@@ -723,10 +723,10 @@ fn drop_incomplete(
         if !keep {
             failed.push(SiteFailure::new(
                 site.input.site.clone(),
-                SiteError {
-                    code: Code::Undetermined,
-                    message: format!("the plan still needs reads after {MAX_PASSES} passes"),
-                },
+                SiteError::new(
+                    Code::Undetermined,
+                    format!("the plan still needs reads after {MAX_PASSES} passes"),
+                ),
             ));
         }
         keep
@@ -1109,9 +1109,9 @@ impl<'t> OpenSite<'t> {
         self.plugins
             .resolve(slug)
             .or_else(|| self.regular.as_ref().and_then(|r| r.resolve(slug)))
-            .ok_or_else(|| SiteError {
-                code: Code::Undetermined,
-                message: format!("'{slug}' cannot be named to {why}"),
+            .ok_or_else(|| {
+                let message = format!("'{slug}' cannot be named to {why}");
+                SiteError::new(Code::Undetermined, message)
             })
     }
 
@@ -1413,10 +1413,7 @@ fn unserialized(group: &[&Install]) -> Vec<SiteFailure> {
     group
         .iter()
         .map(|install| {
-            let error = SiteError {
-                code: Code::InvalidInput,
-                message: message.clone(),
-            };
+            let error = SiteError::new(Code::InvalidInput, message.clone());
             SiteFailure::new(&install.site, error)
         })
         .collect()

@@ -8,7 +8,7 @@
 //! and [`Report::ok`] is false when anything is blocked, failed or unknown.
 
 use crate::error::{Code, Error};
-use crate::ops::lock::LockWarning;
+use crate::ops::lock::{HoldingRun, LockWarning};
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SitePlan, SkipReason};
 use crate::ops::ownership::OwnershipReport;
 use crate::ops::plan::BatchPlan;
@@ -354,6 +354,11 @@ pub struct SiteError {
     pub code: Code,
     /// The error's message.
     pub message: String,
+    /// The run that holds the site's lock, when waiting for it was the error
+    /// ([`LockFailure::holding_run`]).
+    ///
+    /// [`LockFailure::holding_run`]: crate::ops::lock::LockFailure::holding_run
+    pub holding_run: Option<HoldingRun>,
 }
 
 impl SiteError {
@@ -367,16 +372,21 @@ impl SiteError {
         Self {
             code,
             message: message.into(),
+            holding_run: None,
         }
     }
 }
 
 impl From<&Error> for SiteError {
-    /// The code and message of `error`.
+    /// The code and message of `error`, and the run that holds the lock.
     fn from(error: &Error) -> Self {
+        let holding_run = match error {
+            Error::Lock(failure) => failure.holding_run(),
+            _ => None,
+        };
         Self {
-            code: error.code(),
-            message: error.to_string(),
+            holding_run,
+            ..Self::new(error.code(), error.to_string())
         }
     }
 }
@@ -598,10 +608,7 @@ mod tests {
     }
 
     fn error() -> SiteError {
-        SiteError {
-            code: Code::SshUnreachable,
-            message: "no route".into(),
-        }
+        SiteError::new(Code::SshUnreachable, "no route")
     }
 
     #[test]

@@ -116,6 +116,10 @@ pub struct Job<'a> {
 /// every lifecycle command ([`name_flags`]).
 pub const PLUGIN_FLAGS: &FlagMap = &[("plugins", "<SLUG>"), ("project", "--project")];
 
+/// Writes a line to the run log as soon as it is called (nowhere without a
+/// log), so that a run interrupted right after it still has the line.
+pub type Note<'a> = &'a dyn Fn(&str);
+
 /// What plans and applies: [`SiteManager`] on the real sites, a fake in
 /// tests.
 pub trait Engine {
@@ -134,20 +138,22 @@ pub trait Engine {
 
     /// Give a confirmed plan its packages (plan §4.4 Binding).
     ///
+    /// # Arguments
+    ///
+    /// * `plan` - The confirmed plan
+    /// * `note` - Writes a line to the run log at once ([`Note`])
+    ///
     /// # Errors
     ///
     /// Why it cannot be bound.
-    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure>;
+    async fn bind(
+        &self,
+        plan: BatchPlan<Unbound>,
+        note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure>;
 
     /// Apply a bound plan (plan §4.4 Applying).
     async fn apply(&self, plan: BatchPlan<Bound>, reporter: &dyn SiteReporter) -> Report;
-
-    /// Take the run log lines [`Self::bind`] produced (`wp install`: an
-    /// approval given at the build's prompt), whether it bound or failed;
-    /// none by default.
-    fn take_log_notes(&self) -> Vec<String> {
-        Vec::new()
-    }
 
     /// Take what the run's `--json` document tells of its build (`wp
     /// install <PLUGIN> <GIT_REF>`), however far the run went; nothing by
@@ -233,7 +239,11 @@ impl Engine for ManagerEngine {
         self.0.plan(request, options, targets, reporter).await
     }
 
-    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+    async fn bind(
+        &self,
+        plan: BatchPlan<Unbound>,
+        _note: Note<'_>,
+    ) -> Result<BatchPlan<Bound>, Failure> {
         Ok(plan.bind(Vec::new())?)
     }
 
@@ -556,10 +566,10 @@ async fn until_report<E: Engine>(
     };
     found.build = engine.take_build();
     console.notices.append(&mut found.build.notices);
+    if let (Some(log), Some(line)) = (&log, end_note(&finish)) {
+        log.note(&line);
+    }
     if let Err(failure) = &finish {
-        if let Some(log) = &log {
-            log.note(&failure_note(failure));
-        }
         advise(&text::failure_advice(failure), console);
     }
     let log = log.and_then(|log| finish_log(log, console));
@@ -581,6 +591,26 @@ fn advise(advice: &[text::Advice], console: &mut Console<'_>) {
         (console.err)(&format!("{message}\n"));
     }
     note_advice(advice, console);
+}
+
+/// The run log's last line, which tells a run that ended before its apply
+/// from one that was interrupted: [`failure_note`], `dry run: nothing
+/// changed` or `declined: nothing changed` (at any question about the plan).
+///
+/// # Arguments
+///
+/// * `finish` - How the run ended
+///
+/// # Returns
+///
+/// `None` for an applied run, whose log ends with its last pass.
+fn end_note(finish: &Result<Finish, Failure>) -> Option<String> {
+    match finish {
+        Err(failure) => Some(failure_note(failure)),
+        Ok(Finish::DryRun(..)) => Some("dry run: nothing changed".into()),
+        Ok(Finish::Aborted) => Some("declined: nothing changed".into()),
+        Ok(Finish::Applied(..)) => None,
+    }
 }
 
 /// The run log's last line for a run that failed before its report (a
@@ -641,8 +671,8 @@ fn check_request(job: &Job<'_>, context: &Context<'_>) -> Result<(), Failure> {
 /// * `engine` - Plans and applies
 /// * `console` - Where the plan and the question go
 /// * `reporter` - Receives the events
-/// * `run_log` - The run log, if one is written (binding's own lines,
-///   [`Engine::take_log_notes`], go there)
+/// * `run_log` - The run log, if one is written ([`Engine::bind`] writes
+///   its own lines there)
 ///
 /// # Errors
 ///
@@ -680,14 +710,12 @@ async fn plan_and_apply<E: Engine>(
         let report = apvm_core::deploy::unapplied(&plan, reporter);
         return Ok(Finish::Applied(report, PlanRecord::of(&plan)));
     }
-    let bound = engine.bind(plan).await;
-    if let Some(run_log) = run_log {
-        engine
-            .take_log_notes()
-            .iter()
-            .for_each(|line| run_log.note(line));
-    }
-    let bound = bound?;
+    let note = |line: &str| {
+        if let Some(run_log) = run_log {
+            run_log.note(line);
+        }
+    };
+    let bound = engine.bind(plan, &note).await?;
     if !confirm_bound(&bound, confirmed.as_ref(), job, console, log)? {
         return Ok(Finish::Aborted);
     }
