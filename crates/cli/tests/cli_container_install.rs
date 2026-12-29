@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use common::placed::{self, COST, WAY_OUT, calls, is_idle, until};
 use common::rocket::EMPTY_LICENSE;
 use common::terminal::{Streams, Terminal};
-use common::{APVM, Sandbox, assert_exit, git, spawn_retrying_busy, stderr, stdout};
+use common::{APVM, Sandbox, assert_exit, git, spawn_retrying_busy, stderr, stdout, unwritable};
 use lab::Lab;
 
 /// Installing the plugin from GitHub, as git here has it. 1.0 is the only
@@ -493,6 +493,32 @@ fn an_install_on_this_system_advises_a_container_once_and_logs_it() {
     let (_, errors, _) = shop.install(&[]);
     assert!(!errors.contains(advice), "{errors}");
     assert_eq!(calls(&docker), asked);
+}
+
+/// The line is lost; the install, its run log and the notice are not.
+#[test]
+fn advice_stops_no_install_whose_stderr_can_not_be_written() {
+    let Some(shop) = Shop::new() else { return };
+    shop.engine("docker");
+    let main = shop.repo.join("wp-rocket.php");
+    let source = fs::read_to_string(&main).expect("the plugin");
+    fs::write(main, source.replace("PHP: 7.4", "PHP: 8.0")).expect("the plugin");
+    git(&shop.repo, &["commit", "-q", "-a", "-m", "PHP 8.0"]);
+    let advice = "To build with PHP 8.0, add --container (docker is ready).";
+    for more in [&[][..], &["--json"]] {
+        for (what, broken) in unwritable() {
+            // Without `--ver`: its warning, one of the build, needs a stderr
+            let args = [&ROCKET[..2], &["--force", "-y", "--no-cache"], more].concat();
+            let before = shop.lab.run_logs();
+            let mut command = shop.command(&args);
+            let out = command.stderr(broken).output().expect("apvm runs");
+            assert_exit(&out, 0);
+            let log = fs::read_to_string(shop.lab.new_log(&before)).expect("the log");
+            assert!(log.contains(&format!("advice: {advice}")), "{what}: {log}");
+            let is_in_document = stdout(&out).contains(advice);
+            assert_eq!(is_in_document, !more.is_empty(), "{what} {more:?}");
+        }
+    }
 }
 
 /// The three private libraries of BackWPup: the question names them (T7), and

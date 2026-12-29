@@ -1086,8 +1086,13 @@ impl BuildArgs {
                 if shown(event) {
                     view.keep(event, &suffix);
                     verbose_event(event, &suffix);
-                    let show = |warning: &BuildEvent| verbose_event(warning, "");
-                    advice::tell(&plugin, event, is_retry, view.notes.as_ref(), &show);
+                    advice::tell(
+                        &plugin,
+                        event,
+                        is_retry,
+                        view.notes.as_ref(),
+                        &verbose_advice,
+                    );
                     let show = |line: &str| status::print_line(line);
                     container::tell(event, is_nested, view.notes.as_ref(), &show);
                 }
@@ -1106,7 +1111,7 @@ impl BuildArgs {
                     spinner_event(&sp, event, &|line| {
                         view.say(&spinner_reference(line, &suffix))
                     });
-                    let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
+                    let show = |warning: &BuildEvent| spinner_advice(&sp, warning);
                     advice::tell(&plugin, event, is_retry, view.notes.as_ref(), &show);
                     let show = |line: &str| sp.suspend(|| status::print_line(line));
                     container::tell(event, is_nested, view.notes.as_ref(), &show);
@@ -1253,6 +1258,18 @@ pub(crate) fn verbose_event(event: &BuildEvent, suffix: &str) {
     }
 }
 
+/// Print a warning of [`advice::tell`] as [`verbose_event`] does any other, but
+/// best effort: advice never stops a build, whatever became of stderr.
+///
+/// # Arguments
+///
+/// * `warning` - The [`BuildEvent::Warning`]
+pub(crate) fn verbose_advice(warning: &BuildEvent) {
+    if let Some(line) = verbose_line(warning, "") {
+        status::try_print_line(&line);
+    }
+}
+
 /// A build event's line in verbose mode: the resolved reference
 /// (`Reference: <reference><suffix>`), every phase, step, command output
 /// line and warning; `None` for the events it doesn't show.
@@ -1334,15 +1351,35 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
             sp.set_message(step.label.clone());
         }
         BuildEvent::Warning(msg) => {
-            sp.suspend(|| {
-                status::print_line(&format!("⚠ {}", msg));
-            });
+            sp.suspend(|| status::print_line(&spinner_warning(msg)));
         }
         BuildEvent::BuildFailed { reason } => {
             sp.finish_and_clear();
             status::print_line(&format!("Build failed: {}", reason));
         }
         _ => {}
+    }
+}
+
+/// A warning's line above the spinner.
+///
+/// # Arguments
+///
+/// * `message` - The warning
+fn spinner_warning(message: &str) -> String {
+    format!("⚠ {message}")
+}
+
+/// Print a warning of [`advice::tell`] as [`spinner_event`] does any other, but
+/// best effort: advice never stops a build, whatever became of stderr.
+///
+/// # Arguments
+///
+/// * `sp` - The spinner ([`build_spinner`])
+/// * `warning` - The [`BuildEvent::Warning`]
+pub(crate) fn spinner_advice(sp: &ProgressBar, warning: &BuildEvent) {
+    if let BuildEvent::Warning(message) = warning {
+        sp.suspend(|| status::try_print_line(&spinner_warning(message)));
     }
 }
 

@@ -264,8 +264,9 @@ pub struct SystemBuild {
     /// on macOS, on Linux and in a container
     /// ([`Builder::has_windows_way`](crate::build::plugins::Builder::has_windows_way)).
     pub windows_way: bool,
-    /// The engine for a container, where one can be recommended for any of
-    /// these reasons; else `None`, and no engine was asked.
+    /// The engine for a container, where one can be recommended: for any of
+    /// these reasons, or, with none of them, because this system is Windows,
+    /// where it is for every plugin. Else `None`, and no engine was asked.
     pub presence: Option<Presence>,
 }
 

@@ -55,8 +55,9 @@ pub struct BuildContainerArgs {
     /// Docker or Podman. A release is only downloaded, so it uses no container.
     /// Not where apvm runs in a container itself.
     ///
-    /// Make it the default with `apvm config set container true`, and choose
-    /// one of two engines with `apvm config set container-engine podman`.
+    /// Make it the default with `apvm config set container true` (recommended
+    /// on Windows), and choose one of two engines with `apvm config set
+    /// container-engine podman`.
     // `--no-container` names no conflict: clap reports it once.
     #[arg(long, conflicts_with = "no_container")]
     pub container: bool,

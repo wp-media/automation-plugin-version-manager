@@ -50,7 +50,7 @@ use crate::commands::build::container::{self, Placed, Recommend};
 use crate::commands::build::json::BuildNotes;
 use crate::commands::build::{
     OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, shows_event,
-    spinner_event, spinner_reference, verbose_event,
+    spinner_advice, spinner_event, spinner_reference, verbose_advice, verbose_event,
 };
 use crate::commands::container::ContainerSettings;
 use crate::commands::inventory::Failure;
@@ -451,7 +451,8 @@ impl ApvmPackager {
         let events = self.events(show_reference);
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
-                events.tell(event, &verbose_event, &|line| status::print_line(line));
+                let show_line = |line: &str| status::print_line(line);
+                events.tell(event, &verbose_event, &verbose_advice, &show_line);
             });
             return apvm.build_package(request, &reporter).await;
         }
@@ -465,7 +466,8 @@ impl ApvmPackager {
                     spinner_event(&sp, event, &reference);
                 };
                 let show_line = |line: &str| sp.suspend(|| status::print_line(line));
-                events.tell(event, &show_event, &show_line);
+                let show_advice = |warning: &BuildEvent| spinner_advice(&sp, warning);
+                events.tell(event, &show_event, &show_advice, &show_line);
             }
         });
         apvm.build_package(request, &reporter).await
@@ -504,11 +506,13 @@ impl Events {
     ///
     /// * `event` - The build's event
     /// * `show_event` - Shows an event, given what follows a reference
+    /// * `show_advice` - Shows a warning of [`advice::tell`], best effort
     /// * `show_line` - Shows a line
     fn tell(
         &self,
         event: &BuildEvent,
         show_event: &dyn Fn(&BuildEvent, &str),
+        show_advice: &dyn Fn(&BuildEvent),
         show_line: &dyn Fn(&str),
     ) {
         if !shows_event(self.show_reference, event) {
@@ -519,9 +523,7 @@ impl Events {
         show_event(event, &self.suffix);
         // A retry comes after a question, which had the advice
         let is_retry = !self.show_reference;
-        advice::tell(&self.plugin, event, is_retry, told, &|warning| {
-            show_event(warning, "");
-        });
+        advice::tell(&self.plugin, event, is_retry, told, show_advice);
         container::tell(event, self.is_nested, told, show_line);
     }
 }
