@@ -37,7 +37,8 @@ const WHY_SAFER: &str = "The scripts then run in a container and cannot read you
 /// * `is_advised` - Whether a container was recommended before, in the question
 ///   that was answered: not again then
 /// * `told` - Keeps it for the document or the run log; `None`: nobody needs it
-/// * `show` - Shows a [`BuildEvent::Warning`]
+/// * `show` - Shows a [`BuildEvent::Warning`]. Best effort: a failed write must
+///   not stop the build
 pub fn tell(
     plugin: &str,
     event: &BuildEvent,

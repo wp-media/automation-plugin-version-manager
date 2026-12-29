@@ -26,7 +26,7 @@ use common::key::{self, KEY, find_key};
 use common::placed::{self, COST, WAY_OUT, calls, is_idle, until};
 use common::rocket::{self, DEVELOP};
 use common::terminal::{Streams, Terminal};
-use common::{APVM, Sandbox, assert_exit, git, spawn_retrying_busy, stderr, stdout};
+use common::{APVM, Sandbox, assert_exit, git, spawn_retrying_busy, stderr, stdout, unwritable};
 
 /// The name of the zip of [`DEVELOP`].
 const ZIP: &str = "wp-rocket-3.23.5.zip";
@@ -576,6 +576,37 @@ fn another_php_is_followed_by_one_advice_and_the_cache_asks_no_engine() {
     let (text, errors) = lab.build(&["--container"]);
     assert!(text.contains("  Container: PHP 8.0 (docker)\n"), "{text}");
     assert!(!errors.contains("This system"), "{errors}");
+}
+
+/// For another PHP and for code of others: the lines are lost, the build and the
+/// notices are not.
+#[test]
+fn advice_stops_no_build_whose_stderr_can_not_be_written() {
+    let lab = Lab::new();
+    lab.engine("docker");
+    needing_php_8(&lab);
+    let own = lab.args(&["--no-cache"]).into_iter().map(String::from);
+    let own: Vec<_> = own.collect();
+    let others = [&clone_of(&lab)[..], &["--trust-fork".to_string()]].concat();
+    let php = "To build with PHP 8.0, add --container (docker is ready).".to_string();
+    let safer = format!("Safer: add --container. {TAIL}");
+    for (args, advice) in [(&own[..], php), (&others[..], safer)] {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        for more in [&[][..], &["--json"]] {
+            for (what, broken) in unwritable() {
+                let mut command = lab.command(&[&args[..], more].concat());
+                let ran = command.stdin(Stdio::null()).stderr(broken).output();
+                let ran = ran.expect("apvm runs");
+                assert_exit(&ran, 0);
+                let zip = lab.out().join(ZIP);
+                assert!(zip.is_file(), "{what} {args:?} {more:?}");
+                fs::remove_file(zip).expect("removed");
+                if !more.is_empty() {
+                    assert!(stdout(&ran).contains(&advice), "{what} {args:?}");
+                }
+            }
+        }
+    }
 }
 
 /// With an engine that no build would use, the advice names the way out that

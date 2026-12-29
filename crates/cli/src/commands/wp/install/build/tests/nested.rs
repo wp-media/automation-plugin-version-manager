@@ -111,11 +111,12 @@ fn told(show_reference: bool, event: &BuildEvent) -> (usize, Vec<String>, Vec<&'
     let packager = ApvmPackager::new(context(), &source, &OriginArgs::default(), false);
     let packager = packager.placed(at(placed));
     let (events, lines) = (Cell::new(0), RefCell::new(Vec::new()));
-    packager
-        .events(show_reference)
-        .tell(event, &|_, _| events.set(events.get() + 1), &|line| {
-            lines.borrow_mut().push(line.to_string())
-        });
+    packager.events(show_reference).tell(
+        event,
+        &|_, _| events.set(events.get() + 1),
+        &|advice| panic!("not about the system: {advice:?}"),
+        &|line| lines.borrow_mut().push(line.to_string()),
+    );
     let kept = packager.record(None).notices;
     let kept = kept.iter().map(|note| note.kind).collect();
     (events.get(), lines.into_inner(), kept)
