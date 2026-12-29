@@ -2,9 +2,14 @@ name: Container pins
 
 # What is too slow for every push, about builds in a container (docs/plans/
 # container-builds.md, P6.1b), and what changes without one: whether the pinned downloads
-# are still there, what an image costs against what apvm tells, many builds in a row, and
-# macOS and Windows. Weekly, and by hand before a release. Two issues are kept in step with it: one
-# for a failure, one for newer pins. Never pins anything anew.
+# are still there and still the newest, what an image costs against what apvm tells, many
+# builds in a row, and macOS and Windows. Weekly, and by hand before a release. Never pins
+# anything anew.
+#
+# The jobs are in container-pins-try.yml. One that does not succeed gets a second try, the
+# last one; the run is red only if that fails too. GitHub then mails, for a scheduled run,
+# who last changed the cron line below, or enabled this workflow again. It switches the
+# schedule off after 60 days without activity in the repository: enable it in the Actions tab.
 
 on:
   schedule:
@@ -14,211 +19,50 @@ on:
 permissions:
   contents: read
 
-env:
-  # Compiles faster; only the line numbers in a backtrace are lost
-  CARGO_PROFILE_DEV_DEBUG: 0
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # Every PHP on both architectures; download, peak and lasting use against
-  # crates/container/src/image/cost.rs.
-  measure:
-    name: Measure (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      APVM_E2E_CONTAINER: docker
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Make every image
-        run: tests/e2e/container/pins.sh measure
-      - name: Engine logs
-        if: failure()
-        run: tests/e2e/container/ci.sh logs
+  first:
+    name: First try
+    uses: ./.github/workflows/container-pins-try.yml
+    with:
+      # Every job, with the entries of its matrix
+      jobs: &all >-
+        {
+          "newer": ["pins"],
+          "measure": ["x64", "arm64"],
+          "disk": ["docker", "podman"],
+          "macos": ["docker", "podman"],
+          "windows": ["podman", "docker"]
+        }
 
-  # Imagify, whose build makes the most files, again and again on the runner's ext4: F61.
-  disk:
-    name: Many builds (${{ matrix.engine }})
-    strategy:
-      fail-fast: false
-      matrix:
-        engine: [docker, podman]
+  # What did not say that it succeeded, whatever the reason: a failure, a time limit, a
+  # runner that was lost. Not after somebody cancelled the run.
+  decide:
+    name: What to try again
+    needs: first
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      APVM_E2E_CONTAINER: ${{ matrix.engine }}
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.left.outputs.jobs }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build apvm and the core's tests
-        run: |
-          cargo build -p apvm --locked
-          cargo test -p apvm-core --lib --locked --no-run
-      - name: Prepare the engine
-        run: tests/e2e/container/ci.sh prepare 7.4
-      - name: Build WP Rocket and Imagify
-        run: tests/e2e/container/builds.sh plugins
-      - name: Builds in a row
-        run: tests/e2e/container/builds.sh disk 12
-      # What the plugins' repositories have now, and a package that does not exist.
-      - name: Build what upstream has today
-        if: ${{ !cancelled() }}
-        run: tests/e2e/container/ci.sh core real_tests
-      - name: Clean up
-        run: tests/e2e/container/builds.sh clean
-      - name: Engine logs
-        if: failure()
-        run: tests/e2e/container/ci.sh logs
-
-  # On Intel: GitHub's arm64 Macs cannot run a virtual machine of their own.
-  macos:
-    name: macOS (${{ matrix.machine }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - machine: colima
-            engine: docker
-          - machine: podman-machine
-            engine: podman
-    runs-on: macos-15-intel
-    # More than all steps together may take, so that a step that hangs ends as one and the
-    # others still run (self-test.sh adds them up). A run takes 35 to 45 minutes.
-    timeout-minutes: 155
-    env:
-      APVM_E2E_CONTAINER: ${{ matrix.engine }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build apvm and the container tests
-        timeout-minutes: 20
-        run: |
-          cargo build -p apvm --locked
-          cargo test -p apvm-container --test run_e2e --locked --no-run
-      - name: Start the engine
-        id: start
-        timeout-minutes: 20
-        run: tests/e2e/container/macos.sh start
-      # The rest runs even if one of them fails or hangs: a run here is long, and each
-      # tells something of its own.
-      - name: Build WP Rocket and Imagify
-        timeout-minutes: 30
-        run: tests/e2e/container/builds.sh plugins
-      - name: Build a hostile repository
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 10
-        run: tests/e2e/container/builds.sh hostile
-      - name: Kill apvm in the middle of a build
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 10
-        run: tests/e2e/container/builds.sh killed
-      - name: Container E2E
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 25
-        run: tests/e2e/container/macos.sh test
-      # An exit status of 0 does not tell that a zip is whole: against one made here.
-      - name: Compare with a build on the system
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 25
-        run: tests/e2e/container/builds.sh compare
-      - name: Engine logs
-        if: failure()
-        timeout-minutes: 5
-        run: tests/e2e/container/macos.sh logs
-
-  # With a Linux machine in WSL2: Podman's own, or Ubuntu with a Docker.
-  windows:
-    name: Windows (${{ matrix.engine }})
-    strategy:
-      fail-fast: false
-      matrix:
-        engine: [podman, docker]
-    runs-on: windows-2025
-    # As on macOS. A run takes 8 to 15 minutes.
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-    env:
-      APVM_E2E_CONTAINER: ${{ matrix.engine }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build apvm
-        timeout-minutes: 15
-        run: cargo build -p apvm --locked
-      - name: Start the engine
-        id: start
-        timeout-minutes: 15
-        run: tests/e2e/container/windows.sh start
-      - name: Build WP Rocket and Imagify
-        timeout-minutes: 25
-        run: tests/e2e/container/builds.sh plugins
-      # As on macOS: the rest runs even if one of them fails or hangs.
-      - name: Build a hostile repository
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 10
-        run: tests/e2e/container/builds.sh hostile
-      - name: Kill apvm in the middle of a build
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 10
-        run: tests/e2e/container/builds.sh killed
-      - name: Compare with a build on the system
-        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        timeout-minutes: 20
-        run: tests/e2e/container/builds.sh compare
-      # Windows' own relay to WSL, which cuts commands off: apvm must notice. The last one,
-      # as it removes the images.
-      - name: Build through the relay of 127.0.0.1
-        if: ${{ !cancelled() && steps.start.outcome == 'success' && matrix.engine == 'docker' }}
-        timeout-minutes: 10
-        run: tests/e2e/container/builds.sh relayed tcp://127.0.0.1:2375
-      - name: Engine logs
-        if: failure()
-        timeout-minutes: 5
-        run: tests/e2e/container/windows.sh logs
-
-  # The only job that may write anything, and only issues. It runs nothing of the others.
-  tell:
-    name: Tell
-    needs: [measure, disk, macos, windows]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/develop' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      issues: write
-    env:
-      APVM_E2E_CONTAINER: docker
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: The jobs that failed
-        run: |
-          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | .key' <<<"$NEEDS")
-          # shellcheck disable=SC2086 # names of jobs
-          tests/e2e/container/pins.sh tell-failed $failed
+      - id: left
+        run: tests/support/second-try.sh >> "$GITHUB_OUTPUT"
         env:
-          NEEDS: ${{ toJSON(needs) }}
-      - name: Newer pins
-        if: ${{ !cancelled() }}
-        run: tests/e2e/container/pins.sh tell-newer
+          ALL: *all
+          DONE: ${{ toJSON(needs.first.outputs) }}
+
+  second:
+    name: Second try
+    needs: decide
+    if: ${{ !cancelled() && needs.decide.result == 'success' && needs.decide.outputs.jobs != '{}' }}
+    uses: ./.github/workflows/container-pins-try.yml
+    with:
+      jobs: ${{ needs.decide.outputs.jobs }}
+      last: true

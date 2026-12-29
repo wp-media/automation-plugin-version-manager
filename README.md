@@ -604,15 +604,17 @@ The project uses GitHub Actions for continuous integration ([ci.yml](.github/wor
 | **Commit Artifacts** | Auto-commits updated `.node` binaries, `index.js` and `index.d.ts` on push to `develop` |
 | **CI (gate)** | Single required status check for branch protection |
 
-[qa-pins.yml](.github/workflows/qa-pins.yml) runs daily (and on demand): it compares the QA mirror's pinned downloads with upstream and keeps one issue open while one differs ([details](tests/e2e/sites/qa/README.md#pins)).
+[qa-pins.yml](.github/workflows/qa-pins.yml) runs daily (and on demand): it compares the QA mirror's pinned downloads with upstream and fails while one differs ([details](tests/e2e/sites/qa/README.md#pins)).
 
-[container-pins.yml](.github/workflows/container-pins.yml) runs weekly (and on demand) what is too slow for every push about builds in a container: the cost of each image on x64 and ARM64 against what apvm tells, many builds in a row, macOS (Intel) and Windows. It keeps one issue open while a job fails and one while a pinned download (Alpine, PHP, Composer) is behind.
+[container-pins.yml](.github/workflows/container-pins.yml) runs weekly (and on demand) what is too slow for every push about builds in a container: the cost of each image on x64 and ARM64 against what apvm tells, many builds in a row, macOS (Intel) and Windows. A pinned download (Alpine, PHP, Composer) that is behind is no failure: the run shows a notice.
+
+In both, a job that fails gets one second try, and the run is red only if that fails too. GitHub then mails who last changed the schedule (or enabled the workflow again); neither opens an issue. GitHub switches schedules off after 60 days without activity in the repository.
 
 ## Releasing
 
 Releases are cut by pushing a SemVer tag `vX.Y.Z` (e.g. `v3.3.0`), which runs [release-cli.yml](.github/workflows/release-cli.yml): it builds the CLI for all 5 platforms and publishes a GitHub Release with the binaries and `checksums.txt`.
 
-1. If a pin of the container images is behind (issue of `Container pins`), bump it: PHP in `crates/container/src/php.rs`, Alpine in `crates/container/src/image/recipe.rs`, Composer and its checksum in `crates/container/src/image/recipe/base.sh`; users' images are then made anew. After the merge run the workflow `Container pins` by hand on `develop`.
+1. If a pin of the container images is behind (notice of the last `Container pins` run, or `APVM_E2E_CONTAINER=docker RUNNER_TEMP="$(mktemp -d)" tests/e2e/container/pins.sh newer`, which needs `skopeo`), bump it: PHP in `crates/container/src/php.rs`, Alpine in `crates/container/src/image/recipe.rs`, Composer and its checksum in `crates/container/src/image/recipe/base.sh`; users' images are then made anew. After the merge run the workflow `Container pins` by hand on `develop`.
 2. Compare the skill (`.claude/skills/apvm-cli`) with the binary.
 3. Bump the workspace `version` in `Cargo.toml`, `package.json` / `package-lock.json`, and the version line in `.claude/skills/apvm-cli/SKILL.md`; merge to `develop`.
 4. Wait for CI on `develop` to pass and push its `chore: update NAPI binaries` commit.

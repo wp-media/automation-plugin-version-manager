@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 #
 # self-test.sh — tests of this folder's scripts without an engine, the network or GitHub:
-# the guards that notice a test that did not run, the judgement of costs, the issues.
-# Stand-ins for `cargo`, `gh`, `skopeo` and `curl` come first on PATH.
+# the guards that notice a test that did not run, the judgement of costs, what gets a second
+# try, and the workflows. Stand-ins for `cargo`, `skopeo` and `curl` come first on PATH.
 set -euo pipefail
 
 HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" >/dev/null && pwd)"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 export RUNNER_TEMP="$WORK" APVM_E2E_CONTAINER=docker APVM_E2E_THROWAWAY=1
-unset GITHUB_ACTIONS GITHUB_RUN_ID
+unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY
+ROOT="$HERE/../../.."
+WORKFLOWS="$ROOT/.github/workflows"
+TRY="$WORKFLOWS/container-pins-try.yml"
 PASSED=0
 FAILED=0
 
@@ -65,27 +68,21 @@ call_to_end() {
 		"$1" "$file" "${@:2}" 2>&1 && echo "status 0" || echo "status $?"
 }
 
+# try_jobs — prints the names of the jobs of container-pins-try.yml.
+try_jobs() {
+	sed '1,/^jobs:$/d' "$TRY" | sed -n 's/^  \([a-z]*\):$/\1/p'
+}
+
+# try_job JOB — prints the text of one of them, without what is between it and the next.
+try_job() {
+	sed '1,/^jobs:$/d' "$TRY" | awk -v job="  $1:" '/^  [a-z]/ { on = $0 == job } on && /^    / '
+}
+
 stand_in cargo <<'SH'
 #!/bin/sh
 case " $* " in
 *" --list "*) printf '%b' "$LISTED" ;;
 *) printf '%b' "$RAN"; exit "${STATUS:-0}" ;;
-esac
-SH
-stand_in gh <<'SH'
-#!/bin/sh
-printf '%s\n' "$*" >>"$GH_LOG"
-[ "$1 $2" != "${GH_FAIL:-}" ] || exit 1
-for filter; do :; done
-case "$1 $2" in
-# The open issues: $STRANGER of a person, and $ISSUE of the workflows
-"issue list")
-	jq -nr --arg a "${STRANGER:-}" --arg b "${ISSUE:-}" "[
-		{number: \$a, author: {is_bot: false, id: \"U_1\", login: \"github-actions\"}},
-		{number: \$b, author: {is_bot: true, login: \"app/github-actions\"}}
-	] | map(select(.number != \"\") + {title: env.ISSUE_TITLE}) | $filter"
-	;;
-"issue view") printf '%s\n' "${OLD:-}" ;;
 esac
 SH
 stand_in skopeo <<'SH'
@@ -110,10 +107,7 @@ stand_in getent <<'SH'
 echo "address of $2"
 SH
 export IMAGES=''
-export GH_LOG="$WORK/gh.log" LISTED RAN STATUS ISSUE STRANGER OLD GH_FAIL
-STATUS=0 ISSUE='' STRANGER='' OLD='' GH_FAIL=''
-# Made up: no real gh gets them
-export GH_TOKEN=fake-token GH_REPO=nobody/nothing
+export LISTED RAN STATUS=0
 
 # --- lib.sh: a test that did not run ----------------------------------------------------
 ok='test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1s\n'
@@ -144,31 +138,21 @@ stand_in sudo </dev/null
 for script in ci.sh macos.sh windows.sh; do
 	has "$script logs never fails" '^status 0$' "$(call "$script" logs)"
 done
-: >"$GH_LOG"
-for script in "ci.sh logs" "builds.sh clean" "pins.sh measure" "pins.sh tell-failed x" "pins.sh tell-newer"; do
+for script in "ci.sh logs" "builds.sh clean" "pins.sh measure"; do
 	# shellcheck disable=SC2086 # the script and its command
 	said=$(PATH="$WORK/bin:$PATH" APVM_E2E_THROWAWAY='' "$HERE/"$script 2>&1) || true
 	has "$script on a machine of somebody" 'Not a throwaway machine' "$said"
 done
-for missing in GH_TOKEN GH_REPO; do
-	for command in "tell-failed x" tell-newer; do
-		# shellcheck disable=SC2086 # the command and its job
-		said=$(env "$missing=" PATH="$WORK/bin:$PATH" "$HERE/pins.sh" $command 2>&1) &&
-			said="$said (it succeeded)"
-		check "pins.sh $command without $missing" \
-			"::error::no issue is touched without GH_TOKEN and GH_REPO" "$said"
-	done
-done
-check "no issue was touched, nor looked for" "" "$(cat "$GH_LOG")"
 
 # A step that hangs must end before its job does: the others run then, and the logs are kept
-for job in macos windows; do
-	limits=$(sed -n "/^  $job:\$/,/^  [a-z]*:\$/p" "$HERE/../../../.github/workflows/container-pins.yml" | sed '1!{/^  [a-z]/d;}')
+for job in $(try_jobs); do
+	limits=$(try_job "$job")
 	of_job=$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits")
 	of_steps=$(sed -n 's/^        timeout-minutes: \([0-9]*\)$/\1/p' <<<"$limits" | paste -sd+ -)
 	check "$job: the limits of the steps fit into the job's" yes \
 		"$([ $((of_steps)) -gt 0 ] && [ $((of_steps)) -lt "$of_job" ] && echo yes || echo "$of_steps, $of_job")"
-	check "$job: each step that runs something has a limit" "$(grep -c '^        run: ' <<<"$limits")" \
+	# But for the last one, which only says that the job succeeded
+	check "$job: each step that runs something has a limit" "$(($(grep -c '^        run: ' <<<"$limits") - 1))" \
 		"$(grep -c '^        timeout-minutes: ' <<<"$limits")"
 done
 
@@ -561,38 +545,82 @@ check "all pins are behind" 9 "$(grep -c '^newer: ' <<<"$said")"
 has "Composer" '^newer: Composer: pinned [0-9.]+, now 99.0.0$' "$said"
 check "a pin that is the newest" "status 0" "$(call pins.sh compare_pin x 1 1)"
 
-: >"$GH_LOG"
-has "nothing failed, no issue" '^status 0$' "$(call pins.sh tell_failed)"
-check "nothing failed: only looked" 1 "$(grep -c '^issue' "$GH_LOG")"
-ISSUE=7
-call pins.sh tell_failed >/dev/null
-has "closed" '^issue close 7 --comment Every job succeeded' "$(cat "$GH_LOG")"
-: >"$GH_LOG"
-ISSUE=''
-call pins.sh tell_failed "disk" "macos" >/dev/null
-has "opened" '^issue create --title Container builds: the weekly check failed' "$(cat "$GH_LOG")"
-has "opened with each job" '^failed: macos$' "$(cat "$GH_LOG")"
-: >"$GH_LOG"
-ISSUE=7 OLD=$'text\nfailed: disk'
-call pins.sh tell_failed disk >/dev/null
-has "refreshed" '^issue edit 7' "$(cat "$GH_LOG")"
-check "the same: no comment" 0 "$(grep -c '^issue comment' "$GH_LOG" || true)"
-call pins.sh tell_failed macos >/dev/null
-has "another: a comment" '^issue comment 7' "$(cat "$GH_LOG")"
-: >"$GH_LOG"
-ISSUE='' STRANGER=5
-call pins.sh tell_failed disk >/dev/null
-has "a stranger's issue of that title: one of our own" '^issue create' "$(cat "$GH_LOG")"
-call pins.sh tell_failed >/dev/null
-ISSUE=7
-call pins.sh tell_failed disk >/dev/null
-has "a stranger's issue: ours is found beside it" '^issue edit 7' "$(cat "$GH_LOG")"
-check "a stranger's issue: untouched" 0 "$(grep -cE '^issue (view|edit|comment|close) 5' "$GH_LOG" || true)"
-STRANGER=''
-GH_FAIL="issue list"
-: >"$GH_LOG"
-has "a failed lookup" 'issue sync failed' "$(call pins.sh tell_failed disk)"
-check "a failed lookup: no second issue" 0 "$(grep -c '^issue create' "$GH_LOG" || true)"
+said=$(GITHUB_STEP_SUMMARY="$WORK/summary" call pins.sh tell_newer)
+has "newer pins: no failure" '^status 0$' "$said"
+has "newer pins: a notice with each" '^::notice title=Newer pins are there::newer: alpine:3.23: .*; newer: Composer: .*Releasing' "$said"
+check "newer pins: one notice" 1 "$(grep -c '^::' <<<"$said")"
+check "newer pins: all in the summary" 9 "$(grep -c '^newer: ' "$WORK/summary")"
+# newest BODY… — `tell_newer` with a `newer` that runs BODY.
+newest() {
+	# shellcheck disable=SC2016 # for the inner shell
+	GITHUB_STEP_SUMMARY="$WORK/no-summary" bash -c '. "$1"; eval "newer() { $2; }"; tell_newer' \
+		pins.sh "$(functions_of pins.sh)" "$1" 2>&1 && echo "status 0" || echo "status $?"
+}
+check "no newer pins" "every pin is the newest|status 0" "$(newest : | paste -sd '|' -)"
+check "no newer pins: no summary" no "$([ -e "$WORK/no-summary" ] && echo yes || echo no)"
+check "upstream does not answer: a failure" "status 1" "$(newest 'return 1')"
+
+# --- second-try.sh ----------------------------------------------------------------------
+all='{"newer": ["pins"], "disk": ["docker", "podman"], "macos": ["docker", "podman"]}'
+# again DONE — what second-try.sh says for these outputs of the first try.
+again() {
+	ALL=$all DONE=$1 "$ROOT/tests/support/second-try.sh" 2>&1 && echo "status 0" || echo "status $?"
+}
+check "all succeeded: nothing again, no warning" 'jobs={}|status 0' \
+	"$(again '{"newer-pins": "true", "disk-docker": "true", "disk-podman": "true", "macos-docker": "true", "macos-podman": "true"}' | paste -sd '|' -)"
+said=$(again '{"newer-pins": "true", "disk-docker": "true", "macos-docker": "true", "macos-podman": "true"}')
+has "one of a matrix: only that one" '^jobs=\{"disk":\["podman"\]\}$' "$said"
+has "one of a matrix: told" '^::warning title=Second try::disk \(podman\) did not succeed' "$said"
+check "one of a matrix: one warning" 1 "$(grep -c '^::warning' <<<"$said")"
+for none in '{}' null '{"disk-docker": "", "macos-docker": "false"}'; do
+	said=$(again "$none")
+	has "no success in $none: all" "^jobs=$(jq -c . <<<"$all" | sed 's/[][{}]/\\&/g')\$" "$said"
+	check "no success in $none: each is told" 5 "$(grep -c '^::warning' <<<"$said")"
+done
+check "outputs that are no JSON: a failure, no list" "no" \
+	"$(again 'x' | grep -qE '^(jobs=|status 0)' && echo yes || echo no)"
+has "no outputs at all: a failure" '^status [1-9]' "$(again '')"
+
+# --- the workflows ----------------------------------------------------------------------
+check "no workflow writes issues" "" "$(grep -nE 'issues: *write|write-all|gh issue' "$WORKFLOWS"/*.yml || true)"
+check "the scheduled workflows only read" "" \
+	"$(grep -nE '^ *[a-z-]+: *write|secrets|github\.token|GITHUB_TOKEN' "$WORKFLOWS"/container-pins*.yml "$WORKFLOWS/qa-pins.yml" || true)"
+# try_when WORKFLOW — prints the conditions of a workflow's jobs, one per line.
+try_when() {
+	sed '1,/^jobs:$/d' "$WORKFLOWS/$1" | grep '^    if: '
+}
+# shellcheck disable=SC2016 # GitHub's expressions
+{
+	check "a second try of what is left, and not after a cancelled run" \
+		'    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.decide.result == '"'success'"' && needs.decide.outputs.jobs != '"'{}'"' }}' \
+		"$(try_when container-pins.yml)"
+	check "QA pins: the same" "    if: \${{ !cancelled() && needs.first.outputs.succeeded != 'true' }}" "$(try_when qa-pins.yml)"
+}
+check "container pins: the second try is the last" 1 "$(grep -c '^      last: true$' "$WORKFLOWS/container-pins.yml")"
+check "QA pins: only the first try may fail" "first" \
+	"$(awk '/^  [a-z]+:$/ { job = $1 } /^    continue-on-error: true$/ { sub(":", "", job); print job }' "$WORKFLOWS/qa-pins.yml")"
+# What the caller lists, and what a job can say: with an entry in only one of them, a job
+# would always, or never, get its second try
+listed=$(sed -n '/jobs: &all >-$/,/^        }$/p' "$WORKFLOWS/container-pins.yml" | sed 1d |
+	jq -r 'to_entries[] | "\(.key)-\(.value[])"' | sort)
+check "there are jobs" yes "$([ "$(wc -l <<<"$listed")" -gt 4 ] && echo yes || echo "$listed")"
+check "each job and entry has an output" "$listed" \
+	"$(sed -n 's/^      \([a-z]*-[a-z0-9]*\):$/\1/p' "$TRY" | sort)"
+check "the output is of that job and entry" "$listed" \
+	"$(sed -n 's/^        value: \${{ jobs\.\([a-z]*\)\.outputs\.\([a-z0-9]*\) }}$/\1-\2/p' "$TRY" | sort)"
+check "each job of the try is listed" "$(cut -d- -f1 <<<"$listed" | sort -u)" "$(try_jobs | sort)"
+for job in $(try_jobs); do
+	text=$(try_job "$job")
+	has "$job: runs if it is asked for" "^    if: .*!cancelled\(\) && contains\(inputs.jobs, '\"$job\"'\)" "$text"
+	has "$job: only the last try makes the run red" '^    continue-on-error: \$\{\{ !inputs.last \}\}$' "$text"
+	# shellcheck disable=SC2016 # a pattern
+	has "$job: its last step says that it succeeded" '^        run: echo ".*=true" >> "\$GITHUB_OUTPUT"$' "$(tail -1 <<<"$text")"
+	check "$job: it can say so for each entry" "$(sed -n "s/^$job-//p" <<<"$listed" | sort)" \
+		"$(sed -n 's/^      \([a-z0-9]*\): \${{ steps\.done\.outputs\.\1 }}$/\1/p' <<<"$text" | sort)"
+	check "$job: that step has no condition" "" "$(sed -n '/- name: Succeeded$/,$p' <<<"$text" | grep 'if:' || true)"
+	[ "$job" = newer ] || has "$job: its entries are those asked for" "\\$\{\{ fromJSON\(inputs.jobs\)\.$job \}\}\$" "$text"
+done
 
 echo "self-test: $PASSED passed, $FAILED failed"
 [ "$FAILED" = 0 ]
