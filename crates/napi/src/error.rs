@@ -1353,6 +1353,14 @@ pub(crate) mod tests {
                     engine: docker,
                     step: detail(),
                     killed: true,
+                    limited: true,
+                },
+                Some("docker"),
+            ),
+            (
+                Error::CutOff {
+                    engine: docker,
+                    step: detail(),
                 },
                 Some("docker"),
             ),
@@ -1393,6 +1401,7 @@ pub(crate) mod tests {
             | Error::HostMounts { .. }
             | Error::DiskFull { .. }
             | Error::Died { .. }
+            | Error::CutOff { .. }
             | Error::PhpUnknown { .. }
             | Error::BadResult { .. }
             | Error::NotSupported { .. } => true,
@@ -1410,12 +1419,13 @@ pub(crate) mod tests {
             "notDocker",
             "tooOld",
         ];
-        const FAILED: [&str; 8] = [
+        const FAILED: [&str; 9] = [
             "image",
             "start",
             "hostMounts",
             "diskFull",
             "died",
+            "cutOff",
             "phpUnknown",
             "badResult",
             "notSupported",

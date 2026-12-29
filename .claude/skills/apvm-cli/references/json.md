@@ -128,7 +128,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
 | `container_unavailable` | `build` and `wp install` with `--container` (or `container` in config), `container clean`: no Docker or Podman, or it does not answer, refuses the user or is not one that builds use, or apvm runs in a container |
-| `container_failed` | `build`, `wp install` in a container: its image or container failed, no space, no usable zip, its PHP is too new for this apvm, Podman's settings give every container something of this machine and the code is untrusted, or the plugin (this version of it) has no container build. A build command that fails is `build_failed` |
+| `container_failed` | `build`, `wp install` in a container: its image or container failed, the connection to the engine was cut off, no space, no usable zip, its PHP is too new for this apvm, Podman's settings give every container something of this machine and the code is untrusted, or the plugin (this version of it) has no container build. A build command that fails is `build_failed` |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -144,7 +144,7 @@ The key is absent when there are none.
 | `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, `Or use --no-container: …` (only for trusted code), `To choose no engine: apvm config unset container-engine`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
-| `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
+| `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build; in a container also that the engine cannot limit the build's memory or processes (`podman cannot limit memory and processes of a build …`) |
 | `php_differs` | `build`, `wp install` | the build ran with another PHP than the lowest one the plugin supports, and what that may do to the zip; or its `composer.json` has Composer pick libraries for a newer one. Not when nothing was built, nor for a newer PHP when `composer.json` names the lowest one |
 | `container_advice` | `build`, `wp install` | a build on this system would better run in a container (`--container`), and whether an engine is ready, silent or missing: for untrusted code (also when the question said it, or the build was refused), after `php_differs`, for WP Rocket and Imagify on Windows. One per build |
 | `container_image` | `build`, `wp install` | the image for builds in a container is made now (once, until an apvm version changes it): what is downloaded, needed and kept, by which engine |

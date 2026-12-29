@@ -31,11 +31,29 @@ const ALPINE: &str = "docker.io/library/alpine@\
 /// Makes the base, as root in [`ALPINE`].
 pub(super) const BASE: &str = include_str!("recipe/base.sh");
 
-/// Prints a PHP as a tar, as root in the official image of [`Php::digest`].
+/// Prints a PHP as a tar, as root in the official image of [`Php::digest`], and
+/// its size for [`size_in`].
 pub(super) const PHP_OUT: &str = include_str!("recipe/php-out.sh");
 
-/// Puts that tar into the base.
+/// Puts that tar into the base. Its argument is the tar's size.
 pub(super) const PHP_IN: &str = include_str!("recipe/php-in.sh");
+
+/// The last line each script prints, on stderr. An exit status of 0 alone does
+/// not tell that it ran to its end ([`CUT_OFF`](crate::engine::CUT_OFF)).
+pub(super) const DONE: &str = "apvm: done";
+
+/// The size of the tar that [`PHP_OUT`] made.
+///
+/// # Arguments
+///
+/// * `said` - What the script said on stderr
+pub(super) fn size_in(said: &str) -> Option<u64> {
+    let size = |line: &str| {
+        let size = line.trim().strip_prefix("apvm: ")?.strip_suffix(" bytes")?;
+        size.parse().ok()
+    };
+    said.lines().rev().find_map(size)
+}
 
 /// What the container of a step runs: it ends with its stdin, and after an
 /// hour in any case.
@@ -338,7 +356,50 @@ mod tests {
             let mut lines = script.lines().filter(|line| !line.starts_with('#'));
             assert_eq!(lines.next(), Some("set -eu"));
             assert_eq!(lines.next(), Some("umask 022"));
+            // Only the last word tells that it came to its end
+            assert_eq!(lines.next_back(), Some(&*format!("echo '{DONE}' >&2")));
+            assert_eq!(script.matches(DONE).count(), 1);
         }
+    }
+
+    #[test]
+    fn the_size_of_the_tar_is_the_last_one_said() {
+        let said = "apvm: 1 bytes\nOK: 9 MiB\napvm: 25600000 bytes\napvm: done\n";
+        assert_eq!(size_in(said), Some(25_600_000));
+        for none in [
+            "",
+            "apvm: done",
+            "apvm: bytes",
+            "apvm: -1 bytes",
+            "12 bytes",
+        ] {
+            assert_eq!(size_in(none), None, "{none}");
+        }
+    }
+
+    /// The script itself, with a folder of this machine in the place of `/opt`:
+    /// what is not whole is not unpacked, and ends as a script that was cut off,
+    /// without its last word.
+    #[cfg(unix)]
+    #[test]
+    fn a_php_whose_end_is_missing_does_not_go_in() {
+        use std::io::{Seek, Write};
+        let opt = tempfile::tempdir().expect("a folder");
+        let script = PHP_IN.replace("/opt", &opt.path().display().to_string());
+        let mut tar = tempfile::tempfile().expect("a file");
+        tar.write_all(&[0; 1024]).expect("written");
+        tar.rewind().expect("its start");
+        let done = std::process::Command::new("sh")
+            .args(["-c", &script, "sh", "1025"])
+            .stdin(tar)
+            .output()
+            .expect("a shell");
+        assert!(done.status.success(), "{done:?}");
+        assert_eq!((done.stdout, done.stderr), (Vec::new(), Vec::new()));
+        // Checked before anything is unpacked, and nothing of it stays
+        let [checked, unpacked, removed] =
+            ["-eq \"$1\"", "tar -C", "rm /opt/php.tar"].map(|part| PHP_IN.find(part).expect("it"));
+        assert!(checked < unpacked && unpacked < removed);
     }
 
     #[test]

@@ -1130,6 +1130,7 @@ fn a_container_build_that_fails_has_the_code_of_its_reason() {
         engine: Kind::Podman,
         step: apvm_container::shown::Shown::line("npm ci"),
         killed: true,
+        limited: true,
     };
     let absent = Failure::NoEngine { wanted: None };
     for (error, code) in [

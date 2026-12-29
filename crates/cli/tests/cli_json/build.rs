@@ -96,6 +96,10 @@ pub const ROWS: &[Row] = &[runs(
             ..sample(in_container, IN_CONTAINER)
         },
         Sample {
+            case: "container-without-limits",
+            ..sample(in_podman_without_limits, IN_CONTAINER)
+        },
+        Sample {
             case: "container-from-cache",
             ..sample(cached_in_container, IN_CONTAINER)
         },
@@ -108,6 +112,16 @@ pub const ROWS: &[Row] = &[runs(
             case: "container-failed",
             exit: 1,
             ..sample(without_image, IN_CONTAINER)
+        },
+        Sample {
+            case: "container-cut-off",
+            exit: 1,
+            ..sample(behind_a_relay, IN_CONTAINER)
+        },
+        Sample {
+            case: "container-mounts-twice",
+            exit: 1,
+            ..sample(in_podman_with_mounts, IN_CONTAINER)
         },
         Sample {
             case: "container-private-libraries",
@@ -367,6 +381,22 @@ fn in_container() -> Option<Scene> {
     Some(scene)
 }
 
+/// [`in_container`], with a Podman without control groups instead, as in a
+/// Podman machine on WSL 2.
+fn in_podman_without_limits() -> Option<Scene> {
+    let scene = in_container()?;
+    let bin = scene.sandbox().scratch().join("bin");
+    fs::remove_file(bin.join("docker")).expect("the other engine");
+    let podman = FakeEngine::install(&bin, "podman");
+    podman.builds();
+    let refuses =
+        "case \"$*\" in *--pids-limit*) limit=pids ;; *--memory*) limit=memory ;; *) limit= ;; esac
+        [ -z \"$limit\" ] || fail \"crun: controller \\`$limit\\` is not available\" 126
+        case \"$*\" in *keeper*) hold ready ;; *) hold up ;; esac";
+    podman.answer("run", refuses);
+    Some(scene)
+}
+
 /// [`in_container`], with a Docker that has downloaded too much to make the
 /// image.
 fn without_image() -> Option<Scene> {
@@ -374,6 +404,29 @@ fn without_image() -> Option<Scene> {
     let limit = "echo 'toomanyrequests: You have reached your pull rate limit' >&2; exit 1";
     let pull = scene.sandbox().scratch().join("bin/docker.d/answers/pull");
     fs::write(pull, limit).expect("an answer");
+    Some(scene)
+}
+
+/// [`in_container`], with something in between that ends the connection to the
+/// Docker while the first step runs: its program then ends with 0.
+fn behind_a_relay() -> Option<Scene> {
+    let scene = in_container()?;
+    let answers = scene.sandbox().scratch().join("bin/docker.d/answers");
+    let exec = fs::read_to_string(answers.join("exec")).expect("its answer");
+    let cut = "case \"$*\" in *\" CI=1 \"*) exit 0 ;; esac\n";
+    fs::write(answers.join("exec"), [cut, &exec].concat()).expect("an answer");
+    Some(scene)
+}
+
+/// [`in_container`], with a Podman instead whose settings mount something where
+/// apvm does.
+fn in_podman_with_mounts() -> Option<Scene> {
+    let scene = in_podman_without_limits()?;
+    let run = scene.sandbox().scratch().join("bin/podman.d/answers/run");
+    let refuses = "case \"$*\" in *keeper*)
+            echo 'Error: /dev/shm: duplicate mount destination' >&2; exit 125 ;;
+        *) hold up ;; esac";
+    fs::write(run, refuses).expect("an answer");
     Some(scene)
 }
 

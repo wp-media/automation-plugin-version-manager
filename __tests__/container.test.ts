@@ -206,6 +206,7 @@ it('is typed', () => {
     hostMounts: 'ContainerFailed',
     diskFull: 'ContainerFailed',
     died: 'ContainerFailed',
+    cutOff: 'ContainerFailed',
     phpUnknown: 'ContainerFailed',
     badResult: 'ContainerFailed',
     notSupported: 'ContainerFailed',
@@ -225,7 +226,7 @@ it('is typed', () => {
   ];
   const cost = (event: JsBuildEvent): number | undefined => event.image?.download;
   expect(cost({ type: 'container_image', image: { engine: 'docker', download: 1, peak: 2, kept: 1 } })).toBe(1);
-  expect([Object.keys(reasons).length, configs.length, options.length, origins.length]).toStrictEqual([14, 3, 4, 2]);
+  expect([Object.keys(reasons).length, configs.length, options.length, origins.length]).toStrictEqual([15, 3, 4, 2]);
 });
 
 describe('the options of cleanContainers()', () => {

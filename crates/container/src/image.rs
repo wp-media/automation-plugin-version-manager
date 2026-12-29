@@ -32,8 +32,8 @@ use tokio::process::Command;
 
 use self::calls::{KEPT, to_its_end};
 pub use self::cost::Cost;
-use self::recipe::{BASE, PHP_IN, PHP_OUT, Part, Proxy, READY};
-use crate::engine::message;
+use self::recipe::{BASE, DONE, PHP_IN, PHP_OUT, Part, Proxy, READY};
+use crate::engine::{CUT_OFF, message};
 use crate::error::ImageCause;
 use crate::held::{self, Held};
 use crate::shown::Shown;
@@ -284,6 +284,10 @@ impl<'a> Making<'a> {
         let tail = apvm_process::output_tail(&mut command, KEPT).await;
         let output = tail.map_err(|e| self.failed_here(&e))?.output;
         self.succeeded(&output)?;
+        // Every environment has a `PATH`
+        if output.stdout.is_empty() {
+            return Err(self.failed(CUT_OFF));
+        }
         Ok(recipe::proxies_in(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -303,7 +307,8 @@ impl<'a> Making<'a> {
         for proxy in proxies {
             command.env(proxy.passed_as, &proxy.value);
         }
-        self.run(&mut command).await?;
+        let tail = apvm_process::output_tail(&mut command, KEPT).await;
+        self.ran_to_its_end(&tail.map_err(|e| self.failed_here(&e))?.output)?;
         self.commit(held, Part::Base).await
     }
 
@@ -336,20 +341,29 @@ impl<'a> Making<'a> {
     ///
     /// # Returns
     ///
-    /// A tar, in a file without a name: it is gone with apvm.
-    async fn take_php(&self, held: &Held, most: u64) -> Result<File> {
+    /// A tar, in a file without a name: it is gone with apvm. And its size.
+    ///
+    /// # Errors
+    ///
+    /// Also when its end is missing. The last word of the script does not tell:
+    /// it comes on stderr, which an engine may pass on before the end of stdout.
+    async fn take_php(&self, held: &Held, most: u64) -> Result<(File, u64)> {
         let mut tar = tempfile::tempfile().map_err(|e| self.failed_here(&e))?;
         let to = tar.try_clone().map_err(|e| self.failed_here(&e))?;
         let mut command = held.exec(&[], &["sh", "-c", PHP_OUT]);
         let saved = apvm_process::save(&mut command, to, most).await;
         let saved = saved.map_err(|e| self.failed_here(&e))?;
-        self.succeeded(&Output {
+        let output = Output {
             status: saved.status,
             stdout: Vec::new(),
             stderr: saved.stderr,
-        })?;
+        };
+        self.ran_to_its_end(&output)?;
+        if recipe::size_in(&String::from_utf8_lossy(&output.stderr)) != Some(saved.size) {
+            return Err(self.failed(CUT_OFF));
+        }
         tar.rewind().map_err(|e| self.failed_here(&e))?;
-        Ok(tar)
+        Ok((tar, saved.size))
     }
 
     /// Makes the image of a PHP of a container of the base.
@@ -357,12 +371,15 @@ impl<'a> Making<'a> {
     /// # Arguments
     ///
     /// * `held` - The container
-    /// * `php` - What [`Self::take_php`] took
+    /// * `php` - What [`Self::take_php`] took. The script checks its size once
+    ///   more, as its end may be lost on the way in too
     /// * `part` - The image
-    async fn fill_php(&self, held: &Held, php: File, part: Part) -> Result<()> {
-        let mut command = held.exec(&["-i"], &["sh", "-c", PHP_IN]);
+    async fn fill_php(&self, held: &Held, php: (File, u64), part: Part) -> Result<()> {
+        let (php, size) = php;
+        let size = size.to_string();
+        let mut command = held.exec(&["-i"], &["sh", "-c", PHP_IN, "sh", &size]);
         let fed = apvm_process::feed(&mut command, php).await;
-        self.succeeded(&fed.map_err(|e| self.failed_here(&e))?)?;
+        self.ran_to_its_end(&fed.map_err(|e| self.failed_here(&e))?)?;
         self.commit(held, part).await
     }
 
@@ -453,18 +470,23 @@ impl<'a> Making<'a> {
         })
     }
 
-    /// Runs a command of the engine that must succeed.
+    /// Checks that a script ran to its end: what it left becomes an image, and
+    /// an exit status alone does not tell ([`CUT_OFF`]).
     ///
     /// # Arguments
     ///
-    /// * `command` - From [`Engine::command`]
-    async fn run(&self, command: &mut Command) -> Result<()> {
-        let tail = apvm_process::output_tail(command, KEPT).await;
-        self.succeeded(&tail.map_err(|e| self.failed_here(&e))?.output)
+    /// * `output` - Its status and what it said
+    fn ran_to_its_end(&self, output: &Output) -> Result<()> {
+        self.succeeded(output)?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        if said.lines().next_back().map(str::trim) == Some(DONE) {
+            return Ok(());
+        }
+        Err(self.failed(CUT_OFF))
     }
 
-    /// [`Self::run`] for a command that is not stopped half-way
-    /// ([`to_its_end`]).
+    /// Runs a command of the engine that must succeed and is not stopped
+    /// half-way ([`to_its_end`]).
     ///
     /// # Arguments
     ///

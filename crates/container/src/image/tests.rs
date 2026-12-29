@@ -15,6 +15,15 @@ const ALPINE: &str = "docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6
 /// The question for the tags of an image.
 const TAGS: &str = "{{range .RepoTags}}{{println .}}{{end}}";
 
+/// Whether a call runs the script that takes the PHP, with its size after it.
+///
+/// # Arguments
+///
+/// * `call` - The arguments of the call
+fn is_php_in(call: &[String]) -> bool {
+    call.len() > 2 && call[call.len() - 3] == PHP_IN
+}
+
 /// A fake engine in a folder of its own, with these files in its own folder:
 /// `images`, the names of apvm's images; `env`, what containers get; `pulled`, the pinned ones;
 /// `running`, there while a container runs.
@@ -56,8 +65,9 @@ impl Setup {
                 "exec",
                 r#"for last; do :; done
                 if [ "$2" = -i ]; then cat >"$CALL/stdin"
-                elif [ "$last" = env ]; then cat "$state/env" 2>/dev/null || :
-                else head -c 300000 /dev/zero | tr '\000' p; fi"#,
+                elif [ "$last" = env ]; then echo PATH=/bin; cat "$state/env" 2>/dev/null || :
+                else head -c 300000 /dev/zero | tr '\000' p; echo 'apvm: 300000 bytes' >&2; fi
+                echo 'apvm: done' >&2"#,
             ),
             (
                 "commit",
@@ -124,7 +134,7 @@ impl Setup {
                 "exec" if last == "env" => "exec env".into(),
                 "exec" if last.ends_with(BASE) => "exec base.sh".into(),
                 "exec" if last == PHP_OUT => "exec php-out.sh".into(),
-                "exec" if last == PHP_IN && call[1] == "-i" => "exec -i php-in.sh".into(),
+                "exec" if is_php_in(&call) && call[1] == "-i" => "exec -i php-in.sh".into(),
                 "commit" => format!("commit {last}"),
                 "image" if last == "dangling=true" => NAMELESS.into(),
                 "image" if call[1] == "ls" => "image ls".into(),
@@ -244,10 +254,10 @@ fn every_argument_is_as_planned() {
             ["image", "inspect", "--format", TAGS, ALPINE],
             "{calls:?}"
         );
-        let php_in = calls.iter().find(|call| call.last().unwrap() == PHP_IN);
+        let php_in = calls.iter().find(|call| is_php_in(call));
         let php_in = php_in.expect("the last script");
         assert_eq!(php_in[..2], ["exec", "-i"]);
-        assert_eq!(php_in[3..], ["sh", "-c", PHP_IN]);
+        assert_eq!(php_in[3..], ["sh", "-c", PHP_IN, "sh", "300000"]);
     });
 }
 
@@ -257,7 +267,7 @@ fn the_php_goes_whole_from_one_container_to_the_next() {
         let setup = Setup::new();
         setup.image().await.expect("an image");
         let calls = setup.fake.calls();
-        let at = calls.iter().position(|call| call.last().unwrap() == PHP_IN);
+        let at = calls.iter().position(|call| is_php_in(call));
         let stdin = format!("calls/{}/stdin", at.expect("the last script") + 1);
         let tar = std::fs::read(setup.file(&stdin)).expect("the tar");
         assert_eq!(tar.len(), 300_000);
@@ -474,13 +484,49 @@ fn an_image_another_apvm_made_meanwhile_is_taken() {
     test(|| async {
         let setup = Setup::new();
         // The other one is done with the base while this one works on it
-        let done = format!("echo {} >\"$state/images\"", Part::Base.name());
+        let done = format!(
+            "echo {} >\"$state/images\"; echo '{DONE}' >&2",
+            Part::Base.name()
+        );
         setup.fake.answer("exec.2", &done);
         setup.image().await.expect("an image");
         let commits = setup.changes();
         let commits: Vec<_> = commits.iter().filter(|s| s.starts_with("commit")).collect();
         assert_eq!(commits, [&format!("commit {}", PHP.name())]);
     });
+}
+
+/// Docker's program takes the exit status of a command that still runs for 0.
+/// What such a script left must not become an image that all later builds use.
+#[test]
+fn a_script_that_was_cut_off_makes_no_image() {
+    // `env`, then each script; the third one, that takes PHP, has the tar on stdout
+    for (exec, script, made) in [
+        ("exec.1", ":", 0),
+        ("exec.2", ":", 0),
+        ("exec.2", "echo 'apvm: done'; echo 'OK: 9 MiB' >&2", 0),
+        ("exec.3", "echo half; echo 'apvm: do' >&2", 1),
+        // The last word came, the end of the tar did not: another stream
+        (
+            "exec.3",
+            "echo half; echo 'apvm: 6 bytes' >&2; echo 'apvm: done' >&2",
+            1,
+        ),
+        ("exec.3", "echo whole; echo 'apvm: done' >&2", 1),
+        ("exec.4", "cat >/dev/null", 1),
+    ] {
+        test(move || async move {
+            let setup = Setup::new();
+            setup.fake.answer(exec, script);
+            let (_, detail, cause) = parts(setup.image().await.expect_err("cut off"));
+            assert_eq!(
+                (detail.as_str(), cause),
+                (CUT_OFF, ImageCause::Other),
+                "{exec}"
+            );
+            assert_eq!(setup.lines("images").len(), made, "{exec} {script}");
+        });
+    }
 }
 
 #[test]

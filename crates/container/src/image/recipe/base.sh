@@ -39,3 +39,5 @@ mkdir -p /usr/local/lib/apvm
 # Who cannot read a program cannot reach into it while it runs: no other step
 # gets hold of this one before the filter is on
 chmod 711 "$(command -v setpriv)"
+# Its end, for who only sees that the connection ended
+echo 'apvm: done' >&2

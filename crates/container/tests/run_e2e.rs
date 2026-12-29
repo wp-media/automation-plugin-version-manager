@@ -21,7 +21,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use apvm_container::run::{Container, End, Limits};
+use apvm_container::run::{Container, End, Ended, Limits};
 use apvm_container::{Engine, Error, Kind, Php};
 use tokio::sync::Mutex;
 
@@ -106,26 +106,21 @@ async fn start_within(engine: &Engine, limits: Limits) -> Container {
     container.expect("a container")
 }
 
-/// How a step ended: its exit status, stdout and stderr.
-type Ended = (Option<i32>, String, String);
+/// How a step ended, its stdout and stderr.
+type Said = (Ended, String, String);
 
 /// Runs a step in a folder to its end.
-async fn step(container: &Container, dir: &str, command: &str) -> Ended {
-    let mut command = container.exec(dir, command);
-    let tail = apvm_process::output_tail(&mut command, 1 << 20).await;
-    let output = tail.expect("the engine's program").output;
+async fn step(container: &Container, dir: &str, command: &str) -> Said {
+    let ran = container.exec(dir, command, 1 << 20).await;
+    let ran = ran.expect("the engine's program");
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-    (
-        output.status.code(),
-        text(&output.stdout),
-        text(&output.stderr),
-    )
+    (ran.ended, text(&ran.stdout), text(&ran.stderr))
 }
 
 /// Runs a step in `/work` that must succeed, for its stdout.
 async fn does(container: &Container, command: &str) -> String {
-    let (code, out, err) = step(container, "/work", command).await;
-    assert_eq!(code, Some(0), "{command}: {out}\n{err}");
+    let (ended, out, err) = step(container, "/work", command).await;
+    assert_eq!(ended, Ended::Done, "{command}: {out}\n{err}");
     out
 }
 
@@ -187,8 +182,8 @@ async fn a_build_goes_in_runs_and_comes_out() {
     let script = "set -e; pwd; umask; d=$(mktemp -d); echo \"$d\"; cd ~; pwd; echo $CI; \
                   echo warning >&2; cp \"$OLDPWD/file\" /work/wp-rocket-3.24.5.zip; \
                   mkdir /work/x.zip; ln -s /etc/passwd /work/y.zip; mkfifo /work/z.zip; exit 7";
-    let (code, out, err) = step(&container, dir, script).await;
-    assert_eq!((code, err.as_str()), (Some(7), "warning"));
+    let (ended, out, err) = step(&container, dir, script).await;
+    assert_eq!((ended, err.as_str()), (Ended::Failed(Some(7)), "warning"));
     let out: Vec<&str> = out.lines().collect();
     assert_eq!(
         [out[0], out[1], out[3], out[4]],
@@ -207,7 +202,7 @@ async fn a_build_goes_in_runs_and_comes_out() {
                  npm run -s go";
     assert!(does(&container, tools).await.starts_with("7.4."));
     // It was the step itself, and the container lives on
-    assert_eq!(container.failure("a step", code).await, None);
+    assert_eq!(container.failure("a step", ended).await, None);
 
     let name = container.find("/work", "*.zip").await.expect("the zip");
     assert_eq!(name, "wp-rocket-3.24.5.zip");
@@ -259,6 +254,7 @@ async fn a_step_has_no_rights_and_sees_nothing_of_this_machine() {
 async fn has_no_rights(engine: &Engine) {
     let container = start(engine).await;
     assert_eq!(container.added_mounts(), []);
+    assert!(container.unlimited().is_none(), "{}", container.unlimited());
     assert_eq!(does(&container, ATTEMPTS).await, "");
     let none = "0000000000000000";
     let rights = does(&container, RIGHTS).await;
@@ -380,6 +376,108 @@ async fn what_podmans_settings_add_is_told() {
     nothing_is_left(&engine, "added").await;
 }
 
+/// Places that every container has, with something of this machine: one that
+/// looks alike must not count as the container's own.
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn what_podmans_settings_put_over_its_own_places_is_told() {
+    const NAME: &str = "what_podmans_settings_put_over_its_own_places_is_told";
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    // A remote Podman does not take `volumes` from the settings on this side
+    let which = ["version", "--format", "{{if .Server}}remote{{end}}"];
+    if engine.kind() != Kind::Podman
+        || !Path::new("/dev/shm").is_dir()
+        || ask(&engine, &which).await.as_deref() == Ok("remote")
+    {
+        return;
+    }
+    if let Some(place) = std::env::var_os(CHILD) {
+        // Or the runtime itself refuses it, as runc does below /proc
+        match engine.start(&image(&engine).await, Limits::of(None)).await {
+            Ok(container) => {
+                let added = container.added_mounts().iter();
+                let added: Vec<_> = added.map(|it| it.as_str().to_string()).collect();
+                println!("added: {added:?}");
+                assert!(added.iter().any(|it| **it == *place), "{added:?}");
+                container.finish().await;
+            }
+            Err(error) => println!("refused: {error}"),
+        }
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    let settings = folder.path().join("containers.conf");
+    for (from, place) in [
+        ("/proc", "/proc"),
+        ("/proc/fs", "/proc/fs"),
+        ("/dev/shm", "/proc/fs"),
+        ("/dev/shm", "/sys/block"),
+        ("/etc/hostname", "/dev/console"),
+        ("/sys/fs/cgroup", "/sys/fs/cgroup"),
+        ("/dev/shm", "/sys/fs/cgroup"),
+    ] {
+        let setting = format!("[containers]\nvolumes = [\"{from}:{place}\"]\n");
+        std::fs::write(&settings, setting).expect("the settings");
+        let mut copy = this_test(NAME);
+        copy.env(CHILD, place).env("CONTAINERS_CONF", &settings);
+        let done = copy.output().expect("a copy of this test");
+        let said = [done.stdout, done.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(done.status.success(), "{from} at {place}: {said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
+    nothing_is_left(&engine, "over its own places").await;
+}
+
+/// The places of Podman's own empty mounts, where a folder of this machine that
+/// is in memory too could not be told from them.
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn nothing_gets_in_unseen_where_podman_has_mounts_of_its_own() {
+    const NAME: &str = "nothing_gets_in_unseen_where_podman_has_mounts_of_its_own";
+    let _turn = TURN.lock().await;
+    let Some(engine) = engine().await else { return };
+    let shared = Path::new("/dev/shm");
+    if engine.kind() != Kind::Podman || !shared.is_dir() {
+        return;
+    }
+    if let Some(wanted) = std::env::var_os(CHILD) {
+        let started = engine.start(&image(&engine).await, Limits::of(None)).await;
+        if wanted == "refused" {
+            let error = started.expect_err("two mounts at one place").to_string();
+            assert!(error.contains("duplicate mount destination"), "{error}");
+            return;
+        }
+        let container = started.expect("a container");
+        assert_eq!(container.added_mounts(), []);
+        let all = "ls -A /dev/shm /dev/mqueue /run /var/tmp | grep apvm-e2e || echo none";
+        assert_eq!(does(&container, all).await, "none");
+        does(&container, "touch /dev/shm/a /var/tmp/a").await;
+        return container.finish().await;
+    }
+    let mut secret = tempfile::Builder::new();
+    let secret = secret.prefix("apvm-e2e-").tempfile_in(shared);
+    let _secret = secret.expect("a file in memory");
+    let folder = tempfile::tempdir().expect("a folder");
+    let settings = folder.path().join("containers.conf");
+    for place in ["/dev/shm", "/dev/mqueue", "/run", "/var/tmp"] {
+        let volume = format!("volumes = [\"/dev/shm:{place}\"]");
+        let mount = format!("mounts = [\"type=bind,source=/dev/shm,destination={place}\"]");
+        for (setting, wanted) in [(volume, "started"), (mount, "refused")] {
+            std::fs::write(&settings, format!("[containers]\n{setting}\n")).expect("it");
+            let mut copy = this_test(NAME);
+            copy.env(CHILD, wanted).env("CONTAINERS_CONF", &settings);
+            let done = copy.output().expect("a copy of this test");
+            let said = [done.stdout, done.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(done.status.success(), "{setting}: {said}");
+            assert!(said.contains("1 passed"), "{said}");
+        }
+    }
+    nothing_is_left(&engine, "places of Podman's own").await;
+}
+
 /// Podman's settings on this side, each against one of the options.
 const LAX_PODMAN: &str = r#"[containers]
 privileged = true
@@ -471,8 +569,8 @@ async fn what_a_hostile_step_leaves_behind_does_no_harm() {
 
     // More output than memory should hold, by a step that ends well
     let started = Instant::now();
-    let (code, out, _) = step(&container, "/work", "yes | head -c 300000000; echo end").await;
-    assert!(code == Some(0) && out.ends_with("end") && out.len() <= 1 << 20);
+    let (ended, out, _) = step(&container, "/work", "yes | head -c 300000000; echo end").await;
+    assert!(ended == Ended::Done && out.ends_with("end") && out.len() <= 1 << 20);
     println!("300 MB of output: {:?}", started.elapsed());
 
     // Everything it may signal: itself
@@ -523,9 +621,9 @@ async fn it_ends_by_itself_at_its_limits() {
         ..Limits::of(None)
     };
     let mut container = start_within(&engine, limits).await;
-    let (code, ..) = step(&container, "/work", STAY).await;
+    let (ended, ..) = step(&container, "/work", STAY).await;
     assert_eq!(container.ended().await, Some(End::Deadline));
-    let error = container.failure("npm ci", code).await.expect("a reason");
+    let error = container.failure("npm ci", ended).await.expect("a reason");
     assert_eq!(error.to_string(), "the container ended during 'npm ci'");
     nothing_is_left(&engine, "deadline").await;
 
@@ -541,9 +639,9 @@ async fn it_ends_by_itself_at_its_limits() {
     let folder = tempfile::tempdir().expect("a folder");
     let tar = tar_of(folder.path());
     used.put(tar).await.expect("the sources go in");
-    let (code, ..) = step(&unused, "/work", STAY).await;
+    let (ended, ..) = step(&unused, "/work", STAY).await;
     let end = unused.ended().await;
-    assert!(matches!(end, Some(End::Other(_))), "{code:?} {end:?}");
+    assert!(matches!(end, Some(End::Other(_))), "{ended:?} {end:?}");
     does(&used, "sleep 2").await;
     assert_eq!(used.ended().await, None);
     used.finish().await;
@@ -551,10 +649,10 @@ async fn it_ends_by_itself_at_its_limits() {
 
     let mut container = start(&engine).await;
     let eat = "awk 'BEGIN { while (1) a[i++] = sprintf(\"%1000000s\", \"\") }'";
-    let (code, ..) = step(&container, "/work", eat).await;
-    let error = container.failure("npm ci", code).await.expect("a reason");
+    let (ended, ..) = step(&container, "/work", eat).await;
+    let error = container.failure("npm ci", ended).await.expect("a reason");
     let text = "'npm ci' was killed, most likely for memory";
-    assert!(error.to_string().starts_with(text), "{code:?} {error}");
+    assert!(error.to_string().starts_with(text), "{ended:?} {error}");
     does(&container, "true").await;
 
     let free = does(&container, "echo $(($(stat -f -c '%a * %S' /work)))").await;
@@ -567,9 +665,9 @@ async fn it_ends_by_itself_at_its_limits() {
     let mut container = start_within(&engine, limits).await;
     let fill = "dd if=/dev/zero of=/work/big bs=1M count=400; sync; sleep 60";
     let started = Instant::now();
-    let (code, ..) = step(&container, "/work", fill).await;
+    let (ended, ..) = step(&container, "/work", fill).await;
     println!("the full disk was seen after {:?}", started.elapsed());
-    let error = container.failure("npm ci", code).await.expect("a reason");
+    let error = container.failure("npm ci", ended).await.expect("a reason");
     assert_eq!(error.reason(), "diskFull", "{error}");
     nothing_is_left(&engine, "disk").await;
 }
@@ -585,9 +683,9 @@ async fn why_it_ended_is_known_before_its_many_files_are_removed() {
     };
     let mut container = start_within(&engine, limits).await;
     let many = "seq 200000 | xargs touch; echo made; sleep 60";
-    let (code, out, _) = step(&container, "/work", many).await;
+    let (ended, out, _) = step(&container, "/work", many).await;
     assert_eq!(out, "made", "too slow for this test");
-    let error = container.failure("npm ci", code).await.expect("a reason");
+    let error = container.failure("npm ci", ended).await.expect("a reason");
     assert_eq!(error.to_string(), "the container ended during 'npm ci'");
     let started = Instant::now();
     container.finish().await;
@@ -633,13 +731,17 @@ async fn it_ends_with_apvm() {
     let _turn = TURN.lock().await;
     let Some(engine) = engine().await else { return };
     let container = start(&engine).await;
-    let mut step = container.exec("/work", STAY);
     if std::env::var_os(CHILD).is_some() {
-        let (_pipes, mut step) = apvm_process::spawn(&mut step).expect("a step");
-        let _ = step.wait().await;
+        let stays = format!("touch in; {STAY}");
+        let is_in = async {
+            does(&container, "until [ -e in ]; do sleep 0.1; done").await;
+            println!("in");
+            std::future::pending::<()>().await;
+        };
+        let _ = tokio::join!(container.exec("/work", &stays, 99), is_in);
         return;
     }
-    let step = apvm_process::output(&mut step);
+    let step = container.exec("/work", STAY, 99);
     let step = tokio::time::timeout(Duration::from_secs(1), step).await;
     assert!(step.is_err(), "the step stays");
     drop(container);

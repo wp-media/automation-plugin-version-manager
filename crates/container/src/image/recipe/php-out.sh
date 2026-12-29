@@ -15,4 +15,10 @@ ld=$(ls /lib/ld-musl-*.so.1); cp -L "$ld" /opt/php/lib/
 patchelf --set-interpreter "/opt/php/lib/${ld##*/}" --set-rpath /opt/php/lib /opt/php/bin/php
 patchelf --set-rpath /opt/php/lib /opt/php/ext/sodium.so
 for l in /opt/php/lib/*.so*; do case $l in */ld-musl*|*/libc.musl*) ;; *) patchelf --set-rpath /opt/php/lib "$l";; esac; done
+# The connection may lose the end of the tar, and tar takes one that ends between
+# two files for whole: so its size is told, on the other stream
+size=$(tar -C /opt -cf - php | wc -c)
 tar -C /opt -cf - php >&3
+echo "apvm: $size bytes" >&2
+# Its end, for who only sees that the connection ended
+echo 'apvm: done' >&2
